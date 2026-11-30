@@ -1,0 +1,8 @@
+{
+	default_sni {$ARENA_LAN_IP}
+	auto_https disable_redirects
+}
+{$ARENA_LAN_IP} {
+	tls internal
+	reverse_proxy web:8000
+}

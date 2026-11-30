@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+.data/
+/arena-data.tgz
+/knowledgearena-lan-ca.crt
+__pycache__/
+*.py[cod]
+.pytest_cache/
+staticfiles/
+.ruff_cache/

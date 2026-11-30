@@ -1,0 +1,13 @@
+services:
+  remote1:
+    extends: {file: compose.yaml, service: lan}
+    ports: !override
+      - "${ARENA_REMOTE_IP_1:?Set ARENA_REMOTE_IP_1}:443:443"
+    environment:
+      ARENA_LAN_IP: ${ARENA_REMOTE_IP_1}
+  remote2:
+    extends: {file: compose.yaml, service: lan}
+    ports: !override
+      - "${ARENA_REMOTE_IP_2:?Set ARENA_REMOTE_IP_2}:443:443"
+    environment:
+      ARENA_LAN_IP: ${ARENA_REMOTE_IP_2}

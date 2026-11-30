@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 360" width="100%" height="100%" fill="none">
+  <defs>
+    <clipPath id="frameClip">
+      <rect width="600" height="360" rx="8" />
+    </clipPath>
+  </defs>
+  <g clip-path="url(#frameClip)">
+    <rect width="600" height="360" fill="#F4F4EF" />
+    <!-- Subtle ground grid / textured line -->
+    <line x1="0" y1="360" x2="600" y2="360" stroke="#D8DDD5" stroke-width="2"/>
+
+    <!-- Sweeping running lanes / concentric curved track stripes -->
+    <!-- Lane 1 (outer) -->
+    <path d="M -40 380 C 120 380, 260 320, 360 210 C 460 100, 520 20, 540 -20" stroke="#D8DDD5" stroke-width="36" fill="none" stroke-linecap="round"/>
+    <path d="M -40 380 C 120 380, 260 320, 360 210 C 460 100, 520 20, 540 -20" stroke="#FAF7F2" stroke-width="32" fill="none" stroke-linecap="round"/>
+
+    <!-- Lane 2 (middle - vermilion track) -->
+    <path d="M -20 410 C 150 410, 300 330, 420 200 C 530 80, 580 -10, 610 -30" stroke="#E2542E" stroke-width="38" fill="none" stroke-linecap="round"/>
+    <path d="M -20 410 C 150 410, 300 330, 420 200 C 530 80, 580 -10, 610 -30" stroke="#F0643E" stroke-width="32" fill="none" stroke-linecap="round"/>
+    <!-- Lane dash markings -->
+    <path d="M -20 410 C 150 410, 300 330, 420 200 C 530 80, 580 -10, 610 -30" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="2" stroke-dasharray="10 14" fill="none"/>
+
+    <!-- Lane 3 (inner dark track lane) -->
+    <path d="M 0 440 C 180 440, 340 350, 470 200 C 580 60, 630 -10, 660 -40" stroke="#19231E" stroke-width="36" fill="none" stroke-linecap="round"/>
+    <path d="M 0 440 C 180 440, 340 350, 470 200 C 580 60, 630 -10, 660 -40" stroke="#24332C" stroke-width="30" fill="none" stroke-linecap="round"/>
+
+    <!-- Starting gate element at lower curve -->
+    <g transform="translate(100, 285) rotate(-22)">
+      <rect x="-6" y="-36" width="12" height="72" rx="3" fill="#19231E"/>
+      <line x1="-6" y1="-12" x2="6" y2="-12" stroke="#FFFFFF" stroke-width="2"/>
+      <line x1="-6" y1="12" x2="6" y2="12" stroke="#FFFFFF" stroke-width="2"/>
+      <!-- Stanchions -->
+      <circle cx="0" cy="-36" r="4" fill="#F0643E"/>
+      <circle cx="0" cy="36" r="4" fill="#F0643E"/>
+    </g>
+
+    <!-- Two competing runner discs -->
+    <!-- Runner Disc 1 (Vermilion lead disc) -->
+    <g transform="translate(345, 178)">
+      <circle cx="0" cy="0" r="19" fill="#19231E" opacity="0.12" transform="translate(2, 4)"/>
+      <circle cx="0" cy="0" r="18" fill="#F0643E"/>
+      <circle cx="0" cy="0" r="12" fill="#FAF7F2"/>
+      <circle cx="0" cy="0" r="6" fill="#F0643E"/>
+      <!-- Motion streak/tail -->
+      <path d="M -18 4 C -36 12, -54 22, -72 36" stroke="#F0643E" stroke-width="3.5" stroke-linecap="round" opacity="0.6"/>
+    </g>
+
+    <!-- Runner Disc 2 (Pine challenger disc) -->
+    <g transform="translate(265, 238)">
+      <circle cx="0" cy="0" r="17" fill="#19231E" opacity="0.12" transform="translate(2, 4)"/>
+      <circle cx="0" cy="0" r="16" fill="#19231E"/>
+      <circle cx="0" cy="0" r="10" fill="#FAF7F2"/>
+      <circle cx="0" cy="0" r="5" fill="#19231E"/>
+      <!-- Motion streak/tail -->
+      <path d="M -16 6 C -32 16, -48 28, -64 42" stroke="#19231E" stroke-width="3" stroke-linecap="round" opacity="0.4"/>
+    </g>
+  </g>
+</svg>

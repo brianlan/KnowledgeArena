@@ -1,1 +1,112 @@
 # KnowledgeArena
+
+面向电脑和手机浏览器的英文语音学习与双人抢答应用。管理员组织知识集并导入材料，学生通过填空、口答和间隔复习学习，也可以参加邀请赛和匹配赛。[首版规则](docs/v1-rules.md) · [Stitch 设计稿](.stitch/designs/training-room.png)
+
+## 启动
+
+需要 Docker 与支持可选 `env_file` 的 Compose。首次部署时，复制环境配置并填入两个模型密钥。已导出的同名环境变量也可供 Compose 使用。
+
+```sh
+cp -n .env.example .env
+docker compose up --build -d
+docker compose exec web python manage.py createsuperuser
+```
+
+电脑打开 [本机应用](http://localhost:8765)。登录管理员账号后，在 **Manage** 创建学生和知识集、导入材料。在 **Manage items & jobs** 可以查看出题状态、预览卡片、重生成、修改或归档条目。修改账号密码可运行 `docker compose exec web python manage.py changepassword USERNAME`。
+
+程序由 Django Web 进程和独立出题 worker 组成，数据保存在命名卷 `arena_data`。SQLite 事务把入队和导入作为一次写入；worker 在事务外调用模型，并校验任务版本后发布卡片。适用于首版单机、小规模使用。Web 与 worker 应共用同一个本地数据卷。
+
+## 手机与局域网 HTTPS
+
+手机的浏览器需要受信任的 HTTPS 地址和麦克风权限。本机的 `localhost` 可以直接录音。在局域网使用内置 Caddy 配置时：
+
+1. 在 `.env` 中将 `ARENA_LAN_IP` 设为服务器的局域网 IPv4，将该地址加入 `ALLOWED_HOSTS`，并设置 `TRUST_HTTPS_PROXY=1`。
+2. 启动 LAN profile，并导出此实例的公开根证书。
+
+   ```sh
+   docker compose --profile lan up -d
+   docker compose cp lan:/data/caddy/pki/authorities/local/root.crt knowledgearena-lan-ca.crt
+   ```
+
+3. 在测试手机上安装并信任该证书，连接同一局域网，访问 `https://服务器局域网IP:8766`。iOS 安装描述文件后需在证书信任设置中启用完全信任。使用学校已有的受信任 HTTPS 域名时，可直接将现有反向代理接到 Web 端口，将域名加入 `ALLOWED_HOSTS`，由代理覆盖 `X-Forwarded-Proto` 并启用 `TRUST_HTTPS_PROXY=1`。纯 HTTPS 部署可设置 `HTTPS_ONLY=1`。
+
+### 通过两个 ZeroTier 地址远程访问
+
+在服务器的 `.env` 中将 `ARENA_REMOTE_IP_1` 和 `ARENA_REMOTE_IP_2` 设为两张 ZeroTier 网卡的 IPv4，把两者加入 `ALLOWED_HOSTS`。设置 `TRUST_HTTPS_PROXY=1`、`COMPOSE_FILE=compose.yaml:compose.remote.yaml` 和 `COMPOSE_PROFILES=lan`，然后运行 `docker compose up -d`。
+
+远程设备加入其中一个 ZeroTier 网络，信任上节导出的同一份根证书，即可打开 `https://对应的ZeroTier地址/`。两个入口使用标准 TCP 443 端口。迁移主机时按新主机的网卡地址更新配置。
+
+## 管理员批量导入
+
+网页支持逐行粘贴知识点、保留原始换行的诗词／节选，以及 UTF-8 CSV。CSV 列为 `type,text,title,collection`，其中 `title` 可空，`collection` 缺省时使用网页当前选中的知识集 ID。多行字段需用双引号包围。导入上限为每批 1,000 条。重复文本在同一知识集内跳过；格式错误会给出行号，整批回滚。
+
+脚本使用 `POST /api/v1/items/import`。管理员在服务器 `.env` 配置一个高熵 `ARENA_IMPORT_TOKEN`，重新创建 Web 容器后生效。令牌仅用于写入导入接口。知识集 ID 可从管理员登录后的 `GET /api/library` 响应中查看。以下示例假定知识集 ID 为 1，调用者已导出同一枚令牌。
+
+```sh
+curl -fsS http://localhost:8765/api/v1/items/import \
+  -H "Authorization: Bearer $ARENA_IMPORT_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary @- <<'JSON'
+{
+  "collection": 1,
+  "items": [
+    {"type": "knowledge", "text": "Water forms from diatomic hydrogen and diatomic oxygen."},
+    {"type": "passage", "title": "早发白帝城", "text": "朝辞白帝彩云间，千里江陵一日还。\n两岸猿声啼不住，轻舟已过万重山。"}
+  ]
+}
+JSON
+```
+
+响应为 `{"added": 2, "skipped": 0}`。每行也可单独指定 `collection`。成功入队后 worker 自动生成卡片，模型出错会重试，连续三次失败后可在管理页重新生成。刷新成功时才替换旧卡。
+
+## 模型与录音
+
+| 用途 | 默认模型 | 密钥 | 可覆盖配置 |
+| --- | --- | --- | --- |
+| 自学与 PK 出题 | MiniMax-M3.1-Flash | MINIMAX_API_KEY | CARD_MODEL_URL、CARD_MODEL、CARD_MODEL_KEY |
+| 语音判题 | stepaudio-3-chat-preview | STEPFUN_API_KEY | VOICE_MODEL_URL、VOICE_MODEL、VOICE_MODEL_KEY |
+
+模型配置使用上述提供商兼容的 Chat Completions 接口。语音适配器发送单声道 PCM WAV，只在内存中处理录音，保存逐空结果和评级。配置 `MODEL_PROXY` 可为模型请求指定 HTTP 代理；容器内的代理地址须能从容器访问。
+
+PK 的 Stop & submit 会结束采样，将录音的 SHA-256 摘要发送给服务器登记顺序，再上传录音。服务器校验内容与摘要一致，并按登记顺序结算。每题最多一分。先手判题尚未返回时，后手的正确结果会等待。刷新比赛页可重连到当前回合；后台 worker 也会推进已超时的对局。
+
+## 数据迁移
+
+迁移前暂停写入，然后归档卷。备份包含账号、哈希后的密码、复习进度、卡片版本、待处理任务、比赛记录和 Django 会话密钥。
+
+```sh
+docker compose stop web worker
+docker compose run --rm --no-deps -T --entrypoint tar web -C /data -czf - . > arena-data.tgz
+docker compose up -d
+```
+
+将归档和环境配置安全地拷到新服务器，在**新的空数据卷**中恢复，再启动并迁移数据库：
+
+```sh
+docker compose build web
+docker compose run --rm --no-deps -T --entrypoint tar web -C /data -xzf - < arena-data.tgz
+docker compose up -d
+```
+
+使用局域网 HTTPS 时，Caddy 的签发密钥单独保存在 `lan_tls` 卷中。迁移此卷可保留设备已有的信任关系；重新签发时需在设备上信任新的根证书。
+
+## 本地开发与验证
+
+```sh
+PY=/home/rlan/anaconda3/envs/mykik_py311/bin/python
+"$PY" -m pip install -r requirements.txt
+"$PY" manage.py migrate
+"$PY" manage.py createsuperuser
+"$PY" manage.py runserver 127.0.0.1:8000
+# 另一个终端使用同一解释器与相同的模型环境变量
+"$PY" manage.py worker
+```
+
+本地运行使用 `.data/`，也可以用 `ARENA_DATA` 指向独立目录。Django 本地进程读取已导出的环境变量，Compose 从 shell 和 `.env` 读取配置。
+
+```sh
+"$PY" manage.py test
+"$PY" manage.py makemigrations --check --dry-run
+```
+
+回归测试覆盖访问权限、幂等导入、卡片换版、FSRS、语音判题故障、匹配交集、提交顺序、奖牌和断线结算。测试使用独立数据库及模拟模型，无需模型额度。

@@ -1,0 +1,5 @@
+Django==5.2.18
+fsrs==6.3.2
+gunicorn==23.0.0
+httpx==0.28.1
+whitenoise==6.12.0

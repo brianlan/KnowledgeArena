@@ -1,0 +1,52 @@
+x-app: &app
+  image: knowledgearena:local
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    ARENA_DATA: /data
+    MINIMAX_API_KEY: ${MINIMAX_API_KEY:-}
+    STEPFUN_API_KEY: ${STEPFUN_API_KEY:-}
+  volumes:
+    - arena_data:/data
+services:
+  migrate:
+    <<: *app
+    pull_policy: never
+    command: ["python", "manage.py", "migrate", "--noinput"]
+  web:
+    <<: *app
+    build: .
+    ports:
+      - "${ARENA_BIND:-127.0.0.1}:${ARENA_PORT:-8765}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+  worker:
+    <<: *app
+    pull_policy: never
+    command: ["python", "manage.py", "worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+  lan:
+    image: caddy:2.10-alpine
+    profiles: ["lan"]
+    restart: unless-stopped
+    ports:
+      - "${ARENA_LAN_IP:-127.0.0.1}:${ARENA_TLS_PORT:-8766}:443"
+    environment:
+      ARENA_LAN_IP: ${ARENA_LAN_IP:-127.0.0.1}
+      NO_PROXY: web,localhost,127.0.0.1
+      no_proxy: web,localhost,127.0.0.1
+    volumes:
+      - ./Caddyfile.lan:/etc/caddy/Caddyfile:ro
+      - lan_tls:/data
+    depends_on:
+      - web
+volumes:
+  arena_data:
+  # Named TLS state keeps the LAN certificate authority stable after a restart.
+  lan_tls:

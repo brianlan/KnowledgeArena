@@ -1,0 +1,147 @@
+import uuid
+
+from django.conf import settings
+from django.db import models
+from django.db.models import Q
+from django.utils import timezone
+
+USER = settings.AUTH_USER_MODEL
+
+
+class Collection(models.Model):
+    name = models.CharField(max_length=120, unique=True)
+    tags = models.JSONField(default=list)
+
+
+class Item(models.Model):
+    collection = models.ForeignKey(
+        Collection, on_delete=models.PROTECT, related_name="items"
+    )
+    kind = models.CharField(max_length=12)
+    title = models.CharField(max_length=240, blank=True)
+    text = models.TextField()
+    archived = models.BooleanField(default=False)
+    revision = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["collection", "text"], name="unique_collection_text"
+            )
+        ]
+
+
+class Card(models.Model):
+    item = models.ForeignKey(Item, on_delete=models.PROTECT, related_name="cards")
+    content = models.JSONField()
+    active = models.BooleanField(default=True)
+    created = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["item"], condition=Q(active=True), name="one_active_card"
+            )
+        ]
+
+
+class Progress(models.Model):
+    user = models.ForeignKey(USER, on_delete=models.CASCADE)
+    item = models.ForeignKey(Item, on_delete=models.PROTECT, related_name="progress")
+    memory = models.JSONField()
+    due = models.DateTimeField(db_index=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["user", "item"], name="one_memory")
+        ]
+
+
+class Study(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    user = models.OneToOneField(USER, on_delete=models.CASCADE)
+    cards = models.JSONField()
+    position = models.PositiveIntegerField(default=0)
+    skips = models.PositiveIntegerField(default=0)
+    result = models.JSONField(null=True)
+    claim = models.CharField(max_length=40, blank=True)
+    claimed_at = models.DateTimeField(null=True)
+
+
+class Review(models.Model):
+    user = models.ForeignKey(USER, on_delete=models.CASCADE)
+    card = models.ForeignKey(Card, on_delete=models.PROTECT)
+    grade = models.CharField(max_length=1)
+    units = models.JSONField(default=list)
+    elapsed_ms = models.PositiveIntegerField(null=True)
+    at = models.DateTimeField(default=timezone.now, db_index=True)
+
+
+class Ticket(models.Model):
+    user = models.OneToOneField(USER, on_delete=models.CASCADE)
+    collections = models.JSONField()
+    minimum = models.PositiveIntegerField()
+    maximum = models.PositiveIntegerField()
+    seen = models.DateTimeField(default=timezone.now)
+
+
+class Duel(models.Model):
+    a = models.ForeignKey(USER, on_delete=models.PROTECT, related_name="duels_a")
+    b = models.ForeignKey(USER, on_delete=models.PROTECT, related_name="duels_b")
+    scope = models.JSONField()
+    size = models.PositiveIntegerField()
+    mode = models.CharField(max_length=10)
+    state = models.CharField(max_length=16, default="invited", db_index=True)
+    ready_a = models.BooleanField(default=False)
+    ready_b = models.BooleanField(default=False)
+    number = models.PositiveIntegerField(default=1)
+    clock = models.DateTimeField(null=True)
+    winner = models.ForeignKey(
+        USER, null=True, on_delete=models.PROTECT, related_name="medals"
+    )
+    message = models.CharField(max_length=200, blank=True)
+    created = models.DateTimeField(default=timezone.now)
+
+
+class Round(models.Model):
+    duel = models.ForeignKey(Duel, on_delete=models.CASCADE, related_name="rounds")
+    number = models.PositiveIntegerField()
+    item = models.ForeignKey(Item, on_delete=models.PROTECT)
+    content = models.JSONField(null=True)
+    winner = models.ForeignKey(USER, null=True, on_delete=models.PROTECT)
+    outcome = models.CharField(max_length=16, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["duel", "number"], name="number_in_duel"),
+            models.UniqueConstraint(fields=["duel", "item"], name="item_in_duel"),
+        ]
+
+
+class Submission(models.Model):
+    round = models.ForeignKey(
+        Round, on_delete=models.CASCADE, related_name="submissions"
+    )
+    user = models.ForeignKey(USER, on_delete=models.PROTECT)
+    digest = models.CharField(max_length=64, default="")
+    stopped = models.DateTimeField(default=timezone.now)
+    expires = models.DateTimeField()
+    status = models.CharField(max_length=12, default="upload")
+    units = models.JSONField(default=list)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["round", "user"], name="one_submission")
+        ]
+
+
+class Job(models.Model):
+    item = models.ForeignKey(Item, on_delete=models.CASCADE)
+    round = models.OneToOneField(Round, null=True, on_delete=models.CASCADE)
+    revision = models.PositiveIntegerField()
+    state = models.CharField(max_length=12, default="queued", db_index=True)
+    attempts = models.PositiveIntegerField(default=0)
+    available = models.DateTimeField(default=timezone.now)
+    lease = models.CharField(max_length=40, blank=True)
+    error = models.CharField(max_length=240, blank=True)
+    source = models.JSONField(null=True)

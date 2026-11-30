@@ -1,0 +1,27 @@
+from django.urls import path
+
+from . import catalog, duels, practice, views
+
+urlpatterns = [path("", views.shell)]
+for route, view in {
+    "me": views.me,
+    "login": views.signin,
+    "logout": views.signout,
+    "home": views.home,
+    "leaderboard": views.leaderboard,
+    "library": catalog.library,
+    "admin/collection": catalog.save_collection,
+    "admin/import": catalog.import_web,
+    "v1/items/import": catalog.import_api,
+    "admin/item": catalog.update_item,
+    "admin/member": catalog.member,
+    "study/start": practice.start,
+    "study/current": practice.current,
+    "study/act": practice.act,
+    "arena": duels.lobby,
+    "arena/enter": duels.enter,
+    "arena/<int:pk>": duels.room,
+    "arena/<int:pk>/act": duels.command,
+    "arena/<int:pk>/audio": duels.submit_audio,
+}.items():
+    urlpatterns.append(path("api/" + route, view))

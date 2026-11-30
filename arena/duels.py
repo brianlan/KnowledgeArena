@@ -1,0 +1,394 @@
+import hashlib
+import random
+import re
+from datetime import timedelta
+
+from django.contrib.auth.models import User
+from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
+
+from . import ai
+from .common import Problem, audio_file, endpoint, integer, nickname, scope
+from .jobs import material
+from .models import Duel, Item, Job, Round, Submission, Ticket
+
+LIVE = ("generating", "ready", "playing", "reveal")
+ROUND_SECONDS = 30
+REVEAL_SECONDS = 6
+
+
+def involving(user):
+    return Duel.objects.filter(Q(a=user) | Q(b=user))
+
+
+def pool(ids):
+    return Item.objects.filter(
+        collection_id__in=ids, archived=False, cards__active=True
+    )
+
+
+def expire_invites(now):
+    Duel.objects.filter(
+        state="invited", created__lt=now - timedelta(minutes=10)
+    ).update(state="cancelled", message="The invitation expired.")
+
+
+def prepare(duel):
+    ids = list(pool(duel.scope).values_list("id", flat=True))
+    if len(ids) < duel.size:
+        raise Problem("There are too few ready items in the selected collections.")
+    selected = random.sample(ids, duel.size)
+    items = Item.objects.in_bulk(selected)
+    for i, pk in enumerate(selected, 1):
+        item = items[pk]
+        turn = Round.objects.create(duel=duel, number=i, item=item)
+        Job.objects.create(
+            item=item, round=turn, revision=item.revision, source=material(item)
+        )
+    Ticket.objects.filter(user_id__in=[duel.a_id, duel.b_id]).delete()
+    Duel.objects.filter(
+        Q(a_id__in=[duel.a_id, duel.b_id]) | Q(b_id__in=[duel.a_id, duel.b_id]),
+        state="invited",
+    ).exclude(pk=duel.pk).update(
+        state="cancelled", message="A player joined another match."
+    )
+    duel.state = "generating"
+    duel.save(update_fields=["state"])
+
+
+def resolve(turn, deadline, now):
+    for s in turn.submissions.order_by("stopped", "id"):
+        if s.status in ("upload", "grading") and s.expires <= now:
+            s.status = "missed" if s.status == "upload" else "error"
+            s.save(update_fields=["status"])
+        if s.status in ("upload", "grading"):
+            return "", None
+        if s.status == "error":
+            return "void", None
+        if s.status == "correct":
+            return "point", s.user_id
+    if deadline <= now or turn.submissions.count() == 2:
+        return "no_point", None
+    return "", None
+
+
+def advance(duel, now):
+    if duel.state == "ready" and duel.clock and duel.clock <= now:
+        duel.state, duel.message = "cancelled", "The ready check expired."
+        duel.save(update_fields=["state", "message"])
+    while duel.state in ("playing", "reveal"):
+        turn = duel.rounds.get(number=duel.number)
+        if duel.state == "playing":
+            deadline = duel.clock + timedelta(seconds=ROUND_SECONDS)
+            outcome, winner = resolve(turn, deadline, now)
+            if not outcome:
+                return
+            turn.outcome, turn.winner_id = outcome, winner
+            turn.save(update_fields=["outcome", "winner"])
+            duel.state = "reveal"
+            # A room with no connected players still follows its original timetable.
+            settled = now if turn.submissions.exists() else deadline
+            duel.clock = settled + timedelta(seconds=REVEAL_SECONDS)
+        elif duel.clock > now:
+            return
+        elif duel.number < duel.size:
+            duel.number += 1
+            duel.state = "playing"
+        else:
+            sa = duel.rounds.filter(winner_id=duel.a_id).count()
+            sb = duel.rounds.filter(winner_id=duel.b_id).count()
+            if not duel.rounds.exclude(outcome="void").exists():
+                duel.state, duel.message = (
+                    "cancelled",
+                    "All rounds were void. No medal was awarded.",
+                )
+            else:
+                duel.state = "finished"
+                duel.winner_id = (
+                    duel.a_id if sa > sb else duel.b_id if sb > sa else None
+                )
+        duel.save(update_fields=["state", "clock", "number", "message", "winner"])
+
+
+def maintain_rooms():
+    now = timezone.now()
+    expire_invites(now)
+    ids = Duel.objects.filter(
+        state__in=["ready", "playing", "reveal"], clock__lte=now
+    ).values_list("pk", flat=True)
+    for pk in list(ids):
+        with transaction.atomic():
+            advance(Duel.objects.get(pk=pk), now)
+
+
+def available(user):
+    for duel in involving(user).filter(state__in=LIVE):
+        advance(duel, timezone.now())
+        if duel.state in LIVE:
+            return False
+    return True
+
+
+def summary(duel):
+    return {
+        "id": duel.pk,
+        "a": {"id": duel.a_id, "name": nickname(duel.a)},
+        "b": {"id": duel.b_id, "name": nickname(duel.b)},
+        "mode": duel.mode,
+        "size": duel.size,
+        "state": duel.state,
+        "winner": duel.winner_id,
+        "message": duel.message,
+    }
+
+
+@endpoint()
+@transaction.atomic
+def lobby(request):
+    now = timezone.now()
+    expire_invites(now)
+    Ticket.objects.filter(seen__lt=now - timedelta(seconds=90)).delete()
+    ticket = Ticket.objects.filter(user=request.user).first()
+    if ticket:
+        ticket.seen = now
+        ticket.save(update_fields=["seen"])
+    available(request.user)
+    query = involving(request.user).select_related("a", "b").order_by("-id")
+    return {
+        "ticket": (
+            {
+                "minimum": ticket.minimum,
+                "maximum": ticket.maximum,
+                "collections": ticket.collections,
+            }
+            if ticket
+            else None
+        ),
+        "rooms": [summary(d) for d in query.filter(state__in=(*LIVE, "invited"))],
+        "history": [
+            summary(d) for d in query.filter(state__in=("finished", "cancelled"))[:8]
+        ],
+        "players": [
+            {"id": u.id, "name": nickname(u)}
+            for u in User.objects.filter(is_active=True).exclude(pk=request.user.pk)
+        ],
+    }
+
+
+@endpoint("POST")
+@transaction.atomic
+def enter(request):
+    d = request.payload
+    mode = d.get("mode")
+    if mode == "leave":
+        Ticket.objects.filter(user=request.user).delete()
+        return {"ok": True}
+    if not available(request.user):
+        raise Problem("Finish your active match first.", 409)
+    ids = scope(d)
+    if mode == "invite":
+        other = (
+            User.objects.filter(pk=integer(d.get("player")), is_active=True)
+            .exclude(pk=request.user.pk)
+            .first()
+        )
+        size = integer(d.get("size"), "question count", 1, 100)
+        if not other or not available(other):
+            raise Problem("This player is unavailable.")
+        if pool(ids).count() < size:
+            raise Problem("The selected collections have too few ready items.")
+        expire_invites(timezone.now())
+        existing = Duel.objects.filter(a=request.user, b=other, state="invited").first()
+        if existing:
+            raise Problem("You already have a pending invitation for this player.", 409)
+        duel = Duel.objects.create(
+            a=request.user, b=other, size=size, scope=ids, mode="invite"
+        )
+        return {"room": duel.pk}
+    if mode != "match":
+        raise Problem("Choose an invitation or matchmaking.")
+    low = integer(d.get("minimum"), "minimum questions", 1, 100)
+    high = integer(d.get("maximum"), "maximum questions", low, 100)
+    if pool(ids).count() < low:
+        raise Problem("The selected collections have too few ready items.")
+    others = (
+        Ticket.objects.filter(
+            seen__gt=timezone.now() - timedelta(seconds=90),
+            minimum__lte=high,
+            maximum__gte=low,
+        )
+        .exclude(user=request.user)
+        .order_by("?")
+    )
+    for other in others:
+        shared = sorted(set(ids).intersection(other.collections))
+        maximum = min(high, other.maximum, pool(shared).count())
+        minimum = max(low, other.minimum)
+        if maximum >= minimum and available(other.user):
+            duel = Duel.objects.create(
+                a=other.user,
+                b=request.user,
+                scope=shared,
+                size=random.randint(minimum, maximum),
+                mode="match",
+            )
+            prepare(duel)
+            return {"room": duel.pk}
+    Ticket.objects.update_or_create(
+        user=request.user,
+        defaults={
+            "collections": ids,
+            "minimum": low,
+            "maximum": high,
+            "seen": timezone.now(),
+        },
+    )
+    return {"queued": True}
+
+
+def own_room(user, pk):
+    duel = involving(user).filter(pk=pk).select_related("a", "b").first()
+    if not duel:
+        raise Problem("Match not found.", 404)
+    return duel
+
+
+def room_data(duel, user):
+    now = timezone.now()
+    advance(duel, now)
+    data = {
+        **summary(duel),
+        "number": duel.number,
+        "time": now,
+        "clock": duel.clock,
+        "ready_a": duel.ready_a,
+        "ready_b": duel.ready_b,
+        "collections": list(duel_collections(duel)),
+        "score_a": duel.rounds.filter(winner_id=duel.a_id).count(),
+        "score_b": duel.rounds.filter(winner_id=duel.b_id).count(),
+    }
+    if duel.state == "generating":
+        data["generated"] = duel.rounds.exclude(content=None).count()
+    if duel.state in ("playing", "reveal", "finished"):
+        turn = duel.rounds.select_related("item").get(number=duel.number)
+        data["deadline"] = (
+            duel.clock + timedelta(seconds=ROUND_SECONDS)
+            if duel.state == "playing"
+            else None
+        )
+        if duel.state != "playing" or now >= duel.clock:
+            data["prompt"] = turn.content["prompt"]
+            data["title"] = turn.item.title
+            sub = turn.submissions.filter(user=user).first()
+            data["submission"] = sub.status if sub else None
+        if duel.state in ("reveal", "finished"):
+            data["back"] = turn.content
+            data["outcome"], data["point"] = turn.outcome, turn.winner_id
+            data["units"] = sub.units if sub else []
+    return data
+
+
+def duel_collections(duel):
+    from .models import Collection
+
+    return Collection.objects.filter(id__in=duel.scope).values_list("name", flat=True)
+
+
+@endpoint()
+@transaction.atomic
+def room(request, pk):
+    expire_invites(timezone.now())
+    return room_data(own_room(request.user, pk), request.user)
+
+
+@endpoint("POST")
+@transaction.atomic
+def command(request, pk):
+    expire_invites(timezone.now())
+    duel = own_room(request.user, pk)
+    action = request.payload.get("action")
+    advance(duel, timezone.now())
+    if action == "accept" and duel.state == "invited" and request.user.pk == duel.b_id:
+        if not available(duel.a) or not available(duel.b):
+            raise Problem("A player is already in a match.", 409)
+        prepare(duel)
+    elif action == "cancel" and duel.state == "invited":
+        duel.state, duel.message = "cancelled", "Invitation closed."
+        duel.save(update_fields=["state", "message"])
+    elif action == "ready" and duel.state == "ready":
+        if request.user.pk == duel.a_id:
+            duel.ready_a = True
+        else:
+            duel.ready_b = True
+        if duel.ready_a and duel.ready_b:
+            duel.state, duel.clock = "playing", timezone.now() + timedelta(seconds=3)
+        duel.save()
+    elif action == "stop":
+        n = integer(request.payload.get("number"))
+        if duel.state != "playing" or n != duel.number:
+            raise Problem("This round has closed.", 409)
+        now = timezone.now()
+        if not duel.clock <= now < duel.clock + timedelta(seconds=ROUND_SECONDS):
+            raise Problem("The answer window is closed.", 409)
+        turn = duel.rounds.get(number=n)
+        digest = request.payload.get("digest")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise Problem("A recording digest is required.")
+        sub, created = Submission.objects.get_or_create(
+            round=turn,
+            user=request.user,
+            defaults={
+                "stopped": now,
+                "expires": now + timedelta(seconds=20),
+                "digest": digest,
+            },
+        )
+        if not created and sub.digest != digest:
+            raise Problem("An answer was already submitted.", 409)
+        return {"submission": sub.pk}
+    else:
+        raise Problem("This action is unavailable.", 409)
+    return room_data(duel, request.user)
+
+
+@endpoint("POST")
+def submit_audio(request, pk):
+    audio = audio_file(request)
+    sid = integer(request.payload.get("submission"))
+    with transaction.atomic():
+        duel = own_room(request.user, pk)
+        sub = (
+            Submission.objects.select_related("round__item")
+            .filter(pk=sid, user=request.user, round__duel=duel)
+            .first()
+        )
+        if (
+            not sub
+            or sub.status != "upload"
+            or sub.expires <= timezone.now()
+            or sub.round.outcome
+        ):
+            raise Problem("This submission has closed.", 409)
+        if sub.digest and hashlib.sha256(audio).hexdigest() != sub.digest:
+            raise Problem("The upload does not match the submitted recording.", 409)
+        sub.status, sub.expires = "grading", timezone.now() + timedelta(minutes=4)
+        sub.save(update_fields=["status", "expires"])
+    units = []
+    for attempt in range(2):
+        try:
+            units = ai.judge(sub.round.item.kind, sub.round.content, audio)
+            break
+        except ai.ModelError:
+            if attempt == 1:
+                break
+    with transaction.atomic():
+        status = (
+            ("correct" if all(x == "complete" for x in units) else "incorrect")
+            if units
+            else "error"
+        )
+        Submission.objects.filter(pk=sub.pk, status="grading").update(
+            status=status, units=units
+        )
+        return room_data(own_room(request.user, pk), request.user)

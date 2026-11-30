@@ -1,0 +1,30 @@
+{
+  "projectId": "16725643220407350016",
+  "title": "KnowledgeArena",
+  "designSystem": {
+    "name": "KnowledgeArena",
+    "asset": "assets/40d69fafb7714bf1bda61b7415e7dc67",
+    "source": "DESIGN.md"
+  },
+  "screens": [
+    {
+      "id": "a675c5ef037044a78d413e1811ced892",
+      "title": "Training room",
+      "deviceType": "DESKTOP",
+      "html": "designs/training-room.html",
+      "screenshot": "designs/training-room.png"
+    },
+    {
+      "id": "5e087fd9ba4d4eb2bd5b15eaac3cea1b",
+      "title": "Focused Study - Voice Recall",
+      "deviceType": "MOBILE",
+      "html": "designs/study-mobile.html",
+      "screenshot": "designs/study-mobile.png"
+    },
+    {
+      "id": "bde076dc10e94174be4e48a4473a8cce",
+      "title": "Duel Track Illustration",
+      "file": "designs/duel-track.svg"
+    }
+  ]
+}

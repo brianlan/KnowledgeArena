@@ -1,0 +1,6 @@
+*
+!manage.py
+!requirements.txt
+!arena/
+!arena/**
+**/__pycache__/
