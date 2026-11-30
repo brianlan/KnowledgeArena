@@ -8,6 +8,13 @@ from django.utils import timezone
 USER = settings.AUTH_USER_MODEL
 
 
+class LanguagePreference(models.Model):
+    DEFAULT = "zh-CN"
+    CHOICES = {"zh-CN": "简体中文", "en": "English"}
+    user = models.OneToOneField(USER, on_delete=models.CASCADE, primary_key=True)
+    language = models.CharField(max_length=5, choices=CHOICES, default=DEFAULT)
+
+
 class Collection(models.Model):
     name = models.CharField(max_length=120, unique=True)
     tags = models.JSONField(default=list)

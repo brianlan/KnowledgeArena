@@ -12,6 +12,8 @@ import {
   blank
 } from './core.js';
 
+import { render, msg, setMessage } from './i18n.js';
+
 function options(rows, id) {
   return rows
     .map((c) => `<option value="${c.id}" ${c.id === id ? 'selected' : ''}>${esc(c.name)}</option>`)
@@ -24,31 +26,35 @@ export async function library(root, manage = false, initial = '') {
   async function load() {
     const qs = new URLSearchParams({ page, collection: filter, q: term, manage: manage ? '1' : '0' });
     const data = await api('library?' + qs);
-    root.innerHTML =
+    render(
+      root,
       heading(
         manage ? 'Manage library' : 'Library',
         manage
-          ? '<a class="btn secondary" href="#admin">Admin tools</a>'
+          ? '<a class="btn secondary" href="#admin" data-msg>Admin tools</a>'
           : filter
-            ? '<a class="btn accent" href="#study/' + Number(filter) + '">Study this collection</a>'
+            ? '<a class="btn accent" href="#study/' +
+              Number(filter) +
+              '" data-msg>Study this collection</a>'
             : ''
       ) +
-      `<form class="searchbar panel"><label class="field"><span>Search items</span><input type="search" name="q" value="${esc(term)}"></label>${field('Collection', `<select name="collection"><option value="">All collections</option>${options(data.collections, Number(filter))}</select>`)}<button>Apply filters</button></form><div class="section-head"><h2>Learning items</h2><span class="meta">${data.total} items</span></div><div class="list">` +
-      (data.items
-        .map(
-          (i) =>
-            `<article class="entry panel" data-id="${i.id}"><div class="row-between"><span class="eyebrow">${kind(i.type)} · ${esc(i.collection_name)}</span><span class="tag">${i.archived ? 'Archived' : i.ready ? 'Ready' : i.job?.state === 'failed' ? 'Failed' : 'Preparing'}</span></div>${i.title ? `<h3>${esc(i.title)}</h3>` : ''}<p class="source">${esc(i.text)}</p>${
-              manage
-                ? `<small>Generation: ${esc(i.job?.state || '—')} ${esc(i.job?.error || '')}</small>
-       ${i.card ? `<details><summary>Preview active card</summary><p class="source">${blank(i.card.prompt)}</p>${back(i.card)}</details>` : ''}
-       ${i.archived ? '' : `<details><summary>Edit item</summary><form class="edit">${field('Collection', '<select name="collection">' + options(data.collections, i.collection) + '</select>')}${field('Title', '<input name="title" maxlength="240" value="' + esc(i.title) + '">')}${field('Source text', '<textarea rows="4" name="text" required>' + esc(i.text) + '</textarea>')}<p class="muted">Edits keep review history. For a different learning goal, archive this item and import a new one.</p><button>Save and regenerate</button></form></details>`}
-       <div class="actions">${i.archived ? '<button class="outline" data-job="restore">Restore</button>' : '<button class="secondary" data-job="refresh">Generate new card</button><button class="outline danger" data-job="archive">Archive</button>'}</div>`
-                : ''
-            }</article>`
-        )
-        .join('') || empty('No items match this selection.')) +
-      '</div>' +
-      `<div class="actions">${page > 1 ? '<button id="prev" class="outline">Previous page</button>' : ''}${page * 25 < data.total ? '<button id="more" class="outline">Next page</button>' : ''}</div>`;
+        `<form class="searchbar panel"><label class="field"><span data-msg>Search items</span><input type="search" name="q" value="${esc(term)}"></label>${field('Collection', `<select name="collection"><option value="" data-msg>All collections</option>${options(data.collections, Number(filter))}</select>`)}<button data-msg>Apply filters</button></form><div class="section-head"><h2 data-msg>Learning items</h2><span class="meta">${msg('{count} items', { count: data.total })}</span></div><div class="list">` +
+        (data.items
+          .map(
+            (i) =>
+              `<article class="entry panel" data-id="${i.id}"><div class="row-between"><span class="eyebrow">${kind(i.type)} · ${esc(i.collection_name)}</span><span class="tag">${msg(i.archived ? 'Archived' : i.ready ? 'Ready' : i.job?.state === 'failed' ? 'Failed' : 'Preparing')}</span></div>${i.title ? `<h3>${esc(i.title)}</h3>` : ''}<p class="source">${esc(i.text)}</p>${
+                manage
+                  ? `<small>${msg('Generation')} · ${msg(i.job?.state || '—')} ${i.job?.error ? msg(i.job.error) : ''}</small>
+       ${i.card ? `<details><summary data-msg>Preview active card</summary><p class="source">${blank(i.card.prompt)}</p>${back(i.card)}</details>` : ''}
+       ${i.archived ? '' : `<details><summary data-msg>Edit item</summary><form class="edit">${field('Collection', '<select name="collection">' + options(data.collections, i.collection) + '</select>')}${field('Title', '<input name="title" maxlength="240" value="' + esc(i.title) + '">')}${field('Source text', '<textarea rows="4" name="text" required>' + esc(i.text) + '</textarea>')}<p class="muted" data-msg>Edits keep review history. For a different learning goal, archive this item and import a new one.</p><button data-msg>Save and regenerate</button></form></details>`}
+       <div class="actions">${i.archived ? '<button class="outline" data-job="restore" data-msg>Restore</button>' : '<button class="secondary" data-job="refresh" data-msg>Generate new card</button><button class="outline danger" data-job="archive" data-msg>Archive</button>'}</div>`
+                  : ''
+              }</article>`
+          )
+          .join('') || empty('No items match this selection.')) +
+        '</div>' +
+        `<div class="actions">${page > 1 ? '<button id="prev" class="outline" data-msg>Previous page</button>' : ''}${page * 25 < data.total ? '<button id="more" class="outline" data-msg>Next page</button>' : ''}</div>`
+    );
     formAction(
       '.searchbar',
       async (e) => {
@@ -103,26 +109,44 @@ export async function library(root, manage = false, initial = '') {
 export async function admin(root) {
   const data = await api('library?manage=1');
   const chooser = `<select name="collection" required>${options(data.collections)}</select>`;
-  root.innerHTML =
-    heading('Admin tools', '<a href="#manage" class="btn secondary">Manage items &amp; jobs</a>') +
-    `<div class="columns"><section class="panel"><h2>Import learning items</h2>
-    <form id="import">${field('Collection', chooser)}${field('Input format', '<select name="format"><option value="knowledge">Knowledge · one item per line</option><option value="passage">Passage · preserve line breaks</option><option value="csv">Mixed items · CSV file</option></select>')}
-    <div id="source-fields"></div><button class="accent">Import items</button><p id="report" role="status"></p></form></section>
-    <div class="stack"><section class="panel"><h2>Collections</h2><form id="collection">${field('Edit collection', `<select name="id"><option value="">Create new collection</option>${options(data.collections)}</select>`)}${field('Name', '<input name="name" maxlength="120" required>')}${field('Tags, comma separated', '<input name="tags">')}<button>Save collection</button></form></section>
-    <section class="panel"><h2>Create student</h2><form id="member">${field('Username', '<input name="username" autocomplete="off" required>')}${field('Display name', '<input name="nickname" required>')}${field('Initial password', '<input type="password" name="password" minlength="8" maxlength="128" autocomplete="new-password" required>')}<button>Create account</button></form></section></div></div>`;
+  render(
+    root,
+    heading(
+      'Admin tools',
+      '<a href="#manage" class="btn secondary" data-msg>Manage items &amp; jobs</a>'
+    ) +
+      `<div class="columns"><section class="panel"><h2 data-msg>Import learning items</h2>
+    <form id="import">${field('Collection', chooser)}${field('Input format', '<select name="format"><option value="knowledge" data-msg>Knowledge · one item per line</option><option value="passage" data-msg>Passage · preserve line breaks</option><option value="csv" data-msg>Mixed items · CSV file</option></select>')}
+    <div id="source-fields"></div><button class="accent" data-msg>Import items</button><p id="report" role="status"></p></form></section>
+    <div class="stack"><section class="panel"><h2 data-msg>Collections</h2><form id="collection">${field('Edit collection', `<select name="id"><option value="" data-msg>Create new collection</option>${options(data.collections)}</select>`)}${field('Name', '<input name="name" maxlength="120" required>')}${field('Tags, comma separated', '<input name="tags">')}<button data-msg>Save collection</button></form></section>
+    <section class="panel"><h2 data-msg>Create student</h2><form id="member">${field('Username', '<input name="username" autocomplete="off" required>')}${field('Display name', '<input name="nickname" required>')}${field('Initial password', '<input type="password" name="password" minlength="8" maxlength="128" autocomplete="new-password" required>')}<button data-msg>Create account</button></form></section></div></div>`
+  );
   const input = root.querySelector('#import');
   function fields() {
     const fmt = input.elements.format.value;
-    root.querySelector('#source-fields').innerHTML =
+    render(
+      root.querySelector('#source-fields'),
       fmt === 'csv'
-        ? field('UTF-8 CSV file', '<input type="file" name="file" accept=".csv,text/csv" required>') +
-          '<p class="muted">Columns: type, text, title (optional), collection (optional ID). Quote multiline passages.</p>'
+        ? field(
+            'UTF-8 CSV file',
+            '<span class="file-picker"><input type="file" name="file" accept=".csv,text/csv" required><span class="btn outline" data-msg>Choose file</span><small id="file-name" data-msg>No file selected</small></span>'
+          ) +
+            '<p class="muted" data-msg>Columns: type, text, title (optional), collection (optional ID). Quote multiline passages.</p>'
         : (fmt === 'passage' ? field('Title (optional)', '<input name="title" maxlength="240">') : '') +
-          field(
-            fmt === 'passage' ? 'Original passage' : 'Knowledge points',
-            '<textarea name="text" rows="7" required></textarea>'
-          );
+            field(
+              fmt === 'passage' ? 'Original passage' : 'Knowledge points',
+              '<textarea name="text" rows="7" required></textarea>'
+            )
+    );
   }
+  input.addEventListener('change', (event) => {
+    if (event.target.name !== 'file') return;
+    const filename = root.querySelector('#file-name');
+    if (event.target.files.length) {
+      delete filename.dataset.msg;
+      filename.textContent = event.target.files[0].name;
+    } else setMessage(filename, 'No file selected');
+  });
   fields();
   input.elements.format.onchange = fields;
   formAction(
@@ -144,8 +168,11 @@ export async function admin(root) {
         body = { collection: input.elements.collection.value, items };
       }
       const result = await api('admin/import', body);
-      root.querySelector('#report').textContent =
-        `${result.added} queued for generation · ${result.skipped} duplicates skipped.`;
+      setMessage(
+        root.querySelector('#report'),
+        '{added} queued for generation · {skipped} duplicates skipped.',
+        result
+      );
     },
     root
   );

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ language }}">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
@@ -9,9 +9,9 @@
     <link rel="icon" href="/static/arena/mark.svg" type="image/svg+xml" />
   </head>
   <body>
-    <a class="skip-link" href="#main">Skip to content</a>
+    <a class="skip-link" href="#main" data-msg="Skip to content">{% if language == "en" %}Skip to content{% else %}跳到主要内容{% endif %}</a>
     <header id="mast"></header>
-    <main id="main" tabindex="-1"><p>Loading KnowledgeArena…</p></main>
+    <main id="main" tabindex="-1"><p data-msg="Loading KnowledgeArena…">{% if language == "en" %}Loading KnowledgeArena…{% else %}正在加载 KnowledgeArena…{% endif %}</p></main>
     <div id="notice" role="status" aria-live="polite" hidden></div>
     <script type="module" src="/static/arena/app.js"></script>
   </body>

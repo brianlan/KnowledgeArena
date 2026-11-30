@@ -1,6 +1,6 @@
 # KnowledgeArena
 
-面向电脑和手机浏览器的英文语音学习与双人抢答应用。管理员组织知识集并导入材料，学生通过填空、口答和间隔复习学习，也可以参加邀请赛和匹配赛。[首版规则](docs/v1-rules.md) · [Stitch 设计稿](.stitch/designs/training-room.png)
+面向电脑和手机浏览器的语音学习与双人抢答应用。顶部可随时切换简体中文或 English，默认简体中文。登录后语言偏好随账号同步，学习材料、题目、答案和解释使用原文语言。管理员组织知识集并导入材料，学生通过填空、口答和间隔复习学习，也可以参加邀请赛和匹配赛。[首版规则](docs/v1-rules.md) · [Stitch 设计稿](.stitch/designs/training-room.png)
 
 ## 启动
 
@@ -12,7 +12,7 @@ docker compose up --build -d
 docker compose exec web python manage.py createsuperuser
 ```
 
-电脑打开 [本机应用](http://localhost:8765)。登录管理员账号后，在 **Manage** 创建学生和知识集、导入材料。在 **Manage items & jobs** 可以查看出题状态、预览卡片、重生成、修改或归档条目。修改账号密码可运行 `docker compose exec web python manage.py changepassword USERNAME`。
+电脑打开 [本机应用](http://localhost:8765)。登录管理员账号后，在 **管理（Manage）** 创建学生和知识集、导入材料。在 **管理条目与出题任务（Manage items & jobs）** 可以查看出题状态、预览卡片、重生成、修改或归档条目。修改账号密码可运行 `docker compose exec web python manage.py changepassword USERNAME`。
 
 程序由 Django Web 进程和独立出题 worker 组成，数据保存在命名卷 `arena_data`。SQLite 事务把入队和导入作为一次写入；worker 在事务外调用模型，并校验任务版本后发布卡片。适用于首版单机、小规模使用。Web 与 worker 应共用同一个本地数据卷。
 
@@ -109,4 +109,6 @@ PY=/home/rlan/anaconda3/envs/mykik_py311/bin/python
 "$PY" manage.py makemigrations --check --dry-run
 ```
 
-回归测试覆盖访问权限、幂等导入、卡片换版、FSRS、语音判题故障、匹配交集、提交顺序、奖牌和断线结算。测试使用独立数据库及模拟模型，无需模型额度。
+如已安装 Python Playwright，可运行 `ARENA_TEST_BROWSER=/path/to/chrome "$PY" manage.py test`，在 Chromium 的电脑和手机视口验证语言切换、表单草稿、录音和双人对战。
+
+回归测试覆盖语言偏好、访问权限、幂等导入、卡片换版、FSRS、语音判题故障、匹配交集、提交顺序、奖牌和断线结算。测试使用独立数据库及模拟模型，无需模型额度。

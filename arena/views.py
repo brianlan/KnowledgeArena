@@ -9,19 +9,36 @@ from django.views.decorators.csrf import ensure_csrf_cookie
 
 from .catalog import collection_rows
 from .common import Problem, endpoint, nickname
-from .models import Duel, Progress, Review
+from .models import Duel, LanguagePreference, Progress, Review
+
+
+def guest_language(request):
+    lang = request.COOKIES.get("arena_language")
+    return lang if lang in LanguagePreference.CHOICES else LanguagePreference.DEFAULT
+
+
+def display_language(request):
+    if request.user.is_authenticated:
+        pref = getattr(request.user, "languagepreference", None)
+        return pref.language if pref else LanguagePreference.DEFAULT
+    return guest_language(request)
 
 
 @ensure_csrf_cookie
 def shell(request):
-    return render(request, "index.html")
+    return render(request, "index.html", {"language": display_language(request)})
 
 
 @endpoint(public=True)
 def me(request):
     u = request.user
     return {
-        "user": {"id": u.id, "name": nickname(u), "admin": u.is_staff}
+        "user": {
+            "id": u.id,
+            "name": nickname(u),
+            "admin": u.is_staff,
+            "language": display_language(request),
+        }
         if u.is_authenticated
         else None
     }
@@ -38,8 +55,22 @@ def signin(request):
     user = authenticate(request, username=username, password=password)
     if not user:
         raise Problem("Incorrect username or password.", 401)
+    LanguagePreference.objects.get_or_create(
+        user=user, defaults={"language": guest_language(request)}
+    )
     login(request, user)
     return {"id": user.id}
+
+
+@endpoint("POST")
+def set_language(request):
+    lang = request.payload.get("language")
+    if not isinstance(lang, str) or lang not in LanguagePreference.CHOICES:
+        raise Problem("Choose a supported language.")
+    LanguagePreference.objects.update_or_create(
+        user=request.user, defaults={"language": lang}
+    )
+    return {"language": lang}
 
 
 @endpoint("POST")

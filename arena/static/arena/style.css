@@ -171,8 +171,18 @@ summary:focus-visible {
   border-color: var(--accent);
   color: var(--ink);
 }
-.account {
+#language {
   margin-left: auto;
+  min-height: 44px;
+  padding: 0.4rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: white;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+.account {
   position: relative;
 }
 .account summary {
@@ -698,9 +708,7 @@ button.full {
     min-height: 44px;
     font-size: 0.85rem;
   }
-  .account {
-    margin-left: auto;
-  }
+
   .brand img {
     width: 30px;
     height: 30px;
@@ -774,5 +782,53 @@ button.full {
   }
   .list-row:hover {
     background: #fafaf6;
+  }
+}
+
+.file-picker {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+.file-picker input {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.file-picker:focus-within {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+#file-name {
+  overflow-wrap: anywhere;
+}
+:lang(zh-CN) h1,
+:lang(zh-CN) h2 {
+  letter-spacing: normal;
+  line-height: 1.16;
+}
+@media (min-width: 691px) and (max-width: 1040px) {
+  .bar {
+    flex-wrap: wrap;
+    gap: 0.3rem 1rem;
+    padding-top: 0.5rem;
+  }
+  .nav {
+    order: 3;
+    width: 100%;
+  }
+  .nav a {
+    min-height: 44px;
+  }
+}
+@media (max-width: 690px) {
+  #language {
+    margin-right: 0.5rem;
+  }
+  .account-name {
+    display: none;
   }
 }

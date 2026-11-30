@@ -5,6 +5,7 @@ from . import catalog, duels, practice, views
 urlpatterns = [path("", views.shell)]
 for route, view in {
     "me": views.me,
+    "language": views.set_language,
     "login": views.signin,
     "logout": views.signout,
     "home": views.home,

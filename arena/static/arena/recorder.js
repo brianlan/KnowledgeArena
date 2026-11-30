@@ -55,7 +55,9 @@ export class Recorder {
       throw Error(
         err.name === 'NotAllowedError'
           ? 'Allow microphone access in your browser, then try again.'
-          : err.message
+          : err.name === 'Error'
+            ? err.message
+            : 'Microphone unavailable. Check your device and try again.'
       );
     }
   }
