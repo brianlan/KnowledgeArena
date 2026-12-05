@@ -190,7 +190,9 @@ export const zh = {
   'Cancel invitation': '取消邀请',
   Decline: '拒绝',
   'Preparing the match': '正在准备对战',
-  '{count} of {total} fresh questions ready.': '已准备 {count} 道新题，共 {total} 道。',
+  '{count} of {total} fresh questions ready.': '已生成 {count} / {total} 道题',
+  'Both players can get ready when all questions are complete.':
+    '题目全部生成后，双方即可准备开始对战。',
   'Ready check': '赛前准备',
   Waiting: '等待中',
   'Waiting for your opponent…': '正在等待对手…',

@@ -1,4 +1,5 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
 from unittest import skipUnless
 from unittest.mock import patch
 
@@ -168,6 +169,47 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(page.locator(".answers h3").first).to_have_text("答案")
         self.expect(page.locator(".answers li")).to_contain_text("Ready")
         self.expect(page.locator(".answers .source")).to_have_text("Sign in")
+
+    def test_duel_generation_progress_updates_and_survives_reload(self):
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=2,
+            mode="invite",
+            state="generating",
+        )
+        first = Round.objects.create(duel=duel, number=1, item=self.item)
+        item = Item.objects.create(
+            collection=self.collection, kind="knowledge", text="Another fact"
+        )
+        last = Round.objects.create(duel=duel, number=2, item=item)
+        # Playwright runs an event loop in this thread; ORM writes need another thread.
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+        self.open_browser()
+        page = self.page(self.live_server_url, 320)
+        self.login(page, self.student)
+        page.evaluate("id => location.hash = 'room/' + id", duel.pk)
+        progress = page.get_by_role("progressbar")
+        percentage = page.locator(".study-card strong")
+        self.expect(progress).to_have_accessible_name("已生成 0 / 2 道题")
+        self.expect(progress).to_have_attribute("aria-valuenow", "0")
+        self.expect(progress).to_have_attribute("aria-valuemax", "2")
+        self.expect(percentage).to_have_text("0%")
+        writer.submit(Round.objects.filter(pk=first.pk).update, content=self.content).result()
+        self.expect(progress).to_have_accessible_name("已生成 1 / 2 道题")
+        self.expect(progress).to_have_attribute("aria-valuenow", "1")
+        self.expect(percentage).to_have_text("50%")
+        page.reload()
+        self.expect(progress).to_have_attribute("aria-valuenow", "1")
+        self.switch(page, "en")
+        self.expect(progress).to_have_accessible_name("1 of 2 fresh questions ready.")
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
+        writer.submit(Round.objects.filter(pk=last.pk).update, content=self.content).result()
+        writer.submit(Duel.objects.filter(pk=duel.pk).update, state="ready").result()
+        self.expect(page.locator("#ready")).to_be_visible()
+        self.expect(progress).to_have_count(0)
 
     def test_each_player_can_switch_during_a_duel(self):
         duel = Duel.objects.create(

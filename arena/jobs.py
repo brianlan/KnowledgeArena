@@ -66,7 +66,7 @@ def work_one():
             if job.round_id:
                 Round.objects.filter(pk=job.round_id).update(content=content)
                 duel = job.round.duel
-                if not duel.rounds.filter(content=None).exists():
+                if not duel.rounds.filter(content__isnull=True).exists():
                     duel.state = "ready"
                     duel.clock = timezone.now() + timedelta(minutes=5)
                     duel.save(update_fields=["state", "clock"])

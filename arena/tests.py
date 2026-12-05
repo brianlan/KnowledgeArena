@@ -348,6 +348,39 @@ class ArenaTests(TestCase):
         self.assertFalse(Ticket.objects.exists())
         self.assertEqual(duel.rounds.count(), 1)
 
+    @patch("arena.ai.generate", return_value=CONTENT)
+    def test_multi_round_match_waits_for_all_questions(self, generate):
+        for n in range(4):
+            item = Item.objects.create(
+                collection=self.collection, kind="knowledge", text=f"Extra item {n}"
+            )
+            Card.objects.create(item=item, content=CONTENT)
+        pk = post(
+            self.ca,
+            "arena/enter",
+            {**self.scope, "mode": "invite", "player": self.b.pk, "size": 5},
+        ).json()["room"]
+        post(self.cb, f"arena/{pk}/act", {"action": "accept"})
+        for generated in range(5):
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(data["state"], "generating")
+            self.assertEqual(data["generated"], generated)
+            self.assertIsNone(data["clock"])
+            self.assertTrue(jobs.work_one())
+        self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["state"], "ready")
+        self.assertEqual(generate.call_count, 5)
+        for client in (self.ca, self.cb):
+            post(client, f"arena/{pk}/act", {"action": "ready"})
+        for number in range(1, 6):
+            Duel.objects.filter(pk=pk).update(clock=timezone.now() - timedelta(seconds=1))
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["number"]), ("playing", number))
+            self.assertEqual(data["prompt"], CONTENT["prompt"])
+            Duel.objects.filter(pk=pk).update(clock=timezone.now() - timedelta(seconds=31))
+            self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["back"], CONTENT)
+            self.settle(pk)
+        self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["state"], "finished")
+
     def test_reconnect_after_deadline_and_expired_upload(self):
         pk = self.round()
         receipt = post(

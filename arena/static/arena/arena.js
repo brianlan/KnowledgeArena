@@ -193,9 +193,10 @@ export async function room(root, id, signal) {
     let body;
     if (d.state === 'invited')
       body = `<h2>${msg(d.b.id === state.user.id ? 'Duel invitation' : 'Invitation sent')}</h2><p>${esc(d.collections.join(' · '))} · ${msg('Questions: {count}', { count: d.size })}</p><div class="actions">${d.b.id === state.user.id ? btn('accept', 'Accept invitation') : ''}${btn('cancel', d.a.id === state.user.id ? 'Cancel invitation' : 'Decline', 'outline')}</div>`;
-    else if (d.state === 'generating')
-      body = `<h2 data-msg>Preparing the match</h2><p>${msg('{count} of {total} fresh questions ready.', { count: d.generated, total: d.size })}</p>`;
-    else if (d.state === 'ready')
+    else if (d.state === 'generating') {
+      const percent = Math.round((d.generated / d.size) * 100);
+      body = `<div class="stack"><h2 data-msg>Preparing the match</h2><div class="row-between" role="status"><p id="generation-status">${msg('{count} of {total} fresh questions ready.', { count: d.generated, total: d.size })}</p><strong>${percent}%</strong></div><div class="progress-track" role="progressbar" aria-labelledby="generation-status" aria-valuemin="0" aria-valuemax="${d.size}" aria-valuenow="${d.generated}"><i style="width:${percent}%"></i></div><p class="muted" data-msg>Both players can get ready when all questions are complete.</p></div>`;
+    } else if (d.state === 'ready')
       body = `<h2 data-msg>Ready check</h2><p>${esc(d.a.name)} · ${msg(d.ready_a ? 'Ready' : 'Waiting')}<br>${esc(d.b.name)} · ${msg(d.ready_b ? 'Ready' : 'Waiting')}</p><div class="actions">${myReady ? msg('Waiting for your opponent…') : btn('ready', 'Enable mic & ready up')}</div>`;
     else if (d.state === 'playing' && !d.prompt)
       body = '<h2 data-msg>Get ready</h2><p class="timer" id="clock"></p>';
