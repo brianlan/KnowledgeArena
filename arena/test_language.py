@@ -236,18 +236,27 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             page.evaluate("id => location.hash = 'room/' + id", duel.pk)
             page.locator("#ready").click()
         self.expect(second.locator("#speak")).to_have_text("语音作答")
+        self.expect(first.locator(".study-card > p").first).to_have_text("Library")
+        self.expect(second.locator(".study-card > p").first).to_have_text("Library")
+        self.expect(first.locator(".study-card")).not_to_contain_text("Sign in")
+        self.expect(second.locator(".study-card")).not_to_contain_text("Sign in")
         self.assertLessEqual(
             second.evaluate("document.documentElement.scrollWidth"), 320
         )
         endpoint = self.live_server_url + f"/api/arena/{duel.pk}"
-        deadline = first.request.get(endpoint).json()["deadline"]
+        room = first.request.get(endpoint).json()
+        deadline = room["deadline"]
+        self.assertEqual(room["collection"], "Library")
+        self.assertNotIn("title", room)
         first.locator("#speak").click()
         self.expect(first.locator("#finish")).to_have_text("Stop & submit")
         self.switch(first, "zh-CN")
         self.expect(first.locator("#finish")).to_have_text("结束并提交")
         self.expect(first.locator("#clock")).to_contain_text("秒")
+        self.expect(first.locator(".study-card > p").first).to_have_text("Library")
         self.switch(second, "en")
         self.expect(second.locator("#speak")).to_have_text("Speak")
+        self.expect(second.locator(".study-card > p").first).to_have_text("Library")
         self.assertEqual(
             first.locator(".question").inner_text(),
             second.locator(".question").inner_text(),

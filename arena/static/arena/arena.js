@@ -171,6 +171,7 @@ export async function room(root, id, signal) {
       d.state,
       d.number,
       d.prompt,
+      d.collection,
       d.submission,
       d.ready_a,
       d.ready_b,
@@ -201,7 +202,7 @@ export async function room(root, id, signal) {
     else if (d.state === 'playing' && !d.prompt)
       body = '<h2 data-msg>Get ready</h2><p class="timer" id="clock"></p>';
     else if (d.state === 'playing')
-      body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><span class="timer" id="clock"></span></div>${d.title ? `<p>${esc(d.title)}</p>` : ''}<p class="question">${blank(d.prompt)}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') : btn('speak', 'Speak')}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
+      body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><span class="timer" id="clock"></span></div>${d.collection ? `<p>${esc(d.collection)}</p>` : ''}<p class="question">${blank(d.prompt)}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') : btn('speak', 'Speak')}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
     else if (d.state === 'reveal')
       body = `<span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><h2>${resultText()}</h2>${back(d.back, d.units)}<p class="muted">${msg('Continuing in')} <span id="clock"></span></p>`;
     else if (d.state === 'finished')
