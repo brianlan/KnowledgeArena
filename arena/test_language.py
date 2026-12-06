@@ -1,11 +1,13 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from unittest import skipUnless
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
 from django.test import Client, TestCase, override_settings
+from django.utils import timezone
 
 from .models import Card, Collection, Duel, Item, LanguagePreference, Round
 from .tests import post
@@ -267,3 +269,42 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             self.expect(first.locator(".answers")).to_be_visible()
         self.expect(first.locator(".answers .source")).to_have_text("Sign in")
         self.expect(second.locator(".answers h3").first).to_have_text("Answers")
+
+    def test_long_collection_name_wraps_on_narrow_duel_card(self):
+        long_name = "FoundationsOfCellAndMolecularBiologyAndGenetics"
+        collection = Collection.objects.create(name=long_name)
+        item = Item.objects.create(
+            collection=collection,
+            kind="knowledge",
+            title="Hidden title",
+            text="Ready",
+        )
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[collection.pk],
+            size=1,
+            mode="invite",
+            state="playing",
+            ready_a=True,
+            ready_b=True,
+            clock=timezone.now() - timedelta(seconds=1),
+        )
+        Round.objects.create(duel=duel, number=1, item=item, content=self.content)
+        self.open_browser()
+        page = self.page(self.live_server_url, 320)
+        self.login(page, self.student)
+        page.evaluate("id => location.hash = 'room/' + id", duel.pk)
+        label = page.locator(".study-card > p").first
+        self.expect(label).to_have_text(long_name)
+        self.expect(page.locator("#speak")).to_be_visible()
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
+        self.assertTrue(label.evaluate("el => el.scrollWidth <= el.clientWidth"))
+        card_box = page.locator(".study-card").bounding_box()
+        label_box = label.bounding_box()
+        self.assertIsNotNone(card_box)
+        self.assertIsNotNone(label_box)
+        self.assertLessEqual(card_box["width"], 320)
+        self.assertLessEqual(
+            label_box["x"] + label_box["width"], card_box["x"] + card_box["width"]
+        )
