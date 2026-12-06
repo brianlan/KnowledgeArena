@@ -497,6 +497,7 @@ textarea {
 }
 .study-card {
   margin: 1rem 0;
+  overflow-wrap: anywhere;
 }
 .study-card .actions {
   padding-top: 1.1rem;
