@@ -607,8 +607,27 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(page.locator("#speak")).to_be_disabled()
 
         # Settling the stale Speak start while Skip is in flight must not re-enable Speak.
+        page.evaluate(
+            """() => {
+              const btn = document.querySelector('#speak');
+              window.__speakEnabledDuringSkip = !btn.disabled;
+              window.__speakObs = new MutationObserver(() => {
+                if (!btn.disabled) window.__speakEnabledDuringSkip = true;
+              });
+              window.__speakObs.observe(btn, { attributes: true, attributeFilter: ['disabled'] });
+            }"""
+        )
+        gum_calls = page.evaluate("() => window.__gumCalls")
         page.evaluate("() => window.__resolveDelayedResume()")
-        page.evaluate("() => new Promise(r => setTimeout(r, 60))")
+        page.wait_for_function("() => !document.querySelector('#speak').dataset.busy")
+        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        self.assertFalse(page.evaluate("() => { window.__speakObs.disconnect(); return window.__speakEnabledDuringSkip; }"))
+        self.expect(page.locator("#speak")).to_be_disabled()
+        page.evaluate(
+            "() => document.querySelector('#speak').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))"
+        )
+        page.wait_for_function("() => !document.querySelector('#speak').dataset.busy")
+        self.assertEqual(page.evaluate("() => window.__gumCalls"), gum_calls)
         self.expect(page.locator("#speak")).to_be_disabled()
         self.expect(page.locator(".study-card .question")).to_contain_text("Say")
 
@@ -655,7 +674,12 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         first.evaluate("id => location.hash = 'room/' + id", duel.pk)
         self.expect(first.locator("#speak")).to_have_text("语音作答")
 
-        first.evaluate("() => { window.__delayNextResume = true; }")
+        first.evaluate(
+            """() => {
+              window.__delayNextResume = true;
+              window.__oldSpeakBtn = document.querySelector('#speak');
+            }"""
+        )
         first.locator("#speak").click()
         first.wait_for_function("() => Boolean(window.__resolveDelayedResume)")
         gum_calls = first.evaluate("() => window.__gumCalls")
@@ -670,16 +694,127 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             first.evaluate("() => window.__micTracks.at(-1).readyState"), "ended"
         )
 
-        # Settling the stale Speak start at 0s must keep Speak disabled and block new mic opens.
+        # Settling the stale Speak start at 0s must never transiently re-enable Speak or open the mic.
+        first.evaluate(
+            """() => {
+              window.__speakEnabledAtZero = !window.__oldSpeakBtn.disabled || Boolean(document.querySelector('#speak') && !document.querySelector('#speak').disabled);
+              const check = () => {
+                const current = document.querySelector('#speak');
+                if (!window.__oldSpeakBtn.disabled || (current && !current.disabled)) {
+                  window.__speakEnabledAtZero = true;
+                }
+              };
+              window.__zeroBtnObs = new MutationObserver(check);
+              window.__zeroBtnObs.observe(window.__oldSpeakBtn, { attributes: true, attributeFilter: ['disabled'] });
+              window.__zeroMainObs = new MutationObserver(check);
+              window.__zeroMainObs.observe(document.querySelector('#main'), {
+                subtree: true,
+                childList: true,
+                attributes: true,
+                attributeFilter: ['disabled']
+              });
+            }"""
+        )
         first.evaluate("() => window.__resolveDelayedResume()")
-        first.evaluate("() => new Promise(r => setTimeout(r, 60))")
+        first.wait_for_function("() => !window.__oldSpeakBtn.dataset.busy")
+        first.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        self.assertFalse(
+            first.evaluate(
+                """() => {
+                  window.__zeroBtnObs.disconnect();
+                  window.__zeroMainObs.disconnect();
+                  return window.__speakEnabledAtZero;
+                }"""
+            )
+        )
         self.expect(first.locator("#speak")).to_be_disabled()
         self.assertEqual(first.evaluate("() => window.__gumCalls"), gum_calls)
-        first.locator("#speak").click(force=True)
-        first.evaluate("() => new Promise(r => setTimeout(r, 40))")
+        first.evaluate(
+            "() => document.querySelector('#speak').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))"
+        )
+        first.wait_for_function("() => !document.querySelector('#speak')?.dataset.busy")
         self.expect(first.locator("#speak")).to_be_disabled()
         self.assertEqual(first.evaluate("() => window.__gumCalls"), gum_calls)
         self.expect(first.locator("#notice")).to_be_hidden()
+
+    def test_duel_same_round_redraw_keeps_speak_locked_and_cancel_stays_idle(self):
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=1,
+            mode="invite",
+            state="playing",
+            ready_a=True,
+            ready_b=True,
+            clock=timezone.now() - timedelta(seconds=1),
+        )
+        Round.objects.create(
+            duel=duel, number=1, item=self.item, content=self.content
+        )
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+        self.open_browser()
+        first = self.page(self.live_server_url, 1280)
+        self.login(first, self.admin)
+        self.install_mic_hooks(first, reject_if_closed=False)
+        first.evaluate("id => location.hash = 'room/' + id", duel.pk)
+        self.expect(first.locator("#speak")).to_have_text("语音作答")
+
+        first.evaluate(
+            """() => {
+              window.__delayNextResume = true;
+              window.__oldSpeakBtn = document.querySelector('#speak');
+            }"""
+        )
+        first.locator("#speak").click()
+        first.wait_for_function("() => Boolean(window.__resolveDelayedResume)")
+        gum_calls = first.evaluate("() => window.__gumCalls")
+        self.expect(first.locator("#speak")).to_be_disabled()
+
+        # Same-round redraw via collection rename must keep Speak locked.
+        writer.submit(
+            Collection.objects.filter(pk=self.collection.pk).update,
+            name="Renamed Library",
+        ).result()
+        self.expect(first.locator(".study-card > p").first).to_have_text(
+            "Renamed Library"
+        )
+        self.expect(first.locator("#speak")).to_be_disabled()
+        first.evaluate(
+            "() => document.querySelector('#speak').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))"
+        )
+        self.assertEqual(first.evaluate("() => window.__gumCalls"), gum_calls)
+
+        first.evaluate("() => window.__resolveDelayedResume()")
+        first.wait_for_function("() => !window.__oldSpeakBtn.dataset.busy")
+        self.expect(first.locator("#finish")).to_have_text("结束并提交")
+        self.expect(first.locator("#cancel-recording")).to_be_visible()
+
+        first.locator("#cancel-recording").click()
+        self.expect(first.locator("#speak")).to_have_text("语音作答")
+        self.expect(first.locator("#speak")).to_be_enabled()
+        self.expect(first.locator("#cancel-recording")).to_have_count(0)
+        first.evaluate(
+            "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        )
+        self.expect(first.locator("#speak")).to_have_text("语音作答")
+        self.expect(first.locator("#cancel-recording")).to_have_count(0)
+
+        with patch("arena.ai.judge", return_value=["complete"]) as judge:
+            first.locator("#speak").click()
+            self.expect(first.locator("#finish")).to_have_text("结束并提交")
+            first.locator("#finish").click()
+            self.expect(first.locator(".answers")).to_be_visible()
+            judge.assert_called_once()
+        self.assertEqual(
+            writer.submit(Submission.objects.filter(round__duel=duel).count).result(), 1
+        )
+        room = first.request.get(
+            self.live_server_url + f"/api/arena/{duel.pk}"
+        ).json()
+        self.assertEqual(room["outcome"], "point")
+        self.assertEqual(room["point"], self.admin.pk)
 
     def test_long_collection_name_wraps_on_narrow_duel_card(self):
         long_name = "FoundationsOfCellAndMolecularBiologyAndGenetics"

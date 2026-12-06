@@ -91,8 +91,8 @@ export function listen(element, event, fn, available = () => true) {
 }
 export const action = (selector, fn, root = main, available) =>
   listen(root.querySelector(selector), 'click', fn, available);
-export const formAction = (selector, fn, root = main, available) =>
-  listen(root.querySelector(selector), 'submit', fn, available);
+export const formAction = (selector, fn, root = main) =>
+  listen(root.querySelector(selector), 'submit', fn);
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('.all-collections');
   if (btn) {

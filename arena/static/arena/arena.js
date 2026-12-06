@@ -136,6 +136,8 @@ export async function room(root, id, signal) {
     recorder = new Recorder(),
     reading = false,
     pending = false,
+    starting = 0,
+    nextStart = 0,
     signature = '',
     offset = 0,
     heldNumber = null;
@@ -144,6 +146,7 @@ export async function room(root, id, signal) {
     recorder.release();
     recorder = new Recorder();
     heldNumber = null;
+    starting = 0;
   };
   const remainingMs = (end) => Math.max(0, Date.parse(end) - Date.now() - offset);
   const roundOpen = () =>
@@ -181,7 +184,8 @@ export async function room(root, id, signal) {
       d.outcome,
       d.generated,
       pending,
-      recorder.recording
+      recorder.recording,
+      Boolean(starting)
     ]);
     if (signature === key) return;
     signature = key;
@@ -191,8 +195,8 @@ export async function room(root, id, signal) {
       release();
     } else if (heldNumber !== null && (d.state !== 'playing' || heldNumber !== d.number)) release();
     const score = `<div class="score"><div><small>${esc(d.a.name)}</small><b>${d.score_a}</b></div><span data-msg>vs</span><div><small>${esc(d.b.name)}</small><b>${d.score_b}</b></div></div>`;
-    const btn = (id, label, cls = 'accent') =>
-      `<button id="${id}" class="${cls}" data-msg>${esc(label)}</button>`;
+    const btn = (id, label, cls = 'accent', disabled = false) =>
+      `<button id="${id}" class="${cls}" data-msg${disabled ? ' disabled' : ''}>${esc(label)}</button>`;
     const myReady = d.a.id === state.user.id ? d.ready_a : d.ready_b;
     let body;
     if (d.state === 'invited')
@@ -205,7 +209,7 @@ export async function room(root, id, signal) {
     else if (d.state === 'playing' && !d.prompt)
       body = '<h2 data-msg>Get ready</h2><p class="timer" id="clock"></p>';
     else if (d.state === 'playing')
-      body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><span class="timer" id="clock"></span></div>${d.collection ? `<p>${esc(d.collection)}</p>` : ''}<p class="question">${blank(d.prompt)}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') + btn('cancel-recording', 'Cancel recording', 'outline') : btn('speak', 'Speak')}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
+      body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><span class="timer" id="clock"></span></div>${d.collection ? `<p>${esc(d.collection)}</p>` : ''}<p class="question">${blank(d.prompt)}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') + btn('cancel-recording', 'Cancel recording', 'outline') : btn('speak', 'Speak', 'accent', Boolean(starting) || !roundOpen())}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
     else if (d.state === 'reveal')
       body = `<span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><h2>${resultText()}</h2>${back(d.back, d.units)}<p class="muted">${msg('Continuing in')} <span id="clock"></span></p>`;
     else if (d.state === 'finished')
@@ -230,31 +234,38 @@ export async function room(root, id, signal) {
     action(
       '#speak',
       async () => {
-        if (!roundOpen()) {
+        if (starting || !roundOpen()) {
           root.querySelectorAll('#speak,#finish,#cancel-recording').forEach((b) => (b.disabled = true));
           return;
         }
         const number = d.number;
         const attempt = recorder;
+        const token = ++nextStart;
+        starting = token;
         heldNumber = number;
+        draw();
         try {
           await attempt.start();
         } catch (error) {
+          if (starting === token) starting = 0;
           if (attempt === recorder) {
             release();
+            if (!signal.aborted) draw();
             throw error;
           }
           return;
         }
+        if (starting === token) starting = 0;
         if (attempt !== recorder) return;
         if (signal.aborted || d.number !== number || !roundOpen()) {
           release();
+          if (!signal.aborted) draw();
           return;
         }
         draw();
       },
       root,
-      () => roundOpen() && !pending && !d?.submission
+      () => roundOpen() && !pending && !d?.submission && !starting
     );
     action(
       '#cancel-recording',
