@@ -136,6 +136,7 @@ export async function room(root, id, signal) {
     recorder = new Recorder(),
     reading = false,
     pending = false,
+    starting = false,
     signature = '',
     offset = 0,
     heldNumber = null;
@@ -144,7 +145,11 @@ export async function room(root, id, signal) {
     recorder.release();
     recorder = new Recorder();
     heldNumber = null;
+    starting = false;
   };
+  const remainingMs = (end) => Math.max(0, Date.parse(end) - Date.now() - offset);
+  const roundOpen = () =>
+    d?.state === 'playing' && Boolean(d.prompt) && remainingMs(d.deadline) > 0;
   const request = (name, body) => api('arena/' + id + name, body);
   function resultText() {
     if (d.outcome === 'void') return msg('Round void · grading unavailable');
@@ -178,7 +183,8 @@ export async function room(root, id, signal) {
       d.outcome,
       d.generated,
       pending,
-      recorder.recording
+      recorder.recording,
+      starting
     ]);
     if (signature === key) return;
     signature = key;
@@ -188,8 +194,8 @@ export async function room(root, id, signal) {
       release();
     } else if (heldNumber !== null && (d.state !== 'playing' || heldNumber !== d.number)) release();
     const score = `<div class="score"><div><small>${esc(d.a.name)}</small><b>${d.score_a}</b></div><span data-msg>vs</span><div><small>${esc(d.b.name)}</small><b>${d.score_b}</b></div></div>`;
-    const btn = (id, label, cls = 'accent') =>
-      `<button id="${id}" class="${cls}" data-msg>${esc(label)}</button>`;
+    const btn = (id, label, cls = 'accent', disabled = false) =>
+      `<button id="${id}" class="${cls}" data-msg${disabled ? ' disabled' : ''}>${esc(label)}</button>`;
     const myReady = d.a.id === state.user.id ? d.ready_a : d.ready_b;
     let body;
     if (d.state === 'invited')
@@ -202,7 +208,7 @@ export async function room(root, id, signal) {
     else if (d.state === 'playing' && !d.prompt)
       body = '<h2 data-msg>Get ready</h2><p class="timer" id="clock"></p>';
     else if (d.state === 'playing')
-      body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><span class="timer" id="clock"></span></div>${d.collection ? `<p>${esc(d.collection)}</p>` : ''}<p class="question">${blank(d.prompt)}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') : btn('speak', 'Speak')}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
+      body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><span class="timer" id="clock"></span></div>${d.collection ? `<p>${esc(d.collection)}</p>` : ''}<p class="question">${blank(d.prompt)}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') + btn('cancel-recording', 'Cancel recording', 'outline') : btn('speak', 'Speak', 'accent', starting || !roundOpen())}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
     else if (d.state === 'reveal')
       body = `<span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><h2>${resultText()}</h2>${back(d.back, d.units)}<p class="muted">${msg('Continuing in')} <span id="clock"></span></p>`;
     else if (d.state === 'finished')
@@ -227,18 +233,41 @@ export async function room(root, id, signal) {
     action(
       '#speak',
       async () => {
-        const number = d.number;
-        try {
-          await recorder.start();
-        } catch (error) {
-          release();
-          throw error;
-        }
-        if (signal.aborted || d.number !== number || d.state !== 'playing') {
-          release();
+        if (starting || !roundOpen()) {
+          root.querySelectorAll('#speak,#finish,#cancel-recording').forEach((b) => (b.disabled = true));
           return;
         }
+        const number = d.number;
+        const attempt = recorder;
+        starting = true;
         heldNumber = number;
+        try {
+          await attempt.start();
+        } catch (error) {
+          if (attempt === recorder) {
+            release();
+            if (!signal.aborted) draw();
+            throw error;
+          }
+          return;
+        }
+        if (attempt !== recorder) return;
+        starting = false;
+        if (signal.aborted || d.number !== number || !roundOpen()) {
+          release();
+          if (!signal.aborted) draw();
+          return;
+        }
+        draw();
+      },
+      root,
+      () => roundOpen() && !pending && !d?.submission && !starting
+    );
+    action(
+      '#cancel-recording',
+      () => {
+        if (!recorder.recording || pending) return;
+        recorder.cancel();
         draw();
       },
       root
@@ -247,9 +276,10 @@ export async function room(root, id, signal) {
       '#finish',
       async () => {
         const number = d.number;
+        const attempt = recorder;
         pending = true;
         try {
-          const frozen = recorder.stop();
+          const frozen = attempt.stop();
           draw();
           const audio = await frozen;
           const hash = await crypto.subtle.digest('SHA-256', await audio.arrayBuffer());
@@ -263,7 +293,7 @@ export async function room(root, id, signal) {
           await request('/audio', data);
         } finally {
           pending = false;
-          release();
+          if (attempt === recorder) release();
           await refresh();
           if (!signal.aborted) draw();
         }
@@ -276,11 +306,11 @@ export async function room(root, id, signal) {
     if (!d) return;
     const el = root.querySelector('#clock');
     const end = d.state === 'playing' && d.prompt ? d.deadline : d.clock;
-    const remaining = Math.max(0, Date.parse(end) - Date.now() - offset);
+    const remaining = remainingMs(end);
     if (el) setMessage(el, '{n}s', { n: Math.ceil(remaining / 1000) });
     if (d.state === 'playing' && d.prompt && remaining === 0) {
-      root.querySelectorAll('#speak,#finish').forEach((b) => (b.disabled = true));
-      if (recorder.recording) release();
+      root.querySelectorAll('#speak,#finish,#cancel-recording').forEach((b) => (b.disabled = true));
+      if (recorder.recording || heldNumber !== null) release();
     }
   }
   await refresh();
