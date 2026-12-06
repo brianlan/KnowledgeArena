@@ -75,6 +75,9 @@ button,
   text-decoration: none;
   text-align: center;
 }
+[hidden] {
+  display: none !important;
+}
 button:hover,
 .btn:hover {
   filter: brightness(0.92);

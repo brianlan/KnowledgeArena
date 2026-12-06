@@ -9,7 +9,16 @@ from django.contrib.staticfiles.testing import StaticLiveServerTestCase
 from django.test import Client, TestCase, override_settings
 from django.utils import timezone
 
-from .models import Card, Collection, Duel, Item, LanguagePreference, Round
+from . import ai
+from .models import (
+    Card,
+    Collection,
+    Duel,
+    Item,
+    LanguagePreference,
+    Round,
+    Submission,
+)
 from .tests import post
 
 
@@ -157,20 +166,71 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
 
         page.locator("nav [href='#study']").click()
         page.locator("#setup button.accent").click()
+        self.expect(page.locator("#cancel-recording")).to_be_hidden()
         page.locator("#speak").click()
         self.expect(page.locator("#record-state")).to_have_text("正在录音…")
+        self.expect(page.locator("#cancel-recording")).to_be_visible()
+        self.expect(page.locator("#cancel-recording")).to_have_text("取消录音")
+        self.expect(page.locator("#forgot")).to_be_hidden()
+        self.expect(page.locator("#skip")).to_be_hidden()
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
         self.switch(page, "en")
         self.expect(page.locator("#speak")).to_have_text("Stop & submit")
-        self.expect(page.locator("#skip")).to_be_disabled()
+        self.expect(page.locator("#cancel-recording")).to_have_text("Cancel recording")
+        self.expect(page.locator("#forgot")).to_be_hidden()
+        self.expect(page.locator("#skip")).to_be_hidden()
         with patch("arena.ai.judge", return_value=["complete"]) as judge:
+            study_requests = []
+            page.on(
+                "request",
+                lambda req: study_requests.append(req.url)
+                if "/api/study/act" in req.url
+                else None,
+            )
+            page.locator("#cancel-recording").click()
+            self.expect(page.locator("#speak")).to_have_text("Speak")
+            self.expect(page.locator("#cancel-recording")).to_be_hidden()
+            self.expect(page.locator("#forgot")).to_be_visible()
+            self.expect(page.locator("#forgot")).to_be_enabled()
+            self.expect(page.locator("#skip")).to_be_visible()
+            self.expect(page.locator("#skip")).to_be_enabled()
+            self.expect(page.locator("#record-state")).to_have_text("")
+            self.assertEqual(study_requests, [])
+            judge.assert_not_called()
+            self.switch(page, "zh-CN")
+            self.expect(page.locator("#speak")).to_have_text("语音作答")
+            self.switch(page, "en")
+            page.locator("#speak").click()
+            self.expect(page.locator("#speak")).to_have_text("Stop & submit")
+            self.expect(page.locator("#record-state")).to_have_text(
+                "Recording your answer…"
+            )
             page.locator("#speak").click()
             self.expect(page.locator(".answers")).to_be_visible()
+            self.assertEqual(len(study_requests), 1)
             judge.assert_called_once()
         self.switch(page, "zh-CN")
         self.expect(page.locator(".study-card .badge")).to_contain_text("回忆")
         self.expect(page.locator(".answers h3").first).to_have_text("答案")
         self.expect(page.locator(".answers li")).to_contain_text("Ready")
         self.expect(page.locator(".answers .source")).to_have_text("Sign in")
+
+    def test_study_grading_failure_restores_skip_after_recording(self):
+        self.open_browser()
+        page = self.page(self.live_server_url, 390)
+        self.login(page, self.student)
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+        page.locator("#speak").click()
+        self.expect(page.locator("#cancel-recording")).to_be_visible()
+        with patch("arena.ai.judge", side_effect=ai.ModelError("unavailable")):
+            page.locator("#speak").click()
+            self.expect(page.locator("#speak")).to_have_text("重新判题")
+        self.expect(page.locator("#cancel-recording")).to_be_hidden()
+        self.expect(page.locator("#forgot")).to_be_visible()
+        self.expect(page.locator("#forgot")).to_be_enabled()
+        self.expect(page.locator("#skip")).to_be_visible()
+        self.expect(page.locator("#skip")).to_be_enabled()
 
     def test_duel_generation_progress_updates_and_survives_reload(self):
         duel = Duel.objects.create(
@@ -252,8 +312,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.assertNotIn("title", room)
         first.locator("#speak").click()
         self.expect(first.locator("#finish")).to_have_text("Stop & submit")
+        self.expect(first.locator("#cancel-recording")).to_have_text("Cancel recording")
         self.switch(first, "zh-CN")
         self.expect(first.locator("#finish")).to_have_text("结束并提交")
+        self.expect(first.locator("#cancel-recording")).to_have_text("取消录音")
         self.expect(first.locator("#clock")).to_contain_text("秒")
         self.expect(first.locator(".study-card > p").first).to_have_text("Library")
         self.switch(second, "en")
@@ -263,10 +325,42 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             first.locator(".question").inner_text(),
             second.locator(".question").inner_text(),
         )
-        self.assertEqual(first.request.get(endpoint).json()["deadline"], deadline)
-        with patch("arena.ai.judge", return_value=["complete"]):
+        second.locator("#speak").click()
+        self.expect(second.locator("#finish")).to_have_text("Stop & submit")
+        self.expect(second.locator("#cancel-recording")).to_have_text(
+            "Cancel recording"
+        )
+        self.assertLessEqual(
+            second.evaluate("document.documentElement.scrollWidth"), 320
+        )
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+        with patch("arena.ai.judge", return_value=["complete"]) as judge:
+            duel_posts = []
+            for p in (first, second):
+                p.on(
+                    "request",
+                    lambda req: duel_posts.append(req.url)
+                    if req.method == "POST" and "/api/arena/" in req.url
+                    else None,
+                )
+            first.locator("#cancel-recording").click()
+            second.locator("#cancel-recording").click()
+            self.expect(first.locator("#speak")).to_have_text("语音作答")
+            self.expect(second.locator("#speak")).to_have_text("Speak")
+            self.expect(first.locator("#clock")).to_be_visible()
+            self.expect(second.locator("#clock")).to_be_visible()
+            self.assertEqual(duel_posts, [])
+            self.assertEqual(writer.submit(Submission.objects.count).result(), 0)
+            judge.assert_not_called()
+            room = first.request.get(endpoint).json()
+            self.assertEqual(room["deadline"], deadline)
+            self.assertIsNone(room["submission"])
+            first.locator("#speak").click()
+            self.expect(first.locator("#finish")).to_have_text("结束并提交")
             first.locator("#finish").click()
             self.expect(first.locator(".answers")).to_be_visible()
+            judge.assert_called_once()
         self.expect(first.locator(".answers .source")).to_have_text("Sign in")
         self.expect(second.locator(".answers h3").first).to_have_text("Answers")
 

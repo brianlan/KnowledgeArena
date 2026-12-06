@@ -202,7 +202,7 @@ export async function room(root, id, signal) {
     else if (d.state === 'playing' && !d.prompt)
       body = '<h2 data-msg>Get ready</h2><p class="timer" id="clock"></p>';
     else if (d.state === 'playing')
-      body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><span class="timer" id="clock"></span></div>${d.collection ? `<p>${esc(d.collection)}</p>` : ''}<p class="question">${blank(d.prompt)}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') : btn('speak', 'Speak')}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
+      body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><span class="timer" id="clock"></span></div>${d.collection ? `<p>${esc(d.collection)}</p>` : ''}<p class="question">${blank(d.prompt)}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') + btn('cancel-recording', 'Cancel recording', 'outline') : btn('speak', 'Speak')}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
     else if (d.state === 'reveal')
       body = `<span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><h2>${resultText()}</h2>${back(d.back, d.units)}<p class="muted">${msg('Continuing in')} <span id="clock"></span></p>`;
     else if (d.state === 'finished')
@@ -234,11 +234,25 @@ export async function room(root, id, signal) {
           release();
           throw error;
         }
-        if (signal.aborted || d.number !== number || d.state !== 'playing') {
+        if (
+          signal.aborted ||
+          d.number !== number ||
+          d.state !== 'playing' ||
+          Date.parse(d.deadline) - Date.now() - offset <= 0
+        ) {
           release();
           return;
         }
         heldNumber = number;
+        draw();
+      },
+      root
+    );
+    action(
+      '#cancel-recording',
+      () => {
+        if (!recorder.recording || pending) return;
+        recorder.cancel();
         draw();
       },
       root
@@ -279,7 +293,7 @@ export async function room(root, id, signal) {
     const remaining = Math.max(0, Date.parse(end) - Date.now() - offset);
     if (el) setMessage(el, '{n}s', { n: Math.ceil(remaining / 1000) });
     if (d.state === 'playing' && d.prompt && remaining === 0) {
-      root.querySelectorAll('#speak,#finish').forEach((b) => (b.disabled = true));
+      root.querySelectorAll('#speak,#finish,#cancel-recording').forEach((b) => (b.disabled = true));
       if (recorder.recording) release();
     }
   }

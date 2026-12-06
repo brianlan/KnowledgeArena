@@ -41,12 +41,30 @@ export async function practice(root, signal) {
     recorder,
     started,
     timer,
-    retryAudio;
+    retryAudio,
+    finishing = false;
   if (signal.aborted) return;
   function release() {
     clearTimeout(timer);
     recorder?.release();
     recorder = null;
+  }
+  function setRecordingUI(active) {
+    const speakBtn = root.querySelector('#speak');
+    const cancelBtn = root.querySelector('#cancel-recording');
+    const forgotBtn = root.querySelector('#forgot');
+    const skipBtn = root.querySelector('#skip');
+    const status = root.querySelector('#record-state');
+    if (!speakBtn || !cancelBtn || !forgotBtn || !skipBtn || !status) return;
+    setMessage(speakBtn, active ? 'Stop & submit' : 'Speak');
+    speakBtn.className = active ? 'recording' : 'accent';
+    cancelBtn.hidden = !active;
+    cancelBtn.disabled = !active;
+    forgotBtn.hidden = active;
+    forgotBtn.disabled = active;
+    skipBtn.hidden = active;
+    skipBtn.disabled = active;
+    setMessage(status, active ? 'Recording your answer…' : '');
   }
   signal.addEventListener('abort', release, { once: true });
   function draw() {
@@ -62,7 +80,7 @@ export async function practice(root, signal) {
     render(
       root,
       heading('Solo practice', '<a href="#study" class="btn outline" data-msg>Leave session</a>') +
-        `<div class="narrow"><div class="row-between"><strong>${esc(card.collection)}</strong><span class="meta">${msg('Card {n} / {total}', { n: card.position + 1, total: card.total })}</span></div><div class="progress-track"><i style="width:${((card.position + 1) / card.total) * 100}%"></i></div><article class="study-card"><div class="eyebrow">${kind(card.type)}${card.title ? ' · ' + esc(card.title) : ''}</div><p class="question">${blank(card.prompt)}</p>${card.back ? `<div class="badge">${card.back.grade} · ${msg(card.back.label)}</div>${back(card.back, card.back.units)}<p class="muted">${msg('Next review')} · ${dateLabel(card.back.due, 'datetime')}</p><div class="actions"><button id="next" class="accent" data-msg>Next card</button></div>` : `<div class="actions"><button id="speak" class="accent" data-msg>Speak</button><button id="forgot" class="secondary" data-msg>Forgot</button><button id="skip" class="outline" data-msg>Skip</button></div><p class="muted" id="record-state" aria-live="polite"></p>`}</article></div>`
+        `<div class="narrow"><div class="row-between"><strong>${esc(card.collection)}</strong><span class="meta">${msg('Card {n} / {total}', { n: card.position + 1, total: card.total })}</span></div><div class="progress-track"><i style="width:${((card.position + 1) / card.total) * 100}%"></i></div><article class="study-card"><div class="eyebrow">${kind(card.type)}${card.title ? ' · ' + esc(card.title) : ''}</div><p class="question">${blank(card.prompt)}</p>${card.back ? `<div class="badge">${card.back.grade} · ${msg(card.back.label)}</div>${back(card.back, card.back.units)}<p class="muted">${msg('Next review')} · ${dateLabel(card.back.due, 'datetime')}</p><div class="actions"><button id="next" class="accent" data-msg>Next card</button></div>` : `<div class="actions"><button id="speak" class="accent" data-msg>Speak</button><button id="cancel-recording" class="outline" data-msg hidden>Cancel recording</button><button id="forgot" class="secondary" data-msg>Forgot</button><button id="skip" class="outline" data-msg>Skip</button></div><p class="muted" id="record-state" aria-live="polite"></p>`}</article></div>`
     );
     for (const name of ['next', 'skip', 'forgot']) action('#' + name, () => send(name), root);
     action(
@@ -76,6 +94,7 @@ export async function practice(root, signal) {
           await finish();
           return;
         }
+        const speakBtn = root.querySelector('#speak');
         recorder = new Recorder();
         try {
           await recorder.start();
@@ -83,27 +102,46 @@ export async function practice(root, signal) {
           release();
           throw error;
         }
-        if (!root.isConnected) {
+        if (!root.isConnected || !speakBtn?.isConnected) {
           release();
           return;
         }
-        const btn = root.querySelector('#speak');
-        setMessage(btn, 'Stop & submit');
-        btn.className = 'recording';
-        setMessage(root.querySelector('#record-state'), 'Recording your answer…');
-        root.querySelector('#skip').disabled = root.querySelector('#forgot').disabled = true;
+        setRecordingUI(true);
         timer = setTimeout(() => finish().catch((e) => notify(e.message)), 119000);
+      },
+      root
+    );
+    action(
+      '#cancel-recording',
+      () => {
+        if (!recorder?.recording || finishing) return;
+        release();
+        setRecordingUI(false);
       },
       root
     );
   }
   async function finish() {
+    if (!recorder?.recording || finishing) return;
+    finishing = true;
     clearTimeout(timer);
+    root.querySelectorAll('.study-card button').forEach((b) => (b.disabled = true));
     const elapsed = Math.round(performance.now() - started);
-    const audio = await recorder.stop();
-    release();
-    retryAudio = { audio, elapsed };
-    await send('speak', retryAudio);
+    try {
+      const audio = await recorder.stop();
+      release();
+      setRecordingUI(false);
+      retryAudio = { audio, elapsed };
+      await send('speak', retryAudio);
+    } catch (error) {
+      if (!retryAudio) {
+        release();
+        setRecordingUI(false);
+      }
+      throw error;
+    } finally {
+      finishing = false;
+    }
   }
   async function send(name, voice) {
     const payload = { id: card.id, position: card.position, action: name };

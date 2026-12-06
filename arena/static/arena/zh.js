@@ -85,6 +85,7 @@ export const zh = {
   Forgot: '忘记了',
   Skip: '跳过',
   'Stop & submit': '结束并提交',
+  'Cancel recording': '取消录音',
   'Recording your answer…': '正在录音…',
   'Grading your answer…': '正在判题…',
   'Grading failed. Retry your recording or skip this card.':

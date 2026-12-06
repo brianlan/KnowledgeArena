@@ -68,10 +68,15 @@ export class Recorder {
     // Resume within the Speak gesture so mobile autoplay policies allow capture.
     await Promise.all([this.ctx.resume(), this.prepare()]);
     if (this.disposed) return;
-    if (!this.source) {
+    if (!this.workletLoaded) {
       await this.ctx.audioWorklet.addModule('/static/arena/pcm.js');
       if (this.disposed) return;
+      this.workletLoaded = true;
+    }
+    if (!this.source || this.sourceStream !== this.stream) {
+      this.source?.disconnect();
       this.source = this.ctx.createMediaStreamSource(this.stream);
+      this.sourceStream = this.stream;
     }
     this.node = new AudioWorkletNode(this.ctx, 'arena-pcm');
     this.chunks = [];
@@ -87,21 +92,44 @@ export class Recorder {
     if (!this.recording) throw Error('No recording is active.');
     this.recording = false;
     const node = this.node;
+    this.node = null;
     await new Promise((resolve) => {
       this.flushed = resolve;
       node.port.postMessage('stop');
       setTimeout(resolve, 250);
     });
+    this.flushed = null;
+    node.port.onmessage = null;
     node.disconnect();
     this.source?.disconnect();
-    return wav(this.chunks, this.ctx.sampleRate);
+    const audio = wav(this.chunks, this.ctx.sampleRate);
+    this.chunks = [];
+    return audio;
+  }
+  cancel() {
+    if (!this.recording) return;
+    this.recording = false;
+    this.flushed = null;
+    const node = this.node;
+    this.node = null;
+    if (node) {
+      node.port.onmessage = null;
+      node.port.postMessage('stop');
+      node.disconnect();
+    }
+    this.source?.disconnect();
+    this.chunks = [];
   }
   release() {
     this.disposed = true;
-    this.recording = false;
-    this.stream?.getTracks().forEach((t) => t.stop());
+    this.cancel();
     this.node?.disconnect();
+    this.node = null;
+    this.stream?.getTracks().forEach((t) => t.stop());
+    this.stream = null;
     this.source?.disconnect();
+    this.source = null;
+    this.sourceStream = null;
     if (this.ctx && this.ctx.state !== 'closed') this.ctx.close().catch(() => {});
   }
 }
