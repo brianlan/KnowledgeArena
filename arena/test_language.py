@@ -115,6 +115,39 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         page.locator("#login button").click()
         self.expect(page.locator(".metrics")).to_be_visible()
 
+    def install_mic_hooks(self, page, reject_if_closed=False):
+        page.evaluate(
+            """rejectIfClosed => {
+              window.__micTracks = [];
+              window.__delayNextResume = false;
+              window.__resolveDelayedResume = null;
+              const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(
+                navigator.mediaDevices
+              );
+              navigator.mediaDevices.getUserMedia = async (constraints) => {
+                const stream = await origGetUserMedia(constraints);
+                window.__micTracks.push(...stream.getAudioTracks());
+                return stream;
+              };
+              const origResume = AudioContext.prototype.resume;
+              AudioContext.prototype.resume = function (...args) {
+                if (!window.__delayNextResume) return origResume.apply(this, args);
+                window.__delayNextResume = false;
+                return new Promise((resolve, reject) => {
+                  window.__resolveDelayedResume = () => {
+                    window.__resolveDelayedResume = null;
+                    if (!rejectIfClosed && this.state === 'closed') {
+                      resolve();
+                      return;
+                    }
+                    origResume.apply(this, args).then(resolve, reject);
+                  };
+                });
+              };
+            }""",
+            reject_if_closed,
+        )
+
     def test_drafts_content_and_study_recording(self):
         self.open_browser()
         page = self.page(self.live_server_url, 390)
@@ -361,8 +394,159 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             first.locator("#finish").click()
             self.expect(first.locator(".answers")).to_be_visible()
             judge.assert_called_once()
+        self.expect(first.locator(".study-card h2")).to_have_text("你拿下了这一分")
+        self.expect(second.locator(".study-card h2")).to_have_text(
+            "Home won this point"
+        )
+        self.assertEqual(
+            writer.submit(Submission.objects.filter(round__duel=duel).count).result(), 1
+        )
+        final_room = first.request.get(endpoint).json()
+        self.assertEqual(final_room["outcome"], "point")
+        self.assertEqual(final_room["point"], self.admin.pk)
+        self.assertEqual(final_room["score_a"], 1)
+        self.assertEqual(final_room["score_b"], 0)
         self.expect(first.locator(".answers .source")).to_have_text("Sign in")
         self.expect(second.locator(".answers h3").first).to_have_text("Answers")
+
+    def test_study_stale_start_does_not_stop_next_card_recording(self):
+        second_item = Item.objects.create(
+            collection=self.collection, kind="knowledge", title="Second", text="Two"
+        )
+        Card.objects.create(
+            item=second_item,
+            content={"prompt": "Next ___ card.", "answers": ["Two"], "explanation": "Two"},
+        )
+        self.open_browser()
+        page = self.page(self.live_server_url, 390)
+        self.login(page, self.student)
+        self.install_mic_hooks(page, reject_if_closed=False)
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+        self.expect(page.locator(".study-card .question")).to_contain_text("Say")
+
+        page.evaluate("() => { window.__delayNextResume = true; }")
+        page.locator("#speak").click()
+        page.wait_for_function("() => Boolean(window.__resolveDelayedResume)")
+        page.locator("#skip").click()
+        self.expect(page.locator(".study-card .question")).to_contain_text("Next")
+
+        page.locator("#speak").click()
+        self.expect(page.locator("#speak")).to_have_text("结束并提交")
+        self.expect(page.locator("#cancel-recording")).to_be_visible()
+        self.assertEqual(
+            page.evaluate("() => window.__micTracks.at(-1).readyState"), "live"
+        )
+
+        page.evaluate("() => window.__resolveDelayedResume()")
+        page.evaluate("() => new Promise(r => setTimeout(r, 60))")
+        self.expect(page.locator("#speak")).to_have_text("结束并提交")
+        self.expect(page.locator("#cancel-recording")).to_be_visible()
+        self.expect(page.locator("#record-state")).to_have_text("正在录音…")
+        self.expect(page.locator("#notice")).to_be_hidden()
+        self.assertEqual(
+            page.evaluate("() => window.__micTracks.at(-1).readyState"), "live"
+        )
+
+        with patch("arena.ai.judge", return_value=["complete"]) as judge:
+            page.locator("#speak").click()
+            self.expect(page.locator(".answers")).to_be_visible()
+            judge.assert_called_once()
+
+    def test_duel_stale_start_does_not_stop_next_round_recording(self):
+        second_item = Item.objects.create(
+            collection=self.collection, kind="knowledge", title="Second", text="Two"
+        )
+        second_content = {
+            "prompt": "Next ___ round.",
+            "answers": ["Two"],
+            "explanation": "Two",
+        }
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=2,
+            mode="invite",
+            state="playing",
+            ready_a=True,
+            ready_b=True,
+            clock=timezone.now() - timedelta(seconds=1),
+        )
+        r1 = Round.objects.create(
+            duel=duel, number=1, item=self.item, content=self.content
+        )
+        Round.objects.create(
+            duel=duel, number=2, item=second_item, content=second_content
+        )
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+        self.open_browser()
+        first = self.page(self.live_server_url, 1280)
+        self.login(first, self.admin)
+        self.install_mic_hooks(first, reject_if_closed=True)
+        first.evaluate("id => location.hash = 'room/' + id", duel.pk)
+        self.expect(first.locator("#speak")).to_have_text("语音作答")
+
+        # Cancel once in round 1, then start a delayed restart before round 2 begins.
+        first.locator("#speak").click()
+        self.expect(first.locator("#cancel-recording")).to_be_visible()
+        first.locator("#cancel-recording").click()
+        self.expect(first.locator("#speak")).to_have_text("语音作答")
+
+        first.evaluate("() => { window.__delayNextResume = true; }")
+        first.locator("#speak").click()
+        first.wait_for_function("() => Boolean(window.__resolveDelayedResume)")
+
+        def advance_to_reveal():
+            Round.objects.filter(pk=r1.pk).update(outcome="no_point")
+            Duel.objects.filter(pk=duel.pk).update(
+                state="reveal", clock=timezone.now() + timedelta(seconds=6)
+            )
+
+        writer.submit(advance_to_reveal).result()
+        self.expect(first.locator(".answers")).to_be_visible()
+
+        writer.submit(
+            Duel.objects.filter(pk=duel.pk).update,
+            state="playing",
+            number=2,
+            clock=timezone.now() - timedelta(seconds=1),
+        ).result()
+        self.expect(first.locator(".study-card .eyebrow")).to_contain_text(
+            "第 2 题，共 2 题"
+        )
+        self.expect(first.locator(".study-card .question")).to_contain_text("Next")
+        self.expect(first.locator("#speak")).to_have_text("语音作答")
+
+        first.locator("#speak").click()
+        self.expect(first.locator("#finish")).to_have_text("结束并提交")
+        self.expect(first.locator("#cancel-recording")).to_be_visible()
+        self.assertEqual(
+            first.evaluate("() => window.__micTracks.at(-1).readyState"), "live"
+        )
+
+        first.evaluate("() => window.__resolveDelayedResume()")
+        first.evaluate("() => new Promise(r => setTimeout(r, 60))")
+        self.expect(first.locator("#finish")).to_have_text("结束并提交")
+        self.expect(first.locator("#cancel-recording")).to_be_visible()
+        self.expect(first.locator("#notice")).to_be_hidden()
+        self.assertEqual(
+            first.evaluate("() => window.__micTracks.at(-1).readyState"), "live"
+        )
+
+        with patch("arena.ai.judge", return_value=["complete"]) as judge:
+            first.locator("#finish").click()
+            self.expect(first.locator(".answers")).to_be_visible()
+            judge.assert_called_once()
+        self.assertEqual(
+            writer.submit(Submission.objects.filter(round__duel=duel).count).result(), 1
+        )
+        room = first.request.get(
+            self.live_server_url + f"/api/arena/{duel.pk}"
+        ).json()
+        self.assertEqual(room["outcome"], "point")
+        self.assertEqual(room["point"], self.admin.pk)
 
     def test_long_collection_name_wraps_on_narrow_duel_card(self):
         long_name = "FoundationsOfCellAndMolecularBiologyAndGenetics"

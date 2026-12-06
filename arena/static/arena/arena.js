@@ -228,11 +228,21 @@ export async function room(root, id, signal) {
       '#speak',
       async () => {
         const number = d.number;
+        const attempt = recorder;
+        heldNumber = number;
         try {
-          await recorder.start();
+          await attempt.start();
         } catch (error) {
-          release();
-          throw error;
+          if (attempt === recorder) {
+            release();
+            throw error;
+          }
+          attempt.release();
+          return;
+        }
+        if (attempt !== recorder || attempt.disposed) {
+          attempt.release();
+          return;
         }
         if (
           signal.aborted ||
@@ -243,7 +253,6 @@ export async function room(root, id, signal) {
           release();
           return;
         }
-        heldNumber = number;
         draw();
       },
       root
@@ -261,9 +270,10 @@ export async function room(root, id, signal) {
       '#finish',
       async () => {
         const number = d.number;
+        const attempt = recorder;
         pending = true;
         try {
-          const frozen = recorder.stop();
+          const frozen = attempt.stop();
           draw();
           const audio = await frozen;
           const hash = await crypto.subtle.digest('SHA-256', await audio.arrayBuffer());
@@ -277,7 +287,8 @@ export async function room(root, id, signal) {
           await request('/audio', data);
         } finally {
           pending = false;
-          release();
+          if (attempt === recorder) release();
+          else attempt.release();
           await refresh();
           if (!signal.aborted) draw();
         }
@@ -294,7 +305,7 @@ export async function room(root, id, signal) {
     if (el) setMessage(el, '{n}s', { n: Math.ceil(remaining / 1000) });
     if (d.state === 'playing' && d.prompt && remaining === 0) {
       root.querySelectorAll('#speak,#finish,#cancel-recording').forEach((b) => (b.disabled = true));
-      if (recorder.recording) release();
+      if (recorder.recording || heldNumber !== null) release();
     }
   }
   await refresh();

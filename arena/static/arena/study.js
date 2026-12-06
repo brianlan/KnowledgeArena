@@ -41,8 +41,7 @@ export async function practice(root, signal) {
     recorder,
     started,
     timer,
-    retryAudio,
-    finishing = false;
+    retryAudio;
   if (signal.aborted) return;
   function release() {
     clearTimeout(timer);
@@ -95,15 +94,31 @@ export async function practice(root, signal) {
           return;
         }
         const speakBtn = root.querySelector('#speak');
-        recorder = new Recorder();
+        const attempt = new Recorder();
+        recorder = attempt;
         try {
-          await recorder.start();
+          await attempt.start();
         } catch (error) {
-          release();
-          throw error;
+          attempt.release();
+          if (recorder === attempt) {
+            clearTimeout(timer);
+            recorder = null;
+            throw error;
+          }
+          return;
         }
-        if (!root.isConnected || !speakBtn?.isConnected) {
-          release();
+        if (
+          recorder !== attempt ||
+          attempt.disposed ||
+          signal.aborted ||
+          !root.isConnected ||
+          !speakBtn?.isConnected
+        ) {
+          attempt.release();
+          if (recorder === attempt) {
+            clearTimeout(timer);
+            recorder = null;
+          }
           return;
         }
         setRecordingUI(true);
@@ -114,7 +129,7 @@ export async function practice(root, signal) {
     action(
       '#cancel-recording',
       () => {
-        if (!recorder?.recording || finishing) return;
+        if (!recorder?.recording) return;
         release();
         setRecordingUI(false);
       },
@@ -122,8 +137,7 @@ export async function practice(root, signal) {
     );
   }
   async function finish() {
-    if (!recorder?.recording || finishing) return;
-    finishing = true;
+    if (!recorder?.recording) return;
     clearTimeout(timer);
     root.querySelectorAll('.study-card button').forEach((b) => (b.disabled = true));
     const elapsed = Math.round(performance.now() - started);
@@ -139,11 +153,10 @@ export async function practice(root, signal) {
         setRecordingUI(false);
       }
       throw error;
-    } finally {
-      finishing = false;
     }
   }
   async function send(name, voice) {
+    if (!voice) release();
     const payload = { id: card.id, position: card.position, action: name };
     const buttons = root.querySelectorAll('.study-card button');
     buttons.forEach((b) => (b.disabled = true));
