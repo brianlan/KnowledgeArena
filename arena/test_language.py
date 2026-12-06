@@ -272,17 +272,12 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
 
     def test_long_collection_name_wraps_on_narrow_duel_card(self):
         long_name = "FoundationsOfCellAndMolecularBiologyAndGenetics"
-        collection = Collection.objects.create(name=long_name)
-        item = Item.objects.create(
-            collection=collection,
-            kind="knowledge",
-            title="Hidden title",
-            text="Ready",
-        )
+        self.collection.name = long_name
+        self.collection.save(update_fields=["name"])
         duel = Duel.objects.create(
             a=self.admin,
             b=self.student,
-            scope=[collection.pk],
+            scope=[self.collection.pk],
             size=1,
             mode="invite",
             state="playing",
@@ -290,7 +285,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             ready_b=True,
             clock=timezone.now() - timedelta(seconds=1),
         )
-        Round.objects.create(duel=duel, number=1, item=item, content=self.content)
+        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
         self.open_browser()
         page = self.page(self.live_server_url, 320)
         self.login(page, self.student)
