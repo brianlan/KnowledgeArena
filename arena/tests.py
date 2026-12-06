@@ -401,3 +401,57 @@ class ArenaTests(TestCase):
         advance(duel, timezone.now())
         self.assertEqual(duel.state, "reveal")
         self.assertEqual(Round.objects.get(duel=duel).outcome, "no_point")
+
+    @patch("arena.ai.generate", return_value=CONTENT)
+    def test_duel_returns_round_collection_without_item_title(self, generate):
+        self.item.title = "Water formula"
+        self.item.save(update_fields=["title"])
+        poetry = Collection.objects.create(name="Poetry")
+        poem = Item.objects.create(
+            collection=poetry,
+            kind="passage",
+            title="早发白帝城",
+            text="两岸猿声啼不住，\n轻舟已过万重山。",
+        )
+        Card.objects.create(item=poem, content=CONTENT)
+        pk = post(
+            self.ca,
+            "arena/enter",
+            {
+                "collections": [self.collection.pk, poetry.pk],
+                "mode": "invite",
+                "player": self.b.pk,
+                "size": 2,
+            },
+        ).json()["room"]
+        post(self.cb, f"arena/{pk}/act", {"action": "accept"})
+        self.assertTrue(jobs.work_one())
+        self.assertTrue(jobs.work_one())
+        for client in (self.ca, self.cb):
+            post(client, f"arena/{pk}/act", {"action": "ready"})
+        countdown = self.ca.get(f"/api/arena/{pk}").json()
+        self.assertEqual(countdown["state"], "playing")
+        self.assertNotIn("prompt", countdown)
+        self.assertNotIn("collection", countdown)
+        self.assertNotIn("title", countdown)
+        seen = set()
+        for number in (1, 2):
+            Duel.objects.filter(pk=pk).update(clock=timezone.now() - timedelta(seconds=1))
+            turn = Round.objects.select_related("item__collection").get(
+                duel_id=pk, number=number
+            )
+            playing = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(playing["state"], "playing")
+            self.assertEqual(playing["collection"], turn.item.collection.name)
+            self.assertNotIn("title", playing)
+            seen.add((turn.item.kind, playing["collection"]))
+            Duel.objects.filter(pk=pk).update(clock=timezone.now() - timedelta(seconds=31))
+            reveal = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(reveal["state"], "reveal")
+            self.assertEqual(reveal["collection"], turn.item.collection.name)
+            self.assertNotIn("title", reveal)
+            final = self.settle(pk)
+        self.assertEqual(final["state"], "finished")
+        self.assertEqual(final["collection"], turn.item.collection.name)
+        self.assertNotIn("title", final)
+        self.assertEqual(seen, {("knowledge", "Science"), ("passage", "Poetry")})

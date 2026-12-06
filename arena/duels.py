@@ -271,7 +271,7 @@ def room_data(duel, user):
     if duel.state == "generating":
         data["generated"] = duel.rounds.exclude(content=None).count()
     if duel.state in ("playing", "reveal", "finished"):
-        turn = duel.rounds.select_related("item").get(number=duel.number)
+        turn = duel.rounds.select_related("item__collection").get(number=duel.number)
         data["deadline"] = (
             duel.clock + timedelta(seconds=ROUND_SECONDS)
             if duel.state == "playing"
@@ -279,7 +279,7 @@ def room_data(duel, user):
         )
         if duel.state != "playing" or now >= duel.clock:
             data["prompt"] = turn.content["prompt"]
-            data["title"] = turn.item.title
+            data["collection"] = turn.item.collection.name
             sub = turn.submissions.filter(user=user).first()
             data["submission"] = sub.status if sub else None
         if duel.state in ("reveal", "finished"):
