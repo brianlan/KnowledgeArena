@@ -72,7 +72,7 @@ export const blank = (text) =>
 export function back(content, units = []) {
   return `<div class="answers"><h3 data-msg>Answers</h3><ol>${content.answers.map((a, i) => `<li>${esc(a)} ${units[i] ? `<small>${msg(units[i])}</small>` : ''}</li>`).join('')}</ol><h3 data-msg>Explanation</h3><p class="source">${esc(content.explanation)}</p></div>`;
 }
-export function listen(element, event, fn) {
+export function listen(element, event, fn, available = () => true) {
   element?.addEventListener(event, async (e) => {
     e.preventDefault();
     if (element.dataset.busy) return;
@@ -85,13 +85,14 @@ export function listen(element, event, fn) {
       notify(err.message);
     } finally {
       delete element.dataset.busy;
-      if (button && 'disabled' in button) button.disabled = false;
+      if (button && 'disabled' in button && available()) button.disabled = false;
     }
   });
 }
-export const action = (selector, fn, root = main) => listen(root.querySelector(selector), 'click', fn);
-export const formAction = (selector, fn, root = main) =>
-  listen(root.querySelector(selector), 'submit', fn);
+export const action = (selector, fn, root = main, available) =>
+  listen(root.querySelector(selector), 'click', fn, available);
+export const formAction = (selector, fn, root = main, available) =>
+  listen(root.querySelector(selector), 'submit', fn, available);
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('.all-collections');
   if (btn) {

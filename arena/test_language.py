@@ -1,4 +1,6 @@
+import json
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from unittest import skipUnless
@@ -119,12 +121,14 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         page.evaluate(
             """rejectIfClosed => {
               window.__micTracks = [];
+              window.__gumCalls = 0;
               window.__delayNextResume = false;
               window.__resolveDelayedResume = null;
               const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(
                 navigator.mediaDevices
               );
               navigator.mediaDevices.getUserMedia = async (constraints) => {
+                window.__gumCalls += 1;
                 const stream = await origGetUserMedia(constraints);
                 window.__micTracks.push(...stream.getAudioTracks());
                 return stream;
@@ -383,6 +387,16 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             self.expect(second.locator("#speak")).to_have_text("Speak")
             self.expect(first.locator("#clock")).to_be_visible()
             self.expect(second.locator("#clock")).to_be_visible()
+            seconds_after_cancel = int(
+                re.search(r"\d+", first.locator("#clock").inner_text()).group()
+            )
+            first.wait_for_function(
+                """prev => {
+                  const m = document.querySelector('#clock')?.textContent.match(/\\d+/);
+                  return m && Number(m[0]) < prev;
+                }""",
+                arg=seconds_after_cancel,
+            )
             self.assertEqual(duel_posts, [])
             self.assertEqual(writer.submit(Submission.objects.count).result(), 0)
             judge.assert_not_called()
@@ -547,6 +561,125 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         ).json()
         self.assertEqual(room["outcome"], "point")
         self.assertEqual(room["point"], self.admin.pk)
+
+    def test_study_held_skip_keeps_speak_disabled_after_stale_start(self):
+        second_item = Item.objects.create(
+            collection=self.collection, kind="knowledge", title="Second", text="Two"
+        )
+        Card.objects.create(
+            item=second_item,
+            content={"prompt": "Next ___ card.", "answers": ["Two"], "explanation": "Two"},
+        )
+        self.open_browser()
+        page = self.page(self.live_server_url, 390)
+        self.login(page, self.student)
+        self.install_mic_hooks(page, reject_if_closed=False)
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+        self.expect(page.locator(".study-card .question")).to_contain_text("Say")
+
+        page.evaluate("() => { window.__delayNextResume = true; }")
+        page.locator("#speak").click()
+        page.wait_for_function("() => Boolean(window.__resolveDelayedResume)")
+
+        held_skips = []
+
+        def intercept_study_act(route):
+            ctype = route.request.headers.get("content-type") or ""
+            payload = (
+                json.loads(route.request.post_data or "{}")
+                if "application/json" in ctype
+                else {}
+            )
+            if payload.get("action") == "skip":
+                held_skips.append(route)
+            else:
+                route.continue_()
+
+        self.addCleanup(lambda: [r.abort() for r in held_skips])
+        page.route("**/api/study/act", intercept_study_act)
+        page.locator("#skip").click()
+        deadline = 0
+        while not held_skips and deadline < 50:
+            page.wait_for_timeout(20)
+            deadline += 1
+        self.assertEqual(len(held_skips), 1)
+        self.expect(page.locator("#speak")).to_be_disabled()
+
+        # Settling the stale Speak start while Skip is in flight must not re-enable Speak.
+        page.evaluate("() => window.__resolveDelayedResume()")
+        page.evaluate("() => new Promise(r => setTimeout(r, 60))")
+        self.expect(page.locator("#speak")).to_be_disabled()
+        self.expect(page.locator(".study-card .question")).to_contain_text("Say")
+
+        route = held_skips.pop()
+        route.continue_()
+        page.unroute("**/api/study/act", intercept_study_act)
+        self.expect(page.locator(".study-card .question")).to_contain_text("Next")
+        self.expect(page.locator("#speak")).to_be_enabled()
+
+        page.locator("#speak").click()
+        self.expect(page.locator("#speak")).to_have_text("结束并提交")
+        with patch("arena.ai.judge", return_value=["complete"]) as judge:
+            page.locator("#speak").click()
+            self.expect(page.locator(".answers")).to_be_visible()
+            judge.assert_called_once()
+
+    def test_duel_stale_start_at_zero_keeps_speak_disabled_and_mic_closed(self):
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=1,
+            mode="invite",
+            state="playing",
+            ready_a=True,
+            ready_b=True,
+            clock=timezone.now() - timedelta(seconds=5),
+        )
+        r1 = Round.objects.create(
+            duel=duel, number=1, item=self.item, content=self.content
+        )
+        Submission.objects.create(
+            round=r1,
+            user=self.student,
+            status="grading",
+            expires=timezone.now() + timedelta(minutes=4),
+        )
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+        self.open_browser()
+        first = self.page(self.live_server_url, 1280)
+        self.login(first, self.admin)
+        self.install_mic_hooks(first, reject_if_closed=False)
+        first.evaluate("id => location.hash = 'room/' + id", duel.pk)
+        self.expect(first.locator("#speak")).to_have_text("语音作答")
+
+        first.evaluate("() => { window.__delayNextResume = true; }")
+        first.locator("#speak").click()
+        first.wait_for_function("() => Boolean(window.__resolveDelayedResume)")
+        gum_calls = first.evaluate("() => window.__gumCalls")
+
+        writer.submit(
+            Duel.objects.filter(pk=duel.pk).update,
+            clock=timezone.now() - timedelta(seconds=31),
+        ).result()
+        self.expect(first.locator("#clock")).to_have_text("0 秒")
+        self.expect(first.locator("#speak")).to_be_disabled()
+        self.assertEqual(
+            first.evaluate("() => window.__micTracks.at(-1).readyState"), "ended"
+        )
+
+        # Settling the stale Speak start at 0s must keep Speak disabled and block new mic opens.
+        first.evaluate("() => window.__resolveDelayedResume()")
+        first.evaluate("() => new Promise(r => setTimeout(r, 60))")
+        self.expect(first.locator("#speak")).to_be_disabled()
+        self.assertEqual(first.evaluate("() => window.__gumCalls"), gum_calls)
+        first.locator("#speak").click(force=True)
+        first.evaluate("() => new Promise(r => setTimeout(r, 40))")
+        self.expect(first.locator("#speak")).to_be_disabled()
+        self.assertEqual(first.evaluate("() => window.__gumCalls"), gum_calls)
+        self.expect(first.locator("#notice")).to_be_hidden()
 
     def test_long_collection_name_wraps_on_narrow_duel_card(self):
         long_name = "FoundationsOfCellAndMolecularBiologyAndGenetics"

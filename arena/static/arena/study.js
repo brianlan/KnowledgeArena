@@ -41,7 +41,8 @@ export async function practice(root, signal) {
     recorder,
     started,
     timer,
-    retryAudio;
+    retryAudio,
+    sending = false;
   if (signal.aborted) return;
   function release() {
     clearTimeout(timer);
@@ -85,6 +86,7 @@ export async function practice(root, signal) {
     action(
       '#speak',
       async () => {
+        if (sending) return;
         if (retryAudio) {
           await send('speak', retryAudio);
           return;
@@ -99,56 +101,55 @@ export async function practice(root, signal) {
         try {
           await attempt.start();
         } catch (error) {
-          attempt.release();
           if (recorder === attempt) {
-            clearTimeout(timer);
-            recorder = null;
+            release();
             throw error;
           }
           return;
         }
         if (
           recorder !== attempt ||
-          attempt.disposed ||
+          sending ||
           signal.aborted ||
           !root.isConnected ||
           !speakBtn?.isConnected
         ) {
-          attempt.release();
-          if (recorder === attempt) {
-            clearTimeout(timer);
-            recorder = null;
-          }
+          if (recorder === attempt) release();
           return;
         }
         setRecordingUI(true);
         timer = setTimeout(() => finish().catch((e) => notify(e.message)), 119000);
       },
-      root
+      root,
+      () => !sending
     );
     action(
       '#cancel-recording',
       () => {
-        if (!recorder?.recording) return;
+        if (!recorder?.recording || sending) return;
         release();
         setRecordingUI(false);
       },
-      root
+      root,
+      () => Boolean(recorder?.recording) && !sending
     );
   }
   async function finish() {
-    if (!recorder?.recording) return;
+    if (!recorder?.recording || sending) return;
     clearTimeout(timer);
     root.querySelectorAll('.study-card button').forEach((b) => (b.disabled = true));
+    const target = { id: card.id, position: card.position };
     const elapsed = Math.round(performance.now() - started);
     try {
       const audio = await recorder.stop();
       release();
+      if (sending || card.id !== target.id || card.position !== target.position || signal.aborted || !root.isConnected)
+        return;
       setRecordingUI(false);
-      retryAudio = { audio, elapsed };
+      retryAudio = { audio, elapsed, ...target };
       await send('speak', retryAudio);
     } catch (error) {
-      if (!retryAudio) {
+      if (!retryAudio && !sending && card.id === target.id && card.position === target.position) {
         release();
         setRecordingUI(false);
       }
@@ -156,8 +157,14 @@ export async function practice(root, signal) {
     }
   }
   async function send(name, voice) {
+    if (sending) return;
+    sending = true;
     if (!voice) release();
-    const payload = { id: card.id, position: card.position, action: name };
+    const payload = {
+      id: voice ? voice.id : card.id,
+      position: voice ? voice.position : card.position,
+      action: name
+    };
     const buttons = root.querySelectorAll('.study-card button');
     buttons.forEach((b) => (b.disabled = true));
     let body = payload;
@@ -173,10 +180,14 @@ export async function practice(root, signal) {
       card = await api('study/act', body);
       retryAudio = null;
       release();
+      sending = false;
       draw();
       if (card.position !== previous) started = performance.now();
     } catch (e) {
-      buttons.forEach((b) => (b.disabled = false));
+      sending = false;
+      buttons.forEach((b) => {
+        if (!b.dataset.busy) b.disabled = false;
+      });
       if (voice) {
         setMessage(
           root.querySelector('#record-state'),

@@ -145,6 +145,9 @@ export async function room(root, id, signal) {
     recorder = new Recorder();
     heldNumber = null;
   };
+  const remainingMs = (end) => Math.max(0, Date.parse(end) - Date.now() - offset);
+  const roundOpen = () =>
+    d?.state === 'playing' && Boolean(d.prompt) && remainingMs(d.deadline) > 0;
   const request = (name, body) => api('arena/' + id + name, body);
   function resultText() {
     if (d.outcome === 'void') return msg('Round void · grading unavailable');
@@ -227,6 +230,10 @@ export async function room(root, id, signal) {
     action(
       '#speak',
       async () => {
+        if (!roundOpen()) {
+          root.querySelectorAll('#speak,#finish,#cancel-recording').forEach((b) => (b.disabled = true));
+          return;
+        }
         const number = d.number;
         const attempt = recorder;
         heldNumber = number;
@@ -237,25 +244,17 @@ export async function room(root, id, signal) {
             release();
             throw error;
           }
-          attempt.release();
           return;
         }
-        if (attempt !== recorder || attempt.disposed) {
-          attempt.release();
-          return;
-        }
-        if (
-          signal.aborted ||
-          d.number !== number ||
-          d.state !== 'playing' ||
-          Date.parse(d.deadline) - Date.now() - offset <= 0
-        ) {
+        if (attempt !== recorder) return;
+        if (signal.aborted || d.number !== number || !roundOpen()) {
           release();
           return;
         }
         draw();
       },
-      root
+      root,
+      () => roundOpen() && !pending && !d?.submission
     );
     action(
       '#cancel-recording',
@@ -288,7 +287,6 @@ export async function room(root, id, signal) {
         } finally {
           pending = false;
           if (attempt === recorder) release();
-          else attempt.release();
           await refresh();
           if (!signal.aborted) draw();
         }
@@ -301,7 +299,7 @@ export async function room(root, id, signal) {
     if (!d) return;
     const el = root.querySelector('#clock');
     const end = d.state === 'playing' && d.prompt ? d.deadline : d.clock;
-    const remaining = Math.max(0, Date.parse(end) - Date.now() - offset);
+    const remaining = remainingMs(end);
     if (el) setMessage(el, '{n}s', { n: Math.ceil(remaining / 1000) });
     if (d.state === 'playing' && d.prompt && remaining === 0) {
       root.querySelectorAll('#speak,#finish,#cancel-recording').forEach((b) => (b.disabled = true));
