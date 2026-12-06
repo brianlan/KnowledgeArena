@@ -62,6 +62,7 @@ export class Recorder {
     }
   }
   async start() {
+    if (this.disposed) return;
     if (!navigator.mediaDevices?.getUserMedia)
       throw Error('Microphone access requires HTTPS or localhost.');
     this.ctx ??= new AudioContext();
