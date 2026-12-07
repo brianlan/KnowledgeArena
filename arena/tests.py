@@ -20,6 +20,7 @@ from .models import (
     Progress,
     Review,
     Round,
+    Study,
     Submission,
     Ticket,
 )
@@ -201,8 +202,96 @@ class ArenaTests(TestCase):
             collection=self.collection, text="New", kind="knowledge"
         )
         Card.objects.create(item=newer, content=CONTENT)
-        self.assertEqual(self.study()["prompt"], replacement.content["prompt"])
+        self.assertEqual(
+            post(self.ca, "study/start", {**self.scope, "count": 1}).json()["prompt"],
+            replacement.content["prompt"],
+        )
         self.assertEqual(Progress.objects.count(), 1)
+        self.assertEqual(self.study()["total"], 2)
+
+    def test_study_count_sampling_shuffle_and_validation(self):
+        items = [
+            Item.objects.create(
+                collection=self.collection, text=f"Fresh {i}", kind="knowledge"
+            )
+            for i in range(24)
+        ]
+        cards = [self.card] + [
+            Card.objects.create(item=i, content=CONTENT) for i in items
+        ]
+        all_ids = {c.id for c in cards}
+
+        # Default count caps a 25-card pool at 20 unique cards.
+        self.assertEqual(self.study()["total"], 20)
+        picked = Study.objects.get(user=self.a).cards
+        self.assertEqual(len(picked), len(set(picked)))
+        self.assertTrue(set(picked) <= all_ids)
+
+        # A count above the eligible pool returns every eligible card.
+        self.assertEqual(
+            post(self.ca, "study/start", {**self.scope, "count": 100}).json()["total"],
+            25,
+        )
+
+        # Malformed or out-of-range counts are rejected and leave the
+        # previous session intact.
+        kept = Study.objects.get(user=self.a).cards
+        for bad in (0, 101, None, "abc", True, ""):
+            r = post(self.ca, "study/start", {**self.scope, "count": bad})
+            self.assertEqual(r.status_code, 400)
+            self.assertEqual(r.json()["error"], "Invalid question count.")
+            self.assertEqual(Study.objects.get(user=self.a).cards, kept)
+
+        # Reviewed cards that are not yet due again are never picked.
+        Progress.objects.create(
+            user=self.a, item=self.item, memory={}, due=timezone.now() + timedelta(days=1)
+        )
+        self.assertEqual(
+            post(self.ca, "study/start", {**self.scope, "count": 100}).json()["total"],
+            24,
+        )
+        self.assertNotIn(self.card.id, Study.objects.get(user=self.a).cards)
+
+        # Due timestamps run opposite to card IDs, so earliest-due selection
+        # cannot be satisfied by picking lower IDs first.
+        Progress.objects.all().delete()
+        for i, card in enumerate(cards):
+            Progress.objects.create(
+                user=self.a,
+                item=card.item,
+                memory={},
+                due=timezone.now() - timedelta(minutes=i + 1),
+            )
+        due_ids = [c.id for c in reversed(cards)]  # earliest due first
+
+        # With the final shuffle disabled, requesting fewer cards than there
+        # are due proves that only the earliest-due ones are capped in, by due
+        # time rather than ID.
+        with patch("arena.practice.random.shuffle", lambda picked: None):
+            response = post(self.ca, "study/start", {**self.scope, "count": 5})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["total"], 5)
+            self.assertEqual(Study.objects.get(user=self.a).cards, due_ids[:5])
+
+        # Mixed due + fresh selection with controlled randomness: two starts on
+        # the same pool draw different fresh pairs, so no fixed slice can stand
+        # in for random.sample. The shuffle fake reverses the selection, so
+        # each exact saved order proves due-first filling, sample-driven fresh
+        # membership, and a genuinely shuffled final list.
+        Progress.objects.filter(item__in=[c.item for c in cards[20:]]).delete()
+        fresh_ids = sorted(c.id for c in cards[20:])
+        for sampled in (fresh_ids[-2:], (fresh_ids[0], fresh_ids[2])):
+            with patch(
+                "arena.practice.random.sample",
+                lambda population, k, pair=sampled: list(pair)[:k],
+            ), patch("arena.practice.random.shuffle", lambda picked: picked.reverse()):
+                response = post(self.ca, "study/start", {**self.scope, "count": 22})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["total"], 22)
+                selection = due_ids[5:] + list(sampled)
+                self.assertEqual(
+                    Study.objects.get(user=self.a).cards, list(reversed(selection))
+                )
 
     @patch(
         "arena.ai.judge",

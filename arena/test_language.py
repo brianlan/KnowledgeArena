@@ -260,6 +260,45 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(page.locator(".answers li")).to_contain_text("Ready")
         self.expect(page.locator(".answers .source")).to_have_text("Sign in")
 
+    def test_study_count_draft_switches_validation_and_session_size(self):
+        for i in range(4):
+            item = Item.objects.create(
+                collection=self.collection,
+                kind="knowledge",
+                title=f"Extra {i}",
+                text=f"Ready {i}",
+            )
+            Card.objects.create(
+                item=item, content={**self.content, "prompt": f"Say {i} ___ aloud."}
+            )
+        self.open_browser()
+        page = self.page(self.live_server_url, 390)
+        self.login(page, self.student)
+        page.locator("nav [href='#study']").click()
+        count = page.locator("#setup [name=count]")
+        self.expect(count).to_have_value("20")
+        count.fill("3")
+        self.switch(page, "zh-CN")
+        self.expect(page.locator("p.muted")).to_have_text(
+            "优先复习到期条目，不足部分从新条目随机补足，并打乱本轮顺序。"
+        )
+        self.expect(count).to_have_value("3")
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
+        self.switch(page, "en")
+        self.expect(count).to_have_value("3")
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
+        count.fill("101")
+        page.locator("#setup button.accent").click()
+        self.expect(page.locator("#notice")).to_have_text(
+            "Enter a number no greater than 100."
+        )
+        count.fill("3")
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
+        page.locator("#setup button.accent").click()
+        self.expect(page.locator(".meta")).to_have_text("Card 1 / 3")
+        self.switch(page, "zh-CN")
+        self.expect(page.locator(".meta")).to_have_text("第 1 张，共 3 张")
+
     def test_study_grading_failure_restores_skip_after_recording(self):
         self.open_browser()
         page = self.page(self.live_server_url, 390)
@@ -445,13 +484,14 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.install_mic_hooks(page, reject_if_closed=False)
         page.locator("nav [href='#study']").click()
         page.locator("#setup button.accent").click()
-        self.expect(page.locator(".study-card .question")).to_contain_text("Say")
+        self.expect(page.locator(".study-card .question")).to_be_visible()
+        first_word = page.locator(".study-card .question").inner_text().split()[0]
 
         page.evaluate("() => { window.__delayNextResume = true; }")
         page.locator("#speak").click()
         page.wait_for_function("() => Boolean(window.__resolveDelayedResume)")
         page.locator("#skip").click()
-        self.expect(page.locator(".study-card .question")).to_contain_text("Next")
+        self.expect(page.locator(".study-card .question")).not_to_contain_text(first_word)
 
         page.locator("#speak").click()
         self.expect(page.locator("#speak")).to_have_text("结束并提交")
@@ -584,7 +624,8 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.install_mic_hooks(page, reject_if_closed=False)
         page.locator("nav [href='#study']").click()
         page.locator("#setup button.accent").click()
-        self.expect(page.locator(".study-card .question")).to_contain_text("Say")
+        self.expect(page.locator(".study-card .question")).to_be_visible()
+        first_word = page.locator(".study-card .question").inner_text().split()[0]
 
         page.evaluate("() => { window.__delayNextResume = true; }")
         page.locator("#speak").click()
@@ -637,12 +678,12 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         page.wait_for_function("() => !document.querySelector('#speak').dataset.busy")
         self.assertEqual(page.evaluate("() => window.__gumCalls"), gum_calls)
         self.expect(page.locator("#speak")).to_be_disabled()
-        self.expect(page.locator(".study-card .question")).to_contain_text("Say")
+        self.expect(page.locator(".study-card .question")).to_contain_text(first_word)
 
         route = held_skips.pop()
         route.continue_()
         page.unroute("**/api/study/act", intercept_study_act)
-        self.expect(page.locator(".study-card .question")).to_contain_text("Next")
+        self.expect(page.locator(".study-card .question")).not_to_contain_text(first_word)
         self.expect(page.locator("#speak")).to_be_enabled()
 
         page.locator("#speak").click()
