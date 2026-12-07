@@ -264,28 +264,34 @@ class ArenaTests(TestCase):
             )
         due_ids = [c.id for c in reversed(cards)]  # earliest due first
 
-        # With the final shuffle disabled, the saved order proves that the
-        # earliest-due cards are selected first, by due time rather than ID.
+        # With the final shuffle disabled, requesting fewer cards than there
+        # are due proves that only the earliest-due ones are capped in, by due
+        # time rather than ID.
         with patch("arena.practice.random.shuffle", lambda picked: None):
-            post(self.ca, "study/start", {**self.scope, "count": 25})
-            self.assertEqual(Study.objects.get(user=self.a).cards, due_ids)
-
-        # Mixed due + fresh selection with controlled randomness: the sample is
-        # pinned to the lowest fresh IDs and the shuffle to a reversal, so the
-        # saved order proves due-first filling, sample-driven fresh membership,
-        # and that the final list is genuinely shuffled.
-        Progress.objects.filter(item__in=[c.item for c in cards[20:]]).delete()
-        with patch(
-            "arena.practice.random.sample",
-            lambda population, k: sorted(population)[-k:],
-        ), patch("arena.practice.random.shuffle", lambda picked: picked.reverse()):
-            response = post(self.ca, "study/start", {**self.scope, "count": 22})
+            response = post(self.ca, "study/start", {**self.scope, "count": 5})
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json()["total"], 22)
-            selection = due_ids[5:] + sorted(c.id for c in cards[20:])[-2:]
-            self.assertEqual(
-                Study.objects.get(user=self.a).cards, list(reversed(selection))
-            )
+            self.assertEqual(response.json()["total"], 5)
+            self.assertEqual(Study.objects.get(user=self.a).cards, due_ids[:5])
+
+        # Mixed due + fresh selection with controlled randomness: two starts on
+        # the same pool draw different fresh pairs, so no fixed slice can stand
+        # in for random.sample. The shuffle fake reverses the selection, so
+        # each exact saved order proves due-first filling, sample-driven fresh
+        # membership, and a genuinely shuffled final list.
+        Progress.objects.filter(item__in=[c.item for c in cards[20:]]).delete()
+        fresh_ids = sorted(c.id for c in cards[20:])
+        for sampled in (fresh_ids[-2:], (fresh_ids[0], fresh_ids[2])):
+            with patch(
+                "arena.practice.random.sample",
+                lambda population, k, pair=sampled: list(pair)[:k],
+            ), patch("arena.practice.random.shuffle", lambda picked: picked.reverse()):
+                response = post(self.ca, "study/start", {**self.scope, "count": 22})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["total"], 22)
+                selection = due_ids[5:] + list(sampled)
+                self.assertEqual(
+                    Study.objects.get(user=self.a).cards, list(reversed(selection))
+                )
 
     @patch(
         "arena.ai.judge",
