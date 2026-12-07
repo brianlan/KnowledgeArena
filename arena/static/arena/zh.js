@@ -63,7 +63,7 @@ export const zh = {
   partial: '部分正确',
   incorrect: '错误或未答',
   'Choose your practice set': '选择学习范围',
-  'Due reviews come first, followed by new items.': '优先复习到期条目，然后学习新内容。',
+  'Due reviews come first, filled randomly from new items and shuffled.': '优先复习到期条目，不足部分从新条目随机补足，并打乱本轮顺序。',
   'Resume session': '继续上次练习',
   'Session complete': '本轮已结束',
   'Practice complete': '练习完成',

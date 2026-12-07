@@ -1,3 +1,4 @@
+import random
 import uuid
 from datetime import timedelta
 
@@ -22,18 +23,21 @@ LABELS = {
 }
 
 
-def eligible(user, collections):
+def eligible(user, collections, count=20):
     memory = Progress.objects.filter(user=user, item_id=OuterRef("item_id"))
     cards = Card.objects.filter(
         active=True, item__archived=False, item__collection_id__in=collections
     )
-    due = (
+    picked = list(
         cards.filter(Exists(memory.filter(due__lte=timezone.now())))
         .order_by(Subquery(memory.values("due")[:1]), "id")
-        .values_list("id", flat=True)
+        .values_list("id", flat=True)[:count]
     )
-    fresh = cards.filter(~Exists(memory)).order_by("id").values_list("id", flat=True)
-    return list(due) + list(fresh)
+    if len(picked) < count:
+        fresh = list(cards.filter(~Exists(memory)).values_list("id", flat=True))
+        picked += random.sample(fresh, min(len(fresh), count - len(picked)))
+    random.shuffle(picked)
+    return picked
 
 
 def snapshot(study):
@@ -66,7 +70,12 @@ def snapshot(study):
 @endpoint("POST")
 @transaction.atomic
 def start(request):
-    ids = eligible(request.user, scope(request.payload))
+    count = (
+        integer(request.payload["count"], "question count", 1, 100)
+        if "count" in request.payload
+        else 20
+    )
+    ids = eligible(request.user, scope(request.payload), count)
     Study.objects.filter(user=request.user).delete()
     return snapshot(Study.objects.create(user=request.user, cards=ids))
 

@@ -20,6 +20,7 @@ from .models import (
     Progress,
     Review,
     Round,
+    Study,
     Submission,
     Ticket,
 )
@@ -201,8 +202,82 @@ class ArenaTests(TestCase):
             collection=self.collection, text="New", kind="knowledge"
         )
         Card.objects.create(item=newer, content=CONTENT)
-        self.assertEqual(self.study()["prompt"], replacement.content["prompt"])
+        self.assertEqual(
+            post(self.ca, "study/start", {**self.scope, "count": 1}).json()["prompt"],
+            replacement.content["prompt"],
+        )
         self.assertEqual(Progress.objects.count(), 1)
+        self.assertEqual(self.study()["total"], 2)
+
+    def test_study_count_sampling_shuffle_and_validation(self):
+        items = [
+            Item.objects.create(
+                collection=self.collection, text=f"Fresh {i}", kind="knowledge"
+            )
+            for i in range(24)
+        ]
+        cards = [self.card] + [
+            Card.objects.create(item=i, content=CONTENT) for i in items
+        ]
+        all_ids = {c.id for c in cards}
+
+        # Default count caps a 25-card pool at 20 unique cards.
+        self.assertEqual(self.study()["total"], 20)
+        picked = Study.objects.get(user=self.a).cards
+        self.assertEqual(len(picked), len(set(picked)))
+        self.assertTrue(set(picked) <= all_ids)
+
+        # A count above the eligible pool returns every eligible card.
+        self.assertEqual(
+            post(self.ca, "study/start", {**self.scope, "count": 100}).json()["total"],
+            25,
+        )
+
+        # Malformed or out-of-range counts are rejected.
+        for bad in (0, 101, None, "abc", True, ""):
+            r = post(self.ca, "study/start", {**self.scope, "count": bad})
+            self.assertEqual(r.status_code, 400)
+            self.assertEqual(r.json()["error"], "Invalid question count.")
+
+        # Reviewed cards that are not yet due again are never picked.
+        Progress.objects.create(
+            user=self.a, item=self.item, memory={}, due=timezone.now() + timedelta(days=1)
+        )
+        self.assertEqual(
+            post(self.ca, "study/start", {**self.scope, "count": 100}).json()["total"],
+            24,
+        )
+        self.assertNotIn(self.card.id, Study.objects.get(user=self.a).cards)
+
+        # More due cards than the count keeps only the earliest-due ones.
+        Progress.objects.all().delete()
+        for i, card in enumerate(cards):
+            Progress.objects.create(
+                user=self.a,
+                item=card.item,
+                memory={},
+                due=timezone.now() - timedelta(minutes=25 - i),
+            )
+        earliest = [c.id for c in cards[:5]]
+        post(self.ca, "study/start", {**self.scope, "count": 5})
+        self.assertEqual(set(Study.objects.get(user=self.a).cards), set(earliest))
+
+        # Due cards are all included before random fresh backfill.
+        for progress in Progress.objects.filter(item__in=[c.item for c in cards[15:]]):
+            progress.delete()
+        post(self.ca, "study/start", {**self.scope, "count": 20})
+        picked = Study.objects.get(user=self.a).cards
+        self.assertEqual(len(picked), 20)
+        self.assertTrue(set(c.id for c in cards[:15]) <= set(picked))
+
+        # Repeated starts over a fresh pool vary in composition and order.
+        Progress.objects.all().delete()
+        draws = {
+            tuple(Study.objects.get(user=self.a).cards)
+            for _ in range(6)
+            if post(self.ca, "study/start", {**self.scope, "count": 5}).status_code == 200
+        }
+        self.assertGreater(len(draws), 1)
 
     @patch(
         "arena.ai.judge",
