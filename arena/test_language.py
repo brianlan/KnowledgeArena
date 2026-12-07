@@ -283,19 +283,21 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             "优先复习到期条目，不足部分从新条目随机补足，并打乱本轮顺序。"
         )
         self.expect(count).to_have_value("3")
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
         self.switch(page, "en")
         self.expect(count).to_have_value("3")
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
         count.fill("101")
         page.locator("#setup button.accent").click()
         self.expect(page.locator("#notice")).to_have_text(
             "Enter a number no greater than 100."
         )
         count.fill("3")
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
         page.locator("#setup button.accent").click()
         self.expect(page.locator(".meta")).to_have_text("Card 1 / 3")
         self.switch(page, "zh-CN")
         self.expect(page.locator(".meta")).to_have_text("第 1 张，共 3 张")
-        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
 
     def test_study_grading_failure_restores_skip_after_recording(self):
         self.open_browser()

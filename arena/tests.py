@@ -233,11 +233,14 @@ class ArenaTests(TestCase):
             25,
         )
 
-        # Malformed or out-of-range counts are rejected.
+        # Malformed or out-of-range counts are rejected and leave the
+        # previous session intact.
+        kept = Study.objects.get(user=self.a).cards
         for bad in (0, 101, None, "abc", True, ""):
             r = post(self.ca, "study/start", {**self.scope, "count": bad})
             self.assertEqual(r.status_code, 400)
             self.assertEqual(r.json()["error"], "Invalid question count.")
+            self.assertEqual(Study.objects.get(user=self.a).cards, kept)
 
         # Reviewed cards that are not yet due again are never picked.
         Progress.objects.create(
@@ -249,35 +252,40 @@ class ArenaTests(TestCase):
         )
         self.assertNotIn(self.card.id, Study.objects.get(user=self.a).cards)
 
-        # More due cards than the count keeps only the earliest-due ones.
+        # Due timestamps run opposite to card IDs, so earliest-due selection
+        # cannot be satisfied by picking lower IDs first.
         Progress.objects.all().delete()
         for i, card in enumerate(cards):
             Progress.objects.create(
                 user=self.a,
                 item=card.item,
                 memory={},
-                due=timezone.now() - timedelta(minutes=25 - i),
+                due=timezone.now() - timedelta(minutes=i + 1),
             )
-        earliest = [c.id for c in cards[:5]]
-        post(self.ca, "study/start", {**self.scope, "count": 5})
-        self.assertEqual(set(Study.objects.get(user=self.a).cards), set(earliest))
+        due_ids = [c.id for c in reversed(cards)]  # earliest due first
 
-        # Due cards are all included before random fresh backfill.
-        for progress in Progress.objects.filter(item__in=[c.item for c in cards[15:]]):
-            progress.delete()
-        post(self.ca, "study/start", {**self.scope, "count": 20})
-        picked = Study.objects.get(user=self.a).cards
-        self.assertEqual(len(picked), 20)
-        self.assertTrue(set(c.id for c in cards[:15]) <= set(picked))
+        # With the final shuffle disabled, the saved order proves that the
+        # earliest-due cards are selected first, by due time rather than ID.
+        with patch("arena.practice.random.shuffle", lambda picked: None):
+            post(self.ca, "study/start", {**self.scope, "count": 25})
+            self.assertEqual(Study.objects.get(user=self.a).cards, due_ids)
 
-        # Repeated starts over a fresh pool vary in composition and order.
-        Progress.objects.all().delete()
-        draws = {
-            tuple(Study.objects.get(user=self.a).cards)
-            for _ in range(6)
-            if post(self.ca, "study/start", {**self.scope, "count": 5}).status_code == 200
-        }
-        self.assertGreater(len(draws), 1)
+        # Mixed due + fresh selection with controlled randomness: the sample is
+        # pinned to the lowest fresh IDs and the shuffle to a reversal, so the
+        # saved order proves due-first filling, sample-driven fresh membership,
+        # and that the final list is genuinely shuffled.
+        Progress.objects.filter(item__in=[c.item for c in cards[20:]]).delete()
+        with patch(
+            "arena.practice.random.sample",
+            lambda population, k: sorted(population)[-k:],
+        ), patch("arena.practice.random.shuffle", lambda picked: picked.reverse()):
+            response = post(self.ca, "study/start", {**self.scope, "count": 22})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["total"], 22)
+            selection = due_ids[5:] + sorted(c.id for c in cards[20:])[-2:]
+            self.assertEqual(
+                Study.objects.get(user=self.a).cards, list(reversed(selection))
+            )
 
     @patch(
         "arena.ai.judge",
