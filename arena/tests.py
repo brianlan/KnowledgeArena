@@ -175,6 +175,130 @@ class ArenaTests(TestCase):
         with self.assertRaises(ai.ModelError):
             ai.judge("knowledge", CONTENT, b"example")
 
+    @patch("arena.ai.request_json")
+    def test_knowledge_validation_blank_limit_and_planning_field_stripping(self, mock):
+        source = {
+            "type": "knowledge",
+            "title": "六书",
+            "text": "六书是象形、指事、会意、形声、转注、假借。",
+        }
+        mock.return_value = {
+            "concept_type": "group",
+            "core_focus": "六书之三",
+            "ignored_examples": [],
+            "prompt": "六书包括象形、指事、会意、___、___、___。",
+            "answers": ["形声", "转注", "假借"],
+            "explanation": "六书后三类。",
+        }
+        card = ai.generate(source)
+        self.assertEqual(
+            card,
+            {
+                "prompt": "六书包括象形、指事、会意、___、___、___。",
+                "answers": ["形声", "转注", "假借"],
+                "explanation": "六书后三类。",
+            },
+        )
+        sent_user = json.loads(mock.call_args[0][1][1]["content"])
+        self.assertIn("selection_offset", sent_user)
+        self.assertIn("Grades 5–7", mock.call_args[0][1][0]["content"])
+
+        mock.return_value = {
+            "prompt": "___、___、___、___。",
+            "answers": ["象形", "指事", "会意", "形声"],
+            "explanation": "太多空",
+        }
+        with self.assertRaises(ai.ModelError):
+            ai.generate(source)
+
+    def test_card_request_reasoning_effort_defaults_and_overrides(self):
+        fake_response = type(
+            "Resp",
+            (),
+            {
+                "is_success": True,
+                "json": lambda self: {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"prompt": "A ___", "answers": ["B"], "explanation": "C"}'
+                            }
+                        }
+                    ]
+                },
+            },
+        )()
+
+        def capture_payload(env_updates, role="card"):
+            clean = {
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in (
+                    "CARD_REASONING_EFFORT",
+                    "CARD_MODEL",
+                    "CARD_MODEL_URL",
+                    "CARD_MODEL_KEY",
+                    "MINIMAX_API_KEY",
+                    "VOICE_MODEL_KEY",
+                    "STEPFUN_API_KEY",
+                )
+            }
+            clean.update({"MINIMAX_API_KEY": "card-key", "STEPFUN_API_KEY": "voice-key"})
+            clean.update(env_updates)
+            with (
+                patch.dict(os.environ, clean, clear=True),
+                patch("arena.ai.httpx.Client") as mock_client,
+            ):
+                post_fn = mock_client.return_value.__enter__.return_value.post
+                post_fn.return_value = fake_response
+                ai.request_json(role, [{"role": "user", "content": "hi"}])
+                return post_fn.call_args.kwargs["json"]
+
+        self.assertEqual(capture_payload({})["reasoning_effort"], "max")
+        self.assertEqual(
+            capture_payload({"CARD_REASONING_EFFORT": "high"})["reasoning_effort"],
+            "high",
+        )
+        self.assertNotIn(
+            "reasoning_effort", capture_payload({"CARD_REASONING_EFFORT": ""})
+        )
+        self.assertNotIn(
+            "reasoning_effort",
+            capture_payload(
+                {
+                    "CARD_MODEL": "gpt-4o-mini",
+                    "CARD_MODEL_URL": "https://api.example.com/v1/chat/completions",
+                }
+            ),
+        )
+        self.assertNotIn(
+            "reasoning_effort",
+            capture_payload({"CARD_REASONING_EFFORT": "max"}, role="voice"),
+        )
+
+    def test_duel_generation_ignores_active_study_card_previous_prompt(self):
+        Job.objects.create(item=self.item, revision=self.item.revision)
+        with patch("arena.ai.generate", return_value=CONTENT) as gen_study:
+            self.assertTrue(jobs.work_one())
+        self.assertEqual(
+            gen_study.call_args.kwargs, {"duel": False}
+        )
+        self.assertEqual(gen_study.call_args.args[1], self.card.content["prompt"])
+
+        duel = Duel.objects.create(a=self.a, b=self.b, scope=[self.collection.pk], size=1, mode="invite", state="generating")
+        turn = Round.objects.create(duel=duel, number=1, item=self.item)
+        Job.objects.create(
+            item=self.item,
+            round=turn,
+            revision=self.item.revision,
+            source=jobs.material(self.item),
+        )
+        with patch("arena.ai.generate", return_value=CONTENT) as gen_duel:
+            self.assertTrue(jobs.work_one())
+        self.assertEqual(gen_duel.call_args.kwargs, {"duel": True})
+        self.assertIsNone(gen_duel.call_args.args[1])
+
     def study(self):
         return post(self.ca, "study/start", self.scope).json()
 
