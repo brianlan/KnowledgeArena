@@ -7,7 +7,7 @@
 - 一个学习条目属于一个知识集，知识集可有多个标签。所有学生可查看所有学习条目。管理员通过条目的 `type` 指定知识点（`knowledge`）或诗词／节选（`passage`）。同一知识集可以包含两种类型。
 - 网页支持逐行粘贴知识点。诗词／节选使用保留换行的正文框，标题可选。网页 CSV 和 API 批量 JSON 均支持逐条指定类型，同一批可混合两类。同一知识集内重复导入相同文本时提示并跳过。
 - 录入后异步生成学习卡。空位、答案和解释通过校验后自动发布，管理员可预览、重新生成或下架。换题由管理员触发，新版生成成功后切换，保留旧版。修正错字保留复习进度；学习目标改变时归档原条目并新建，历史统计保留。
-- 出题默认使用 MiniMax 的 `MiniMax-M3.1-Flash`，端点为 `https://api.minimax.cn/v1/chat/completions`，密钥来自 `MINIMAX_API_KEY`（默认使用 `CARD_REASONING_EFFORT=max`，可通过环境变量覆盖或置空）。
+- 出题默认使用 MiniMax 的 `MiniMax-M3.1-Flash`，端点为 `https://api.minimax.cn/v1/chat/completions`，密钥来自 `MINIMAX_API_KEY`（未配置 `CARD_REASONING_EFFORT` 时在 MiniMax 默认使用 `max`，其他兼容端点省略，设为空字符串可显式省略）。
 - 语音判题默认使用阶跃星辰的 `stepaudio-3-chat-preview`，端点为 `https://api.stepfun.com/v1/chat/completions`，密钥来自 `STEPFUN_API_KEY`。出题与判题模型可分别配置。
 
 ## 出题与口答

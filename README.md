@@ -66,7 +66,7 @@ JSON
 | 自学与 PK 出题 | MiniMax-M3.1-Flash | MINIMAX_API_KEY | CARD_MODEL_URL、CARD_MODEL、CARD_MODEL_KEY、CARD_REASONING_EFFORT |
 | 语音判题 | stepaudio-3-chat-preview | STEPFUN_API_KEY | VOICE_MODEL_URL、VOICE_MODEL、VOICE_MODEL_KEY |
 
-模型配置使用上述提供商兼容的 Chat Completions 接口。默认在使用 MiniMax 出题模型时开启 `CARD_REASONING_EFFORT=max` 推理深度（如切换至不支持该参数的兼容端点，可将其置空以省略该字段）。语音适配器发送单声道 PCM WAV，只在内存中处理录音，保存逐空结果和评级。配置 `MODEL_PROXY` 可为模型请求指定 HTTP 代理；容器内的代理地址须能从容器访问。
+模型配置使用上述提供商兼容的 Chat Completions 接口。未显式设置 `CARD_REASONING_EFFORT` 时，使用 MiniMax 出题模型会默认发送 `reasoning_effort=max`，切换为其他提供商或将其设为空字符串时会省略该字段。语音适配器发送单声道 PCM WAV，只在内存中处理录音，保存逐空结果和评级。配置 `MODEL_PROXY` 可为模型请求指定 HTTP 代理；容器内的代理地址须能从容器访问。
 
 PK 的 Stop & submit 会结束采样，将录音的 SHA-256 摘要发送给服务器登记顺序，再上传录音。服务器校验内容与摘要一致，并按登记顺序结算。每题最多一分。先手判题尚未返回时，后手的正确结果会等待。刷新比赛页可重连到当前回合；后台 worker 也会推进已超时的对局。
 

@@ -182,34 +182,60 @@ class ArenaTests(TestCase):
             "title": "六书",
             "text": "六书是象形、指事、会意、形声、转注、假借。",
         }
-        mock.return_value = {
-            "concept_type": "group",
-            "core_focus": "六书之三",
-            "ignored_examples": [],
-            "prompt": "六书包括象形、指事、会意、___、___、___。",
-            "answers": ["形声", "转注", "假借"],
-            "explanation": "六书后三类。",
-        }
-        card = ai.generate(source)
-        self.assertEqual(
-            card,
-            {
-                "prompt": "六书包括象形、指事、会意、___、___、___。",
-                "answers": ["形声", "转注", "假借"],
-                "explanation": "六书后三类。",
-            },
-        )
+        for count, expected in (
+            (
+                1,
+                {
+                    "prompt": "东汉许慎在《___》中系统阐释了六书。",
+                    "answers": ["说文解字"],
+                    "explanation": "许慎著《说文解字》。",
+                },
+            ),
+            (
+                2,
+                {
+                    "prompt": "六书中的两种构字法是象形、___、会意、___、转注和假借。",
+                    "answers": ["指事", "形声"],
+                    "explanation": "六书包含指事与形声。",
+                },
+            ),
+            (
+                3,
+                {
+                    "prompt": "六书包括象形、指事、会意、___、___、___。",
+                    "answers": ["形声", "转注", "假借"],
+                    "explanation": "六书后三类。",
+                },
+            ),
+        ):
+            mock.return_value = {
+                "concept_type": "single" if count == 1 else "group",
+                "core_focus": "六书",
+                "ignored_examples": [],
+                **expected,
+            }
+            card = ai.generate(source)
+            self.assertEqual(card, expected)
+
         sent_user = json.loads(mock.call_args[0][1][1]["content"])
         self.assertIn("selection_offset", sent_user)
         self.assertIn("Grades 5–7", mock.call_args[0][1][0]["content"])
 
-        mock.return_value = {
-            "prompt": "___、___、___、___。",
-            "answers": ["象形", "指事", "会意", "形声"],
-            "explanation": "太多空",
-        }
-        with self.assertRaises(ai.ModelError):
-            ai.generate(source)
+        for bad_card in (
+            {
+                "prompt": "没有空位的题目。",
+                "answers": [],
+                "explanation": "零空",
+            },
+            {
+                "prompt": "___、___、___、___。",
+                "answers": ["象形", "指事", "会意", "形声"],
+                "explanation": "太多空",
+            },
+        ):
+            mock.return_value = bad_card
+            with self.assertRaises(ai.ModelError):
+                ai.generate(source)
 
     def test_card_request_reasoning_effort_defaults_and_overrides(self):
         fake_response = type(
@@ -230,24 +256,13 @@ class ArenaTests(TestCase):
         )()
 
         def capture_payload(env_updates, role="card"):
-            clean = {
-                k: v
-                for k, v in os.environ.items()
-                if k
-                not in (
-                    "CARD_REASONING_EFFORT",
-                    "CARD_MODEL",
-                    "CARD_MODEL_URL",
-                    "CARD_MODEL_KEY",
-                    "MINIMAX_API_KEY",
-                    "VOICE_MODEL_KEY",
-                    "STEPFUN_API_KEY",
-                )
+            env = {
+                "MINIMAX_API_KEY": "card-key",
+                "STEPFUN_API_KEY": "voice-key",
+                **env_updates,
             }
-            clean.update({"MINIMAX_API_KEY": "card-key", "STEPFUN_API_KEY": "voice-key"})
-            clean.update(env_updates)
             with (
-                patch.dict(os.environ, clean, clear=True),
+                patch.dict(os.environ, env, clear=True),
                 patch("arena.ai.httpx.Client") as mock_client,
             ):
                 post_fn = mock_client.return_value.__enter__.return_value.post
@@ -275,6 +290,28 @@ class ArenaTests(TestCase):
         self.assertNotIn(
             "reasoning_effort",
             capture_payload({"CARD_REASONING_EFFORT": "max"}, role="voice"),
+        )
+
+        # Loading .env.example as defaults with a custom non-MiniMax provider must not force reasoning_effort.
+        env_example = {}
+        for line in (Path(__file__).resolve().parent.parent / ".env.example").read_text(
+            encoding="utf-8"
+        ).splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                k, v = stripped.split("=", 1)
+                env_example[k.strip()] = v.strip()
+        self.assertNotIn("CARD_REASONING_EFFORT", env_example)
+        self.assertNotIn(
+            "reasoning_effort",
+            capture_payload(
+                {
+                    **env_example,
+                    "MINIMAX_API_KEY": "card-key",
+                    "CARD_MODEL": "gpt-4o-mini",
+                    "CARD_MODEL_URL": "https://api.example.com/v1/chat/completions",
+                }
+            ),
         )
 
     def test_duel_generation_ignores_active_study_card_previous_prompt(self):
