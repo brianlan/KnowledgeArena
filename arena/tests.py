@@ -772,6 +772,16 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
                 },
             )["passed"]
         )
+        self.assertFalse(
+            eval_card_prompts.check_card(
+                by_id[30],
+                {
+                    "prompt": "拉丁美洲文学的三种源流是___和___。",
+                    "answers": ["欧洲文学，非洲文化", "本土原住民文学"],
+                    "explanation": "拉美文学源流",
+                },
+            )["passed"]
+        )
         self.assertTrue(
             eval_card_prompts.check_card(
                 by_id[11],
@@ -783,7 +793,8 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
             )["passed"]
         )
 
-        # 4+ item group reveal requirements (ID 10 min 1; ID 34 min 3) + standalone valid fallback.
+        # 4+ item group reveal requirements (ID 10 min 1; ID 34 min 3), bare book titles,
+        # overlap checks, and standalone valid fallbacks.
         bad_id34 = eval_card_prompts.check_card(
             by_id[34],
             {
@@ -795,6 +806,18 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
         self.assertFalse(bad_id34["passed"])
         self.assertTrue(
             any("insufficient_group_reveal(shown=0<3)" in i for i in bad_id34["issues"])
+        )
+        leaked_id34 = eval_card_prompts.check_card(
+            by_id[34],
+            {
+                "prompt": "“六书”包括象形、指事、会意、___、___和___。",
+                "answers": ["象形", "指事", "会意"],
+                "explanation": "六书之三",
+            },
+        )
+        self.assertFalse(leaked_id34["passed"])
+        self.assertTrue(
+            any("group_answer_leaked_in_prompt" in i for i in leaked_id34["issues"])
         )
         self.assertTrue(
             eval_card_prompts.check_card(
@@ -809,14 +832,24 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
         bad_id10 = eval_card_prompts.check_card(
             by_id[10],
             {
-                "prompt": "欧·亨利的代表作有___和___。",
-                "answers": ["《麦琪的礼物》", "《二十年后》"],
+                "prompt": "欧·亨利的两部代表作是《___》和《___》。",
+                "answers": ["麦琪的礼物", "二十年后"],
                 "explanation": "欧·亨利作品。",
             },
         )
         self.assertFalse(bad_id10["passed"])
         self.assertTrue(
             any("insufficient_group_reveal(shown=0<1)" in i for i in bad_id10["issues"])
+        )
+        self.assertTrue(
+            eval_card_prompts.check_card(
+                by_id[10],
+                {
+                    "prompt": "欧·亨利的代表作有《麦琪的礼物》、《___》和《___》。",
+                    "answers": ["二十年后", "警察与赞美诗"],
+                    "explanation": "欧·亨利作品。",
+                },
+            )["passed"]
         )
 
     def test_analyze_variation_distinguishes_fixed_insufficient_and_varied(self):
@@ -825,12 +858,12 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
         by_id = {c["id"]: c for c in eval_card_prompts.load_benchmark()["cases"]}
         case34 = by_id[34]
 
-        def wrap(card):
+        def wrap(card, case=case34):
             return {
                 "card": card,
                 "error": None,
                 "elapsed_s": 0.1,
-                "check": eval_card_prompts.check_card(case34, card),
+                "check": eval_card_prompts.check_card(case, card),
             }
 
         same_group = {
@@ -842,6 +875,16 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
             "prompt": "“六书”包括___、___、___、形声、转注和假借。",
             "answers": ["象形", "指事", "会意"],
             "explanation": "六书另三",
+        }
+        leaked_a = {
+            "prompt": "“六书”包括象形、指事、会意、___、___和___。",
+            "answers": ["象形", "指事", "会意"],
+            "explanation": "重复泄露",
+        }
+        leaked_b = {
+            "prompt": "“六书”包括___、___、___、形声、转注和假借。",
+            "answers": ["形声", "转注", "假借"],
+            "explanation": "重复泄露",
         }
         standalone = {
             "prompt": "东汉许慎在《___》中系统阐释了六书。",
@@ -857,6 +900,13 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
         self.assertEqual(fixed_var["group_runs"], 2)
         self.assertEqual(fixed_var["unique_revealed_sets"], 1)
 
+        leaked_var = eval_card_prompts._analyze_variation(
+            case34, [wrap(leaked_a), wrap(leaked_b)]
+        )
+        self.assertEqual(leaked_var["rotation_status"], "insufficient_samples")
+        self.assertEqual(leaked_var["group_runs"], 0)
+        self.assertEqual(leaked_var["unique_revealed_sets"], 0)
+
         insufficient_var = eval_card_prompts._analyze_variation(
             case34, [wrap(same_group), wrap(standalone), wrap(standalone)]
         )
@@ -869,6 +919,24 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
         self.assertEqual(varied_var["rotation_status"], "varied")
         self.assertEqual(varied_var["group_runs"], 2)
         self.assertEqual(varied_var["unique_revealed_sets"], 2)
+
+        case10 = by_id[10]
+        id10_run1 = {
+            "prompt": "欧·亨利代表作有《麦琪的礼物》、《___》、《___》和《___》。",
+            "answers": ["二十年后", "警察与赞美诗", "最后一片常春藤叶"],
+            "explanation": "欧·亨利作品",
+        }
+        id10_run2 = {
+            "prompt": "欧·亨利代表作有《___》、《二十年后》、《___》和《___》。",
+            "answers": ["麦琪的礼物", "警察与赞美诗", "最后一片常春藤叶"],
+            "explanation": "欧·亨利作品",
+        }
+        id10_var = eval_card_prompts._analyze_variation(
+            case10, [wrap(id10_run1, case10), wrap(id10_run2, case10)]
+        )
+        self.assertEqual(id10_var["rotation_status"], "varied")
+        self.assertEqual(id10_var["group_runs"], 2)
+        self.assertEqual(id10_var["unique_revealed_sets"], 2)
 
     def test_evaluator_offline_report(self):
         from scripts import eval_card_prompts
@@ -1042,6 +1110,21 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
             report = out_path.read_text(encoding="utf-8")
             self.assertIn("Provider / Generation Errors | 2 | 2", report)
             self.assertIn("ERROR (`The card model key is missing.`)", report)
+
+            for empty_args in (["--ids", "99999"], ["--limit", "0"]):
+                err_empty = io.StringIO()
+                empty_out = Path(tmp) / "empty-live.md"
+                with (
+                    patch("arena.ai.request_json") as mock_req,
+                    redirect_stderr(err_empty),
+                ):
+                    rc_empty = eval_card_prompts.main(
+                        ["--mode", "live", *empty_args, "--output", str(empty_out)]
+                    )
+                self.assertEqual(rc_empty, 1)
+                self.assertIn("no benchmark cases matched", err_empty.getvalue())
+                mock_req.assert_not_called()
+                self.assertFalse(empty_out.exists())
 
     def test_export_sqlite_handles_hash_filename_and_protects_source_file(self):
         from scripts import eval_card_prompts

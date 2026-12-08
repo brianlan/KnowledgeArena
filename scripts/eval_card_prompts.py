@@ -120,7 +120,41 @@ def _contains_text(haystack, needle):
     return needle in haystack
 
 
-def _check_single_answer(answer, max_chars):
+def _normalize_group_item(text):
+    return text.strip().strip("《》").strip()
+
+
+def _matched_group_items(case, text):
+    group_items = case.get("group_items") or []
+    if not group_items or not isinstance(text, str) or not text:
+        return set()
+    matched = set()
+    for item in group_items:
+        canonical = _normalize_group_item(item)
+        if _contains_text(text, item) or (
+            canonical and _contains_text(text, canonical)
+        ):
+            matched.add(item)
+    return matched
+
+
+def _blanked_group_items(case, answers):
+    matched = set()
+    for ans in answers or ():
+        matched.update(_matched_group_items(case, ans))
+    return matched
+
+
+def _is_known_single_title(answer, source_text, known_canonicals):
+    bare = _normalize_group_item(answer)
+    if not bare:
+        return False
+    return bare in known_canonicals or (
+        bool(source_text) and f"《{bare}》" in source_text
+    )
+
+
+def _check_single_answer(answer, max_chars, source_text="", known_canonicals=()):
     issues = []
     if "、" in answer:
         issues.append(f"multi_item_blank(、): {answer!r}")
@@ -130,12 +164,16 @@ def _check_single_answer(answer, max_chars):
         issues.append(f"multi_item_blank(,): {answer!r}")
     if "，" in answer:
         parts = [p.strip() for p in answer.split("，") if p.strip()]
-        if (
-            len(parts) >= 3
-            or "《" in answer
-            or "·" in answer
-            or (len(parts) == 2 and min(len(p) for p in parts) <= 3)
-        ):
+        is_verbatim_idiom = (
+            len(parts) == 2
+            and len(parts[0]) == 4
+            and len(parts[1]) == 4
+            and "《" not in answer
+            and "·" not in answer
+            and bool(source_text)
+            and answer in source_text
+        )
+        if not is_verbatim_idiom:
             issues.append(f"multi_item_blank(，): {answer!r}")
     if answer.count("《") > 1:
         issues.append(f"multi_item_blank(titles): {answer!r}")
@@ -147,20 +185,15 @@ def _check_single_answer(answer, max_chars):
         if len(words) > 4 or len(answer) > max_chars:
             issues.append(f"answer_too_long({len(words)}w/{len(answer)}c): {answer!r}")
     else:
-        if re.search(r"[和与及]", stripped) and len(answer) >= 6:
+        if (
+            re.search(r"[和与及]", stripped)
+            and len(answer) >= 6
+            and not _is_known_single_title(answer, source_text, known_canonicals)
+        ):
             issues.append(f"multi_item_blank(conjunction): {answer!r}")
         if len(answer) > max_chars:
             issues.append(f"answer_too_long({len(answer)}c>{max_chars}): {answer!r}")
     return issues
-
-
-def _quizzes_group(case, answers):
-    group_items = case.get("group_items") or []
-    if not group_items or not answers:
-        return False
-    return any(
-        _contains_text(ans, item) for ans in answers for item in group_items
-    )
 
 
 def check_card(case, card):
@@ -204,10 +237,15 @@ def check_card(case, card):
             f"too_many_blanks({len(answers)}>{max_blanks} for {case.get('concept_mode')})"
         )
 
-    default_chars = 24 if case.get("text", "").isascii() else 12
+    source_text = case.get("text", "")
+    group_items = case.get("group_items") or []
+    known_canonicals = {_normalize_group_item(item) for item in group_items}
+    default_chars = 24 if source_text.isascii() else 12
     max_chars = case.get("max_answer_chars", default_chars)
     for ans in answers:
-        issues.extend(_check_single_answer(ans, max_chars))
+        issues.extend(
+            _check_single_answer(ans, max_chars, source_text, known_canonicals)
+        )
 
     acceptable = case.get("acceptable_answers")
     if acceptable and answers:
@@ -219,14 +257,20 @@ def check_card(case, card):
         if any(_contains_text(ans, forbidden) for ans in answers):
             issues.append(f"forbidden_answer({forbidden})")
 
-    group_items = case.get("group_items") or []
-    if group_items and norm_prompt and _quizzes_group(case, answers):
-        revealed = [item for item in group_items if _contains_text(norm_prompt, item)]
-        min_revealed = case.get("min_group_revealed", max(1, len(group_items) - 3))
-        if len(revealed) < min_revealed:
-            issues.append(
-                f"insufficient_group_reveal(shown={len(revealed)}<{min_revealed})"
-            )
+    if group_items and norm_prompt:
+        blanked_group = _blanked_group_items(case, answers)
+        if blanked_group:
+            revealed_group = _matched_group_items(case, norm_prompt)
+            overlap = sorted(blanked_group & revealed_group)
+            if overlap:
+                issues.append(
+                    f"group_answer_leaked_in_prompt({','.join(overlap)})"
+                )
+            min_revealed = max(1, len(group_items) - 3)
+            if len(revealed_group) < min_revealed:
+                issues.append(
+                    f"insufficient_group_reveal(shown={len(revealed_group)}<{min_revealed})"
+                )
 
     if norm_prompt:
         for leaked in case.get("forbidden_prompt_substrings", []):
@@ -280,10 +324,8 @@ def _analyze_variation(case, runs):
         card = run["card"]
         valid_prompts.append(card["prompt"])
         valid_answer_sets.append(tuple(card["answers"]))
-        if group_items and _quizzes_group(case, card["answers"]):
-            revealed = tuple(
-                item for item in group_items if _contains_text(card["prompt"], item)
-            )
+        if group_items and _blanked_group_items(case, card["answers"]):
+            revealed = tuple(sorted(_matched_group_items(case, card["prompt"])))
             group_revealed.append(revealed)
 
     if group_items:
@@ -403,7 +445,6 @@ def summarize_results(evaluation):
         summary[key] = {
             "passed": passed,
             "errors": errors,
-            "failed_rules": total - passed - errors,
             "total": total,
             "avg_s": round(sum(times) / total, 2) if total else 0.0,
             "max_s": round(max(times), 2) if total else 0.0,
@@ -621,7 +662,14 @@ def main(argv=None):
         wanted = {int(part.strip()) for part in args.ids.split(",") if part.strip()}
         cases = [c for c in cases if c["id"] in wanted]
     if args.limit is not None:
-        cases = cases[: args.limit]
+        cases = cases[: max(0, args.limit)]
+
+    if args.mode == "live" and not cases:
+        print(
+            "Error: no benchmark cases matched the selection for live evaluation.",
+            file=sys.stderr,
+        )
+        return 1
 
     evaluation = evaluate_cases(cases, mode=args.mode, runs=max(1, args.runs))
     report = render_markdown_report(evaluation, mode=args.mode)
@@ -634,7 +682,7 @@ def main(argv=None):
         f"Current={summary['current']['passed']}/{summary['current']['total']} (err={summary['current']['errors']}, "
         f"avg {summary['current']['avg_s']:.2f}s, max {summary['current']['max_s']:.2f}s)"
     )
-    if args.mode == "live" and cases and summary["usable_pairs"] == 0:
+    if args.mode == "live" and summary["usable_pairs"] == 0:
         print(
             "Error: no usable live comparison pairs succeeded (all runs returned provider/generation errors).",
             file=sys.stderr,
