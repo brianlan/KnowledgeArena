@@ -544,33 +544,51 @@ class ArenaTests(TestCase):
             poem_content["prompt"]: ("Poetry", "passage", "早发白帝城"),
             untitled_content["prompt"]: ("Science", "knowledge", ""),
         }
-        card_state = post(
-            self.ca,
-            "study/start",
-            {"collections": [self.collection.pk, poetry.pk]},
-        ).json()
-        self.assertEqual(card_state["total"], 3)
+        scope_payload = {"collections": [self.collection.pk, poetry.pk]}
 
-        seen_prompts = []
+        def assert_front(snapshot):
+            collection, kind, _title = expected_by_prompt[snapshot["prompt"]]
+            self.assertEqual(snapshot["collection"], collection)
+            self.assertEqual(snapshot["type"], kind)
+            self.assertIsNone(snapshot["back"])
+            self.assertNotIn("title", snapshot)
+
+        def assert_back(snapshot, expected_title):
+            self.assertIsNotNone(snapshot["back"])
+            self.assertEqual(snapshot["title"], expected_title)
+
+        # Skipping before any grading uses fresh items and verifies full front parity + advance.
+        skip_state = post(self.ca, "study/start", scope_payload).json()
+        self.assertEqual(skip_state["total"], 3)
+        assert_front(skip_state)
+        saw_titled_skip_dest = False
+        for expected_pos in (1, 2):
+            prev_prompt = skip_state["prompt"]
+            skip_state = self.act(skip_state, "skip").json()
+            self.assertFalse(skip_state.get("done", False))
+            self.assertEqual(skip_state["position"], expected_pos)
+            self.assertNotEqual(skip_state["prompt"], prev_prompt)
+            assert_front(skip_state)
+            assert_front(self.ca.get("/api/study/current").json())
+            if expected_by_prompt[skip_state["prompt"]][2]:
+                saw_titled_skip_dest = True
+                break
+        self.assertTrue(saw_titled_skip_dest)
+
+        # Start a fresh session and check Speak (always on a titled item) + Forgot + reload.
+        card_state = post(self.ca, "study/start", scope_payload).json()
+        self.assertEqual(card_state["total"], 3)
+        spoke_prompts = set()
+        forgot_prompts = set()
         for idx in range(3):
             if idx > 0:
                 card_state = self.act(card_state, "next").json()
-            reloaded_front = self.ca.get("/api/study/current").json()
-            for snapshot in (card_state, reloaded_front):
-                collection, kind, _title = expected_by_prompt[snapshot["prompt"]]
-                self.assertEqual(snapshot["collection"], collection)
-                self.assertEqual(snapshot["type"], kind)
-                self.assertIsNone(snapshot["back"])
-                self.assertNotIn("title", snapshot)
+            assert_front(card_state)
+            assert_front(self.ca.get("/api/study/current").json())
 
-            seen_prompts.append(card_state["prompt"])
-            if idx == 0:
-                flipped = self.act(card_state, "forgot").json()
-                expected_title = expected_by_prompt[flipped["prompt"]][2]
-                self.assertEqual(flipped["title"], expected_title)
-                reloaded_back = self.ca.get("/api/study/current").json()
-                self.assertEqual(reloaded_back["title"], expected_title)
-            elif idx == 1:
+            prompt = card_state["prompt"]
+            expected_title = expected_by_prompt[prompt][2]
+            if prompt == CONTENT["prompt"]:
                 with patch("arena.ai.judge", return_value=["complete", "complete"]):
                     flipped = self.ca.post(
                         "/api/study/act",
@@ -582,33 +600,19 @@ class ArenaTests(TestCase):
                             "audio": wav_file(),
                         },
                     ).json()
-                expected_title = expected_by_prompt[flipped["prompt"]][2]
-                self.assertEqual(flipped["title"], expected_title)
-                self.assertEqual(
-                    self.ca.get("/api/study/current").json()["title"], expected_title
-                )
+                spoke_prompts.add(prompt)
             else:
                 flipped = self.act(card_state, "forgot").json()
-                self.assertEqual(
-                    flipped["title"], expected_by_prompt[flipped["prompt"]][2]
-                )
+                forgot_prompts.add(prompt)
+
+            assert_back(flipped, expected_title)
+            assert_back(self.ca.get("/api/study/current").json(), expected_title)
             card_state = flipped
 
-        self.assertEqual(set(seen_prompts), set(expected_by_prompt))
-
-        # Skipping advances directly to the next front without revealing title.
-        self.item.title = "Water formula"
-        Progress.objects.all().delete()
-        s = post(
-            self.ca,
-            "study/start",
-            {"collections": [self.collection.pk, poetry.pk]},
-        ).json()
-        self.assertNotIn("title", s)
-        after_skip = self.act(s, "skip").json()
-        self.assertFalse(after_skip.get("done", False))
-        self.assertNotIn("title", after_skip)
-        self.assertIn(after_skip["prompt"], expected_by_prompt)
+        self.assertEqual(spoke_prompts, {CONTENT["prompt"]})
+        self.assertEqual(
+            forgot_prompts, {poem_content["prompt"], untitled_content["prompt"]}
+        )
 
     def test_study_count_sampling_shuffle_and_validation(self):
         items = [
