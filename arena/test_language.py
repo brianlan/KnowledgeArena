@@ -211,6 +211,9 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
 
         page.locator("nav [href='#study']").click()
         page.locator("#setup button.accent").click()
+        self.expect(page.locator("#main .row-between strong")).to_have_text("Library")
+        self.expect(page.locator(".study-card .eyebrow")).to_have_text("知识点")
+        self.expect(page.locator(".study-card")).not_to_contain_text("Sign in")
         self.expect(page.locator("#cancel-recording")).to_be_hidden()
         page.locator("#speak").click()
         self.expect(page.locator("#record-state")).to_have_text("正在录音…")
@@ -220,6 +223,8 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(page.locator("#skip")).to_be_hidden()
         self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
         self.switch(page, "en")
+        self.expect(page.locator(".study-card .eyebrow")).to_have_text("Knowledge")
+        self.expect(page.locator(".study-card")).not_to_contain_text("Sign in")
         self.expect(page.locator("#speak")).to_have_text("Stop & submit")
         self.expect(page.locator("#cancel-recording")).to_have_text("Cancel recording")
         self.expect(page.locator("#forgot")).to_be_hidden()
@@ -243,6 +248,8 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             self.assertEqual(study_requests, [])
             judge.assert_not_called()
             self.switch(page, "zh-CN")
+            self.expect(page.locator(".study-card .eyebrow")).to_have_text("知识点")
+            self.expect(page.locator(".study-card")).not_to_contain_text("Sign in")
             self.expect(page.locator("#speak")).to_have_text("语音作答")
             self.switch(page, "en")
             page.locator("#speak").click()
@@ -255,10 +262,120 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             self.assertEqual(len(study_requests), 1)
             judge.assert_called_once()
         self.switch(page, "zh-CN")
+        self.expect(page.locator(".study-card .eyebrow")).to_have_text(
+            "知识点 · Sign in"
+        )
         self.expect(page.locator(".study-card .badge")).to_contain_text("回忆")
         self.expect(page.locator(".answers h3").first).to_have_text("答案")
         self.expect(page.locator(".answers li")).to_contain_text("Ready")
         self.expect(page.locator(".answers .source")).to_have_text("Sign in")
+        self.switch(page, "en")
+        self.expect(page.locator(".study-card .eyebrow")).to_have_text(
+            "Knowledge · Sign in"
+        )
+
+    def test_study_front_hides_title_and_back_reveals_for_knowledge_and_passage(self):
+        self.item.title = "Unique Knowledge Title"
+        self.item.save(update_fields=["title"])
+        poetry = Collection.objects.create(name="Poetry")
+        poem = Item.objects.create(
+            collection=poetry,
+            kind="passage",
+            title="早发白帝城",
+            text="两岸猿声啼不住，\n轻舟已过万重山。",
+        )
+        Card.objects.create(
+            item=poem,
+            content={
+                "prompt": "两岸猿声啼不住，\n___。",
+                "answers": ["轻舟已过万重山"],
+                "explanation": "诗句节选。",
+            },
+        )
+        untitled = Item.objects.create(
+            collection=self.collection,
+            kind="knowledge",
+            title="",
+            text="No title source",
+        )
+        Card.objects.create(
+            item=untitled,
+            content={
+                "prompt": "Untitled ___ prompt.",
+                "answers": ["answer"],
+                "explanation": "Plain explanation.",
+            },
+        )
+
+        self.open_browser()
+        page = self.page(self.live_server_url, 390)
+        self.login(page, self.student)
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+
+        cases_by_snippet = {
+            "Say": ("Library", "知识点", "Knowledge", "Unique Knowledge Title"),
+            "两岸猿声": ("Poetry", "诗词／节选", "Passage", "早发白帝城"),
+            "Untitled": ("Library", "知识点", "Knowledge", ""),
+        }
+
+        # Verify skip advances directly to the next card front with title hidden.
+        self.expect(page.locator(".meta")).to_have_text("第 1 张，共 3 张")
+        page.locator("#skip").click()
+        self.expect(page.locator(".meta")).to_have_text("第 2 张，共 3 张")
+        skipped_q = page.locator(".study-card .question").inner_text()
+        _, zh_kind, _, title = cases_by_snippet[
+            next(k for k in cases_by_snippet if k in skipped_q)
+        ]
+        self.expect(page.locator(".study-card .eyebrow")).to_have_text(zh_kind)
+        if title:
+            self.expect(page.locator(".study-card")).not_to_contain_text(title)
+
+        # Start a fresh session and verify every card hides title on front and reveals it on back.
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+        seen = set()
+        for idx in range(3):
+            self.expect(page.locator(".meta")).to_have_text(f"第 {idx + 1} 张，共 3 张")
+            question_text = page.locator(".study-card .question").inner_text()
+            matched_key = next(k for k in cases_by_snippet if k in question_text)
+            seen.add(matched_key)
+            collection, zh_kind, en_kind, title = cases_by_snippet[matched_key]
+
+            self.expect(page.locator("#main .row-between strong")).to_have_text(
+                collection
+            )
+            self.expect(page.locator(".study-card .eyebrow")).to_have_text(zh_kind)
+            self.expect(page.locator(".study-card")).not_to_contain_text(
+                "Unique Knowledge Title"
+            )
+            self.expect(page.locator(".study-card")).not_to_contain_text("早发白帝城")
+            self.switch(page, "en")
+            self.expect(page.locator(".study-card .eyebrow")).to_have_text(en_kind)
+            page.reload()
+            self.expect(page.locator(".study-card .eyebrow")).to_have_text(en_kind)
+            if title:
+                self.expect(page.locator(".study-card")).not_to_contain_text(title)
+
+            page.locator("#forgot").click()
+            self.expect(page.locator(".answers")).to_be_visible()
+            expected_en_back = f"{en_kind} · {title}" if title else en_kind
+            expected_zh_back = f"{zh_kind} · {title}" if title else zh_kind
+            self.expect(page.locator(".study-card .eyebrow")).to_have_text(
+                expected_en_back
+            )
+            page.reload()
+            self.expect(page.locator(".study-card .eyebrow")).to_have_text(
+                expected_en_back
+            )
+            self.switch(page, "zh-CN")
+            self.expect(page.locator(".study-card .eyebrow")).to_have_text(
+                expected_zh_back
+            )
+
+            page.locator("#next").click()
+        self.expect(page.locator("#main h1")).to_have_text("本轮已结束")
+        self.assertEqual(seen, set(cases_by_snippet))
 
     def test_study_count_draft_switches_validation_and_session_size(self):
         for i in range(4):

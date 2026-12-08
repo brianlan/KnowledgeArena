@@ -46,7 +46,7 @@ def snapshot(study):
             pk=study.cards[study.position]
         )
         if not card.item.archived or study.result:
-            return {
+            data = {
                 "id": study.pk,
                 "position": study.position,
                 "total": len(study.cards),
@@ -54,9 +54,11 @@ def snapshot(study):
                 "prompt": card.content["prompt"],
                 "type": card.item.kind,
                 "collection": card.item.collection.name,
-                "title": card.item.title,
                 "back": study.result,
             }
+            if study.result:
+                data["title"] = card.item.title
+            return data
         study.position += 1
         study.save(update_fields=["position"])
     return {
