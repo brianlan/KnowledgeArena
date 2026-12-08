@@ -38,7 +38,11 @@ def work_one():
         job.available = now + timedelta(minutes=3)
         job.save()
         source = job.source or material(job.item)
-        last = Card.objects.filter(item_id=job.item_id, active=True).first()
+        last = (
+            None
+            if job.round_id
+            else Card.objects.filter(item_id=job.item_id, active=True).first()
+        )
     try:
         content = ai.generate(
             source, last.content["prompt"] if last else None, duel=bool(job.round_id)
