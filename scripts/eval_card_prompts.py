@@ -124,6 +124,19 @@ def _check_single_answer(answer, max_chars):
     issues = []
     if "、" in answer:
         issues.append(f"multi_item_blank(、): {answer!r}")
+    if ";" in answer or "；" in answer:
+        issues.append(f"multi_item_blank(;): {answer!r}")
+    if re.search(r"(?<!\d),(?!\d)", answer):
+        issues.append(f"multi_item_blank(,): {answer!r}")
+    if "，" in answer:
+        parts = [p.strip() for p in answer.split("，") if p.strip()]
+        if (
+            len(parts) >= 3
+            or "《" in answer
+            or "·" in answer
+            or (len(parts) == 2 and min(len(p) for p in parts) <= 3)
+        ):
+            issues.append(f"multi_item_blank(，): {answer!r}")
     if answer.count("《") > 1:
         issues.append(f"multi_item_blank(titles): {answer!r}")
     stripped = re.sub(r"《[^》]*》", "", answer)
@@ -139,6 +152,15 @@ def _check_single_answer(answer, max_chars):
         if len(answer) > max_chars:
             issues.append(f"answer_too_long({len(answer)}c>{max_chars}): {answer!r}")
     return issues
+
+
+def _quizzes_group(case, answers):
+    group_items = case.get("group_items") or []
+    if not group_items or not answers:
+        return False
+    return any(
+        _contains_text(ans, item) for ans in answers for item in group_items
+    )
 
 
 def check_card(case, card):
@@ -187,9 +209,24 @@ def check_card(case, card):
     for ans in answers:
         issues.extend(_check_single_answer(ans, max_chars))
 
+    acceptable = case.get("acceptable_answers")
+    if acceptable and answers:
+        allowed = {target.strip().lower() for target in acceptable}
+        if not all(ans.strip().lower() in allowed for ans in answers):
+            issues.append(f"answer_not_in_acceptable_targets({answers!r})")
+
     for forbidden in case.get("forbidden_substrings", []):
         if any(_contains_text(ans, forbidden) for ans in answers):
             issues.append(f"forbidden_answer({forbidden})")
+
+    group_items = case.get("group_items") or []
+    if group_items and norm_prompt and _quizzes_group(case, answers):
+        revealed = [item for item in group_items if _contains_text(norm_prompt, item)]
+        min_revealed = case.get("min_group_revealed", max(1, len(group_items) - 3))
+        if len(revealed) < min_revealed:
+            issues.append(
+                f"insufficient_group_reveal(shown={len(revealed)}<{min_revealed})"
+            )
 
     if norm_prompt:
         for leaked in case.get("forbidden_prompt_substrings", []):
@@ -232,28 +269,48 @@ def _evaluate_run(case, run_result):
 
 
 def _analyze_variation(case, runs):
-    """Check whether multi-run outputs vary revealed items on 4+ item group cases."""
+    """Check whether valid group runs vary revealed items on 4+ item group cases."""
     group_items = case.get("group_items") or []
-    prompts = []
-    answer_sets = []
-    revealed_sets = []
+    valid_prompts = []
+    valid_answer_sets = []
+    group_revealed = []
     for run in runs:
-        card = run.get("card")
-        if not card:
+        if not run["check"]["passed"]:
             continue
-        prompts.append(card["prompt"])
-        answer_sets.append(tuple(card["answers"]))
-        if group_items:
+        card = run["card"]
+        valid_prompts.append(card["prompt"])
+        valid_answer_sets.append(tuple(card["answers"]))
+        if group_items and _quizzes_group(case, card["answers"]):
             revealed = tuple(
-                item for item in group_items if item in card["prompt"]
+                item for item in group_items if _contains_text(card["prompt"], item)
             )
-            revealed_sets.append(revealed)
+            group_revealed.append(revealed)
+
+    if group_items:
+        unique_revealed = len(set(group_revealed))
+        if len(group_revealed) < 2:
+            status = "insufficient_samples"
+        elif unique_revealed >= 2:
+            status = "varied"
+        else:
+            status = "fixed"
+    else:
+        unique_revealed = 0
+        if len(valid_prompts) < 2:
+            status = "insufficient_samples"
+        elif len(set(valid_prompts)) >= 2:
+            status = "varied"
+        else:
+            status = "fixed"
+
     return {
         "total_runs": len(runs),
-        "unique_prompts": len(set(prompts)),
-        "unique_answer_sets": len(set(answer_sets)),
-        "revealed_sets": [list(r) for r in revealed_sets],
-        "unique_revealed_sets": len(set(revealed_sets)) if revealed_sets else 0,
+        "valid_runs": len(valid_prompts),
+        "group_runs": len(group_revealed),
+        "unique_prompts": len(set(valid_prompts)),
+        "unique_answer_sets": len(set(valid_answer_sets)),
+        "unique_revealed_sets": unique_revealed,
+        "rotation_status": status,
     }
 
 
@@ -302,12 +359,7 @@ def evaluate_cases(cases, mode="offline", runs=3, legacy_fn=None, current_fn=Non
                         "case": case,
                         "legacy": _evaluate_run(
                             case,
-                            _timed_call(
-                                legacy_fn,
-                                source,
-                                previous=case["baseline_card"]["prompt"],
-                                duel=True,
-                            ),
+                            _timed_call(legacy_fn, source, previous=None, duel=True),
                         ),
                         "current": _evaluate_run(
                             case,
@@ -333,16 +385,25 @@ def evaluate_cases(cases, mode="offline", runs=3, legacy_fn=None, current_fn=Non
 
 
 def summarize_results(evaluation):
-    """Compute pass counts and latency averages for legacy and current runs."""
+    """Compute pass counts, error counts, usable pairs, and latency averages."""
     results = evaluation["results"]
     total = len(results)
-    summary = {}
+    summary = {
+        "usable_pairs": sum(
+            1
+            for row in results
+            if row["legacy"]["error"] is None and row["current"]["error"] is None
+        )
+    }
     for key in ("legacy", "current"):
         entries = [row[key] for row in results]
         passed = sum(1 for e in entries if e["check"]["passed"])
+        errors = sum(1 for e in entries if e["error"] is not None)
         times = [e["elapsed_s"] for e in entries]
         summary[key] = {
             "passed": passed,
+            "errors": errors,
+            "failed_rules": total - passed - errors,
             "total": total,
             "avg_s": round(sum(times) / total, 2) if total else 0.0,
             "max_s": round(max(times), 2) if total else 0.0,
@@ -352,15 +413,30 @@ def summarize_results(evaluation):
 
 def _fmt_card(entry):
     if entry["error"]:
-        return f"ERROR: `{entry['error']}`"
+        return f"- **Status:** ERROR (`{entry['error']}`) ({entry['elapsed_s']:.2f}s)"
     card = entry["card"]
-    ans = ", ".join(f"`{a}`" for a in card["answers"])
     status = "PASS" if entry["check"]["passed"] else "FAIL: " + "; ".join(entry["check"]["issues"])
+    if not isinstance(card, dict):
+        return f"- **Status:** {status} ({entry['elapsed_s']:.2f}s)\n- **Card:** `{card!r}`"
+
+    prompt = card.get("prompt")
+    prompt_text = prompt if isinstance(prompt, str) and prompt.strip() else f"`{prompt!r}`"
+    answers = card.get("answers")
+    if isinstance(answers, list):
+        ans_text = ", ".join(f"`{a}`" for a in answers) if answers else "(empty)"
+    else:
+        ans_text = f"`{answers!r}`"
+    explanation = card.get("explanation")
+    expl_text = (
+        explanation
+        if isinstance(explanation, str) and explanation.strip()
+        else f"`{explanation!r}`"
+    )
     return (
         f"- **Status:** {status} ({entry['elapsed_s']:.2f}s)\n"
-        f"- **Prompt:** {card['prompt']}\n"
-        f"- **Answers:** {ans}\n"
-        f"- **Explanation:** {card['explanation']}"
+        f"- **Prompt:** {prompt_text}\n"
+        f"- **Answers:** {ans_text}\n"
+        f"- **Explanation:** {expl_text}"
     )
 
 
@@ -377,6 +453,10 @@ def render_markdown_report(evaluation, mode="offline"):
         (
             f"| Rule Check Pass | {summary['legacy']['passed']} / {summary['legacy']['total']} "
             f"| {summary['current']['passed']} / {summary['current']['total']} |"
+        ),
+        (
+            f"| Provider / Generation Errors | {summary['legacy']['errors']} "
+            f"| {summary['current']['errors']} |"
         ),
         (
             f"| Avg Latency (s) | {summary['legacy']['avg_s']:.2f} "
@@ -436,7 +516,9 @@ def render_markdown_report(evaluation, mode="offline"):
                         f"### Multi-Run Variation · ID {case['id']}",
                         "",
                         (
-                            f"- **Runs:** {var['total_runs']} | "
+                            f"- **Rotation status:** `{var['rotation_status']}` | "
+                            f"**Valid runs:** {var['valid_runs']} / {var['total_runs']} | "
+                            f"**Valid group runs:** {var['group_runs']} | "
                             f"**Unique prompts:** {var['unique_prompts']} | "
                             f"**Unique answer sets:** {var['unique_answer_sets']} | "
                             f"**Unique revealed subsets:** {var['unique_revealed_sets']}"
@@ -452,10 +534,23 @@ def render_markdown_report(evaluation, mode="offline"):
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _ensure_distinct_export_output(db_path, output_arg):
+    if output_arg == "-":
+        return
+    src = Path(db_path)
+    dst = Path(output_arg)
+    if src.resolve() == dst.resolve() or (
+        src.exists() and dst.exists() and os.path.samefile(src, dst)
+    ):
+        raise ValueError(
+            "Refusing to overwrite the source SQLite database; choose a different --output path."
+        )
+
+
 def export_sqlite_items(db_path):
     """Read active knowledge items and active cards from a SQLite file in read-only mode."""
     resolved = Path(db_path).resolve()
-    conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True)
     try:
         rows = conn.execute(
             """
@@ -510,6 +605,11 @@ def main(argv=None):
     load_dotenv()
     args = parse_args(argv)
     if args.export_sqlite:
+        try:
+            _ensure_distinct_export_output(args.export_sqlite, args.output)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         exported = {"items": export_sqlite_items(args.export_sqlite)}
         text = json.dumps(exported, ensure_ascii=False, indent=2) + "\n"
         _write_output(text, args.output)
@@ -530,10 +630,16 @@ def main(argv=None):
     summary = summarize_results(evaluation)
     print(
         f"Mode={args.mode} | Cases={len(cases)} | "
-        f"Legacy={summary['legacy']['passed']}/{summary['legacy']['total']} | "
-        f"Current={summary['current']['passed']}/{summary['current']['total']} "
-        f"(avg {summary['current']['avg_s']:.2f}s, max {summary['current']['max_s']:.2f}s)"
+        f"Legacy={summary['legacy']['passed']}/{summary['legacy']['total']} (err={summary['legacy']['errors']}) | "
+        f"Current={summary['current']['passed']}/{summary['current']['total']} (err={summary['current']['errors']}, "
+        f"avg {summary['current']['avg_s']:.2f}s, max {summary['current']['max_s']:.2f}s)"
     )
+    if args.mode == "live" and cases and summary["usable_pairs"] == 0:
+        print(
+            "Error: no usable live comparison pairs succeeded (all runs returned provider/generation errors).",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

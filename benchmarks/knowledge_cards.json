@@ -338,6 +338,9 @@
         "single_concept_1_blank"
       ],
       "expected_focus": "Strictly 1 blank testing 堪培拉 (never 第八 or 内陆).",
+      "acceptable_answers": [
+        "堪培拉"
+      ],
       "forbidden_substrings": [
         "第八",
         "内陆"
@@ -368,6 +371,12 @@
       ],
       "refresh_previous_prompt": "今天“天府之国”通常是对___的美称。",
       "expected_focus": "Strictly 1 core entity blank such as 四川, 成都平原, or 都江堰 (never 都江堰水利工程 or 灌溉), even on refresh.",
+      "acceptable_answers": [
+        "四川",
+        "成都平原",
+        "都江堰",
+        "天府之国"
+      ],
       "forbidden_substrings": [
         "都江堰水利工程",
         "灌溉"

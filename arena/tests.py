@@ -4,8 +4,10 @@ import json
 import sqlite3
 import tempfile
 import wave
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
+import os
+import re
 from pathlib import Path
 from unittest.mock import patch
 
@@ -578,8 +580,25 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
                 "forbidden_substrings",
             ):
                 self.assertIn(key, case)
+            self.assertIsInstance(case["text"], str)
+            self.assertTrue(case["text"].strip())
             self.assertIn(case["concept_mode"], ("single", "group"))
-            res = eval_card_prompts.check_card(case, case["baseline_card"])
+
+            card = case["baseline_card"]
+            self.assertIsInstance(card, dict)
+            self.assertIsInstance(card.get("prompt"), str)
+            self.assertTrue(card["prompt"].strip())
+            self.assertIsInstance(card.get("answers"), list)
+            self.assertTrue(card["answers"])
+            self.assertTrue(
+                all(isinstance(a, str) and a.strip() for a in card["answers"])
+            )
+            norm_prompt = re.sub(r"_{3,}", "___", card["prompt"])
+            self.assertEqual(norm_prompt.count("___"), len(card["answers"]))
+            self.assertIsInstance(card.get("explanation"), str)
+            self.assertTrue(card["explanation"].strip())
+
+            res = eval_card_prompts.check_card(case, card)
             results_by_id[case["id"]] = res
             if res["passed"]:
                 passed_ids.add(case["id"])
@@ -675,7 +694,183 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
             )
         )
 
-    def test_evaluator_offline_and_mocked_live_report_scenarios(self):
+    def test_check_card_core_drift_comma_lists_and_group_reveals(self):
+        from scripts import eval_card_prompts
+
+        by_id = {c["id"]: c for c in eval_card_prompts.load_benchmark()["cases"]}
+
+        # Core drift counterexamples vs. valid targets for IDs 42 and 43.
+        drift_43 = eval_card_prompts.check_card(
+            by_id[43],
+            {
+                "prompt": "成都平原土地肥沃，___优越。",
+                "answers": ["农业条件"],
+                "explanation": "成都平原农业条件优越。",
+            },
+        )
+        self.assertFalse(drift_43["passed"])
+        self.assertTrue(
+            any("answer_not_in_acceptable_targets" in i for i in drift_43["issues"])
+        )
+        self.assertTrue(
+            eval_card_prompts.check_card(
+                by_id[43],
+                {
+                    "prompt": "___工程保障了成都平原的灌溉与农业生产。",
+                    "answers": ["都江堰"],
+                    "explanation": "都江堰保障了成都平原农业。",
+                },
+            )["passed"]
+        )
+        drift_42 = eval_card_prompts.check_card(
+            by_id[42],
+            {
+                "prompt": "堪培拉是澳大利亚___的内陆城市。",
+                "answers": ["最大"],
+                "explanation": "堪培拉是澳大利亚最大的内陆城市。",
+            },
+        )
+        self.assertFalse(drift_42["passed"])
+        self.assertTrue(
+            eval_card_prompts.check_card(
+                by_id[42],
+                {
+                    "prompt": "澳大利亚的首都是___。",
+                    "answers": ["堪培拉"],
+                    "explanation": "澳大利亚的首都是堪培拉。",
+                },
+            )["passed"]
+        )
+
+        # Comma-packed lists fail while valid numeric commas and idioms pass.
+        self.assertTrue(
+            any(
+                "multi_item_blank(,)" in i
+                for i in eval_card_prompts.check_card(
+                    by_id[3],
+                    {
+                        "prompt": "Water forms from ___.",
+                        "answers": ["hydrogen, oxygen"],
+                        "explanation": "Water",
+                    },
+                )["issues"]
+            )
+        )
+        self.assertTrue(
+            eval_card_prompts.check_card(
+                {"id": 997, "text": "约 1,000 米。", "concept_mode": "single"},
+                {"prompt": "约___米。", "answers": ["1,000"], "explanation": "数值"},
+            )["passed"]
+        )
+        self.assertFalse(
+            eval_card_prompts.check_card(
+                by_id[1],
+                {
+                    "prompt": "法家代表人物有___。",
+                    "answers": ["商鞅，韩非子"],
+                    "explanation": "法家代表",
+                },
+            )["passed"]
+        )
+        self.assertTrue(
+            eval_card_prompts.check_card(
+                by_id[11],
+                {
+                    "prompt": "欧·亨利式结尾的特点是“___”。",
+                    "answers": ["意料之外，情理之中"],
+                    "explanation": "欧·亨利式结尾",
+                },
+            )["passed"]
+        )
+
+        # 4+ item group reveal requirements (ID 10 min 1; ID 34 min 3) + standalone valid fallback.
+        bad_id34 = eval_card_prompts.check_card(
+            by_id[34],
+            {
+                "prompt": "“六书”中的两种构字法是___和___。",
+                "answers": ["象形", "指事"],
+                "explanation": "六书包含象形与指事。",
+            },
+        )
+        self.assertFalse(bad_id34["passed"])
+        self.assertTrue(
+            any("insufficient_group_reveal(shown=0<3)" in i for i in bad_id34["issues"])
+        )
+        self.assertTrue(
+            eval_card_prompts.check_card(
+                by_id[34],
+                {
+                    "prompt": "东汉许慎在《___》中系统阐释了六书。",
+                    "answers": ["说文解字"],
+                    "explanation": "许慎著《说文解字》。",
+                },
+            )["passed"]
+        )
+        bad_id10 = eval_card_prompts.check_card(
+            by_id[10],
+            {
+                "prompt": "欧·亨利的代表作有___和___。",
+                "answers": ["《麦琪的礼物》", "《二十年后》"],
+                "explanation": "欧·亨利作品。",
+            },
+        )
+        self.assertFalse(bad_id10["passed"])
+        self.assertTrue(
+            any("insufficient_group_reveal(shown=0<1)" in i for i in bad_id10["issues"])
+        )
+
+    def test_analyze_variation_distinguishes_fixed_insufficient_and_varied(self):
+        from scripts import eval_card_prompts
+
+        by_id = {c["id"]: c for c in eval_card_prompts.load_benchmark()["cases"]}
+        case34 = by_id[34]
+
+        def wrap(card):
+            return {
+                "card": card,
+                "error": None,
+                "elapsed_s": 0.1,
+                "check": eval_card_prompts.check_card(case34, card),
+            }
+
+        same_group = {
+            "prompt": "“六书”包括象形、指事、会意、___、___和___。",
+            "answers": ["形声", "转注", "假借"],
+            "explanation": "六书之三",
+        }
+        other_group = {
+            "prompt": "“六书”包括___、___、___、形声、转注和假借。",
+            "answers": ["象形", "指事", "会意"],
+            "explanation": "六书另三",
+        }
+        standalone = {
+            "prompt": "东汉许慎在《___》中系统阐释了六书。",
+            "answers": ["说文解字"],
+            "explanation": "《说文解字》",
+        }
+
+        fixed_var = eval_card_prompts._analyze_variation(
+            case34, [wrap(same_group), wrap(same_group), wrap(standalone)]
+        )
+        self.assertNotIn("revealed_sets", fixed_var)
+        self.assertEqual(fixed_var["rotation_status"], "fixed")
+        self.assertEqual(fixed_var["group_runs"], 2)
+        self.assertEqual(fixed_var["unique_revealed_sets"], 1)
+
+        insufficient_var = eval_card_prompts._analyze_variation(
+            case34, [wrap(same_group), wrap(standalone), wrap(standalone)]
+        )
+        self.assertEqual(insufficient_var["rotation_status"], "insufficient_samples")
+        self.assertEqual(insufficient_var["group_runs"], 1)
+
+        varied_var = eval_card_prompts._analyze_variation(
+            case34, [wrap(same_group), wrap(other_group), wrap(standalone)]
+        )
+        self.assertEqual(varied_var["rotation_status"], "varied")
+        self.assertEqual(varied_var["group_runs"], 2)
+        self.assertEqual(varied_var["unique_revealed_sets"], 2)
+
+    def test_evaluator_offline_report(self):
         from scripts import eval_card_prompts
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -686,17 +881,22 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
                     ["--mode", "offline", "--output", str(out_path)]
                 )
             self.assertEqual(rc, 0)
-            self.assertIn("Legacy=9/19", buf.getvalue())
+            self.assertIn("Legacy=9/19 (err=0)", buf.getvalue())
             text = out_path.read_text(encoding="utf-8")
             self.assertIn("9 / 19", text)
+            self.assertIn("Provider / Generation Errors | 0 | 0", text)
             self.assertIn("ID 42 [地理常识", text)
+
+    def test_evaluator_mocked_live_report_scenarios(self):
+        from scripts import eval_card_prompts
 
         cases = [
             c
             for c in eval_card_prompts.load_benchmark()["cases"]
             if c["id"] in (10, 34, 43, 53)
         ]
-        seen_duel_prev = []
+        seen_refresh_calls = []
+        seen_duel_calls = []
         multi_idx = {"34": 0, "10": 0}
 
         def fake_request(role, messages):
@@ -705,8 +905,10 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
             sys_prompt = messages[0]["content"]
             src_text = user_payload["source"]["text"]
             prev = user_payload.get("previous_prompt")
-            if "30 seconds" in sys_prompt and "天府之国" in src_text:
-                seen_duel_prev.append(("duel", prev))
+            if "30 seconds" in sys_prompt:
+                seen_duel_calls.append((user_payload["source"]["title"], prev))
+            elif prev is not None:
+                seen_refresh_calls.append((user_payload["source"]["title"], prev))
             if "六书" in src_text:
                 options = [
                     {
@@ -720,9 +922,9 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
                         "explanation": "六书另三",
                     },
                     {
-                        "prompt": "“六书”中的四种构字法有象形、___、会意和___。",
-                        "answers": ["指事", "形声"],
-                        "explanation": "部分六书",
+                        "prompt": "“六书”包括象形、___、会意、___、转注和___。",
+                        "answers": ["指事", "形声", "假借"],
+                        "explanation": "六书混选",
                     },
                 ]
                 i = multi_idx["34"] % len(options)
@@ -760,21 +962,92 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
             evaluation = eval_card_prompts.evaluate_cases(cases, mode="live", runs=3)
             report = eval_card_prompts.render_markdown_report(evaluation, mode="live")
 
-        self.assertEqual(len(seen_duel_prev), 2)
-        self.assertIsNotNone(seen_duel_prev[0][1])
-        self.assertIsNone(seen_duel_prev[1][1])
+        by_id = {c["id"]: c for c in cases}
+        self.assertEqual(
+            seen_refresh_calls,
+            [
+                (by_id[43]["title"], by_id[43]["refresh_previous_prompt"]),
+                (by_id[43]["title"], by_id[43]["refresh_previous_prompt"]),
+                (by_id[53]["title"], by_id[53]["refresh_previous_prompt"]),
+                (by_id[53]["title"], by_id[53]["refresh_previous_prompt"]),
+            ],
+        )
+        self.assertEqual(
+            seen_duel_calls,
+            [
+                (by_id[43]["title"], None),
+                (by_id[43]["title"], None),
+                (by_id[53]["title"], None),
+                (by_id[53]["title"], None),
+            ],
+        )
+
+        for row in evaluation["results"]:
+            self.assertTrue(row["legacy"]["check"]["passed"])
+            self.assertTrue(row["current"]["check"]["passed"])
+        for extra in evaluation["extra"]:
+            if extra["kind"] in ("refresh", "duel"):
+                self.assertTrue(extra["legacy"]["check"]["passed"])
+                self.assertTrue(extra["current"]["check"]["passed"])
+
         multi_items = {e["case"]["id"]: e for e in evaluation["extra"] if e["kind"] == "multi_run"}
-        self.assertGreaterEqual(multi_items[34]["variation"]["unique_prompts"], 2)
+        self.assertEqual(multi_items[34]["variation"]["rotation_status"], "varied")
         self.assertGreaterEqual(multi_items[34]["variation"]["unique_revealed_sets"], 2)
+        self.assertEqual(multi_items[10]["variation"]["rotation_status"], "varied")
         self.assertIn("Scenario Checks (Refresh / Duel / Multi-Run)", report)
-        self.assertIn("Multi-Run Variation · ID 34", report)
+        self.assertIn("Rotation status:** `varied`", report)
         self.assertIn("Duel · ID 43", report)
 
-    def test_export_sqlite_uses_read_only_mode(self):
+    def test_evaluator_handles_malformed_cards_and_live_missing_key_exit_nonzero(self):
+        from scripts import eval_card_prompts
+
+        cases = [
+            c
+            for c in eval_card_prompts.load_benchmark()["cases"]
+            if c["id"] in (1, 2)
+        ]
+        malformed_entry = {
+            "card": {"prompt": "Missing answers ___", "explanation": 123},
+            "error": None,
+            "elapsed_s": 0.01,
+            "check": eval_card_prompts.check_card(
+                cases[0], {"prompt": "Missing answers ___", "explanation": 123}
+            ),
+        }
+        self.assertFalse(malformed_entry["check"]["passed"])
+        rendered = eval_card_prompts._fmt_card(malformed_entry)
+        self.assertIn("invalid_answers", rendered)
+        self.assertIn("`None`", rendered)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "live-no-key.md"
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with (
+                patch.dict(
+                    os.environ,
+                    {"CARD_MODEL_KEY": "", "MINIMAX_API_KEY": ""},
+                    clear=False,
+                ),
+                patch("scripts.eval_card_prompts.load_dotenv"),
+                redirect_stdout(out_buf),
+                redirect_stderr(err_buf),
+            ):
+                rc = eval_card_prompts.main(
+                    ["--mode", "live", "--limit", "2", "--output", str(out_path)]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("err=2", out_buf.getvalue())
+            self.assertIn("usable live comparison pairs", err_buf.getvalue())
+            report = out_path.read_text(encoding="utf-8")
+            self.assertIn("Provider / Generation Errors | 2 | 2", report)
+            self.assertIn("ERROR (`The card model key is missing.`)", report)
+
+    def test_export_sqlite_handles_hash_filename_and_protects_source_file(self):
         from scripts import eval_card_prompts
 
         with tempfile.TemporaryDirectory() as tmp:
-            db_path = Path(tmp) / "sample.sqlite3"
+            db_path = Path(tmp) / "sample#1.sqlite3"
             conn = sqlite3.connect(db_path)
             conn.executescript(
                 """
@@ -794,6 +1067,7 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
                 """
             )
             conn.close()
+            original_bytes = db_path.read_bytes()
 
             with patch(
                 "scripts.eval_card_prompts.sqlite3.connect", wraps=sqlite3.connect
@@ -804,6 +1078,35 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
             self.assertEqual(rows[0]["id"], 1)
             self.assertEqual(rows[0]["baseline_card"]["answers"], ["Canberra"])
             called_uri = mock_connect.call_args[0][0]
-            self.assertTrue(called_uri.startswith("file:"))
-            self.assertTrue(called_uri.endswith("?mode=ro"))
+            self.assertTrue(called_uri.startswith("file:///"))
+            self.assertIn("sample%231.sqlite3?mode=ro", called_uri)
             self.assertTrue(mock_connect.call_args.kwargs.get("uri"))
+
+            alias_path = Path(tmp) / "alias.sqlite3"
+            alias_path.symlink_to(db_path)
+            for same_output in (db_path, alias_path):
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    rc = eval_card_prompts.main(
+                        [
+                            "--export-sqlite",
+                            str(db_path),
+                            "--output",
+                            str(same_output),
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertIn("Refusing to overwrite", err_buf.getvalue())
+                self.assertEqual(db_path.read_bytes(), original_bytes)
+
+            exported_json = Path(tmp) / "exported.json"
+            self.assertEqual(
+                eval_card_prompts.main(
+                    ["--export-sqlite", str(db_path), "--output", str(exported_json)]
+                ),
+                0,
+            )
+            self.assertEqual(
+                json.loads(exported_json.read_text(encoding="utf-8"))["items"][0]["id"],
+                1,
+            )
