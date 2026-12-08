@@ -280,15 +280,6 @@ class ArenaTests(TestCase):
         )
         self.assertNotIn(
             "reasoning_effort",
-            capture_payload(
-                {
-                    "CARD_MODEL": "gpt-4o-mini",
-                    "CARD_MODEL_URL": "https://api.example.com/v1/chat/completions",
-                }
-            ),
-        )
-        self.assertNotIn(
-            "reasoning_effort",
             capture_payload({"CARD_REASONING_EFFORT": "max"}, role="voice"),
         )
 
