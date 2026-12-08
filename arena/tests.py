@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import Client, SimpleTestCase, TestCase
 from django.utils import timezone
 
@@ -154,6 +156,113 @@ class ArenaTests(TestCase):
         self.assertEqual(Card.objects.filter(active=True).count(), 1)
         self.assertEqual(Card.objects.filter(item=self.item).count(), 2)
         self.assertEqual(self.ca.get("/api/home").json()["collections"][0]["total"], 1)
+
+    def test_refresh_cards_command_guardrails_dry_run_and_filtering(self):
+        other = Collection.objects.create(name="Geography")
+        geo_item = Item.objects.create(
+            collection=other,
+            kind="knowledge",
+            title="澳大利亚的首都",
+            text="澳大利亚的首都是堪培拉。",
+        )
+        geo_card = Card.objects.create(item=geo_item, content=CONTENT)
+        archived_item = Item.objects.create(
+            collection=other,
+            kind="knowledge",
+            text="已归档知识点。",
+            archived=True,
+        )
+        passage_item = Item.objects.create(
+            collection=self.collection,
+            kind="passage",
+            title="早发白帝城",
+            text="两岸猿声啼不住，\n轻舟已过万重山。",
+        )
+        Card.objects.create(item=passage_item, content=CONTENT)
+
+        with self.assertRaises(CommandError):
+            call_command("refresh_cards")
+        with self.assertRaises(CommandError):
+            call_command("refresh_cards", "--all", "--collection", "Science")
+        with self.assertRaises(CommandError):
+            call_command("refresh_cards", "--collection", "NoSuchCollection")
+        with self.assertRaises(CommandError):
+            call_command("refresh_cards", "--item", "999999")
+        with self.assertRaises(CommandError):
+            call_command("refresh_cards", "--item", str(archived_item.id))
+
+        dry_out = io.StringIO()
+        call_command("refresh_cards", "--dry-run", "--all", stdout=dry_out)
+        dry_text = dry_out.getvalue()
+        self.assertIn("Dry run: 2 item(s) would be queued for refresh.", dry_text)
+        self.assertIn(f"#{self.item.id} [knowledge] Science:", dry_text)
+        self.assertIn(f"#{geo_item.id} [knowledge] Geography: 澳大利亚的首都", dry_text)
+        self.assertNotIn(str(archived_item.id), dry_text)
+        self.assertNotIn(str(passage_item.id), dry_text)
+        self.assertEqual(Job.objects.count(), 0)
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.revision, 1)
+
+        # Filtering by exact collection name, collection ID, and specific item ID.
+        out = io.StringIO()
+        call_command("refresh_cards", "--collection", "Geography", stdout=out)
+        self.assertIn("Queued 1 refresh job(s).", out.getvalue())
+        geo_item.refresh_from_db()
+        self.assertEqual(geo_item.revision, 2)
+        self.assertEqual(Job.objects.filter(item=geo_item, revision=2).count(), 1)
+        self.assertEqual(Job.objects.filter(item=self.item).count(), 0)
+        geo_card.refresh_from_db()
+        self.assertTrue(geo_card.active)
+
+        # A subsequent --all run supersedes the earlier queued job for geo_item and keeps old cards active until generated.
+        Progress.objects.create(
+            user=self.a, item=geo_item, memory={"s": 1}, due=timezone.now()
+        )
+        out_all = io.StringIO()
+        call_command("refresh_cards", "--all", stdout=out_all)
+        self.assertIn("Queued 2 refresh job(s).", out_all.getvalue())
+        self.item.refresh_from_db()
+        geo_item.refresh_from_db()
+        self.assertEqual(self.item.revision, 2)
+        self.assertEqual(geo_item.revision, 3)
+
+        new_content = {
+            "prompt": "澳大利亚的首都是___。",
+            "answers": ["堪培拉"],
+            "explanation": "堪培拉是澳大利亚的首都。",
+        }
+        with patch("arena.ai.generate", return_value=new_content):
+            while jobs.work_one():
+                pass
+
+        self.assertEqual(Job.objects.filter(state="obsolete").count(), 1)
+        self.assertEqual(Job.objects.filter(state="done").count(), 2)
+        geo_card.refresh_from_db()
+        self.assertFalse(geo_card.active)
+        self.assertEqual(
+            Card.objects.get(item=geo_item, active=True).content, new_content
+        )
+        self.assertEqual(Progress.objects.filter(user=self.a, item=geo_item).count(), 1)
+
+        # --kind all includes passage items while still skipping archived items, and --collection ID + --item work.
+        out_mixed = io.StringIO()
+        call_command(
+            "refresh_cards",
+            "--collection",
+            str(self.collection.id),
+            "--kind",
+            "all",
+            stdout=out_mixed,
+        )
+        self.assertIn("Queued 2 refresh job(s).", out_mixed.getvalue())
+        passage_item.refresh_from_db()
+        self.assertEqual(passage_item.revision, 2)
+
+        out_single = io.StringIO()
+        call_command("refresh_cards", "--item", str(self.item.id), stdout=out_single)
+        self.assertIn("Queued 1 refresh job(s).", out_single.getvalue())
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.revision, 4)
 
     @patch("arena.ai.request_json")
     def test_passage_reconstruction_and_model_validation(self, mock):
