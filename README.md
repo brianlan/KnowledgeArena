@@ -75,6 +75,8 @@ docker compose exec web python manage.py refresh_cards --collection 地理常识
 docker compose exec web python manage.py refresh_cards --all
 ```
 
+预览时请使用与正式执行相同的筛选参数；`--all` 批量刷新建议在无学生对战时执行（复习出题与 PK 题目共用后台 3 个 worker 线程并按入队顺序处理，大批量任务可能延后新开对局出题，但现有学习卡仍可正常复习）。
+
 ## 模型与录音
 
 | 用途 | 默认模型 | 密钥 | 可覆盖配置 |

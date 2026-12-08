@@ -264,6 +264,39 @@ class ArenaTests(TestCase):
         self.item.refresh_from_db()
         self.assertEqual(self.item.revision, 4)
 
+        # Reject ambiguous --collection values that match one row by ID and another row by exact name.
+        colliding = Collection.objects.create(name=str(self.collection.id))
+        colliding_item = Item.objects.create(
+            collection=colliding,
+            kind="knowledge",
+            text="命名与主知识集 ID 冲突的条目。",
+        )
+        jobs_before = Job.objects.count()
+        with self.assertRaises(CommandError) as exc:
+            call_command("refresh_cards", "--collection", str(self.collection.id))
+        self.assertIn("--item", str(exc.exception))
+        self.item.refresh_from_db()
+        colliding_item.refresh_from_db()
+        self.assertEqual(self.item.revision, 4)
+        self.assertEqual(colliding_item.revision, 1)
+        self.assertEqual(Job.objects.count(), jobs_before)
+
+        # Accept numeric --collection selectors when ID and exact name point to the same collection.
+        same = Collection.objects.create(name="pending")
+        same.name = str(same.id)
+        same.save(update_fields=["name"])
+        same_item = Item.objects.create(
+            collection=same,
+            kind="knowledge",
+            text="编号与名称同指一行的条目。",
+        )
+        same_out = io.StringIO()
+        call_command(
+            "refresh_cards", "--collection", str(same.id), "--dry-run", stdout=same_out
+        )
+        self.assertIn(f"#{same_item.id} [knowledge] {same.id}:", same_out.getvalue())
+        self.assertIn("Dry run: 1 item(s) would be queued for refresh.", same_out.getvalue())
+
     @patch("arena.ai.request_json")
     def test_passage_reconstruction_and_model_validation(self, mock):
         source = {
