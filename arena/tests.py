@@ -510,6 +510,106 @@ class ArenaTests(TestCase):
         self.assertEqual(Progress.objects.count(), 1)
         self.assertEqual(self.study()["total"], 2)
 
+    def test_study_hides_title_on_front_and_reveals_on_back(self):
+        self.item.title = "Water formula"
+        self.item.save(update_fields=["title"])
+        poetry = Collection.objects.create(name="Poetry")
+        poem = Item.objects.create(
+            collection=poetry,
+            kind="passage",
+            title="早发白帝城",
+            text="两岸猿声啼不住，\n轻舟已过万重山。",
+        )
+        poem_content = {
+            "prompt": "两岸猿声啼不住，\n___。",
+            "answers": ["轻舟已过万重山"],
+            "explanation": "出自李白《早发白帝城》。",
+        }
+        Card.objects.create(item=poem, content=poem_content)
+        untitled = Item.objects.create(
+            collection=self.collection,
+            kind="knowledge",
+            title="",
+            text="No title item.",
+        )
+        untitled_content = {
+            "prompt": "No title ___ here.",
+            "answers": ["clue"],
+            "explanation": "Untitled card.",
+        }
+        Card.objects.create(item=untitled, content=untitled_content)
+
+        expected_by_prompt = {
+            CONTENT["prompt"]: ("Science", "knowledge", "Water formula"),
+            poem_content["prompt"]: ("Poetry", "passage", "早发白帝城"),
+            untitled_content["prompt"]: ("Science", "knowledge", ""),
+        }
+        card_state = post(
+            self.ca,
+            "study/start",
+            {"collections": [self.collection.pk, poetry.pk]},
+        ).json()
+        self.assertEqual(card_state["total"], 3)
+
+        seen_prompts = []
+        for idx in range(3):
+            if idx > 0:
+                card_state = self.act(card_state, "next").json()
+            reloaded_front = self.ca.get("/api/study/current").json()
+            for snapshot in (card_state, reloaded_front):
+                collection, kind, _title = expected_by_prompt[snapshot["prompt"]]
+                self.assertEqual(snapshot["collection"], collection)
+                self.assertEqual(snapshot["type"], kind)
+                self.assertIsNone(snapshot["back"])
+                self.assertNotIn("title", snapshot)
+
+            seen_prompts.append(card_state["prompt"])
+            if idx == 0:
+                flipped = self.act(card_state, "forgot").json()
+                expected_title = expected_by_prompt[flipped["prompt"]][2]
+                self.assertEqual(flipped["title"], expected_title)
+                reloaded_back = self.ca.get("/api/study/current").json()
+                self.assertEqual(reloaded_back["title"], expected_title)
+            elif idx == 1:
+                with patch("arena.ai.judge", return_value=["complete", "complete"]):
+                    flipped = self.ca.post(
+                        "/api/study/act",
+                        {
+                            "id": card_state["id"],
+                            "position": card_state["position"],
+                            "action": "speak",
+                            "elapsed": 5000,
+                            "audio": wav_file(),
+                        },
+                    ).json()
+                expected_title = expected_by_prompt[flipped["prompt"]][2]
+                self.assertEqual(flipped["title"], expected_title)
+                self.assertEqual(
+                    self.ca.get("/api/study/current").json()["title"], expected_title
+                )
+            else:
+                flipped = self.act(card_state, "forgot").json()
+                self.assertEqual(
+                    flipped["title"], expected_by_prompt[flipped["prompt"]][2]
+                )
+            card_state = flipped
+
+        self.assertEqual(set(seen_prompts), set(expected_by_prompt))
+
+        # Skipping advances directly to the next front without revealing title.
+        self.item.title = "Water formula"
+        Progress.objects.all().delete()
+        s = post(
+            self.ca,
+            "study/start",
+            {"collections": [self.collection.pk, poetry.pk]},
+        ).json()
+        self.assertNotIn("title", s)
+        after_skip = self.act(s, "skip").json()
+        self.assertFalse(after_skip.get("done", False))
+        self.assertNotIn("title", after_skip)
+        self.assertIn(after_skip["prompt"], expected_by_prompt)
+
     def test_study_count_sampling_shuffle_and_validation(self):
         items = [
             Item.objects.create(
