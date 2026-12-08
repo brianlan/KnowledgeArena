@@ -59,6 +59,24 @@ JSON
 
 响应为 `{"added": 2, "skipped": 0}`。每行也可单独指定 `collection`。成功入队后 worker 自动生成卡片，模型出错会重试，连续三次失败后可在管理页重新生成。刷新成功时才替换旧卡。
 
+### 批量刷新学习卡
+
+提示词或题库规则升级后，可通过 `refresh_cards` 批量为在用条目入队重生成（默认仅针对未归档的 `knowledge` 条目，新卡生成并校验成功前会保留旧卡）：
+
+```sh
+# 预览全部在用 knowledge 条目，不写入数据库
+docker compose exec web python manage.py refresh_cards --dry-run --all
+
+# 小范围试跑指定条目或按知识集刷新
+docker compose exec web python manage.py refresh_cards --item 42 --item 43
+docker compose exec web python manage.py refresh_cards --collection 地理常识
+
+# 确认无误后刷新全部在用 knowledge 条目（也可传 --kind passage 或 --kind all）
+docker compose exec web python manage.py refresh_cards --all
+```
+
+预览时请使用与正式执行相同的筛选参数；`--all` 批量刷新建议在无学生对战时执行（复习出题与 PK 题目共用后台 3 个 worker 线程并按入队顺序处理，大批量任务可能延后新开对局出题，但现有学习卡仍可正常复习）。
+
 ## 模型与录音
 
 | 用途 | 默认模型 | 密钥 | 可覆盖配置 |
