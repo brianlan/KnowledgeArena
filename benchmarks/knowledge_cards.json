@@ -1,0 +1,544 @@
+{
+  "version": 1,
+  "description": "Curated benchmark of 19 knowledge items covering satisfactory baselines and failure modes for Grade 5-7 flashcard generation.",
+  "cases": [
+    {
+      "id": 1,
+      "collection": "Starter collection",
+      "title": "",
+      "text": "先秦时期，法家的主要代表人物有：商鞅、韩非子。",
+      "baseline_card": {
+        "prompt": "先秦时期，法家的主要代表人物有___和___。",
+        "answers": [
+          "商鞅",
+          "韩非子"
+        ],
+        "explanation": "商鞅和韩非子都是先秦时期法家的主要代表人物。"
+      },
+      "concept_mode": "group",
+      "max_blanks": 3,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "baseline_ok"
+      ],
+      "expected_focus": "Legalist representatives 商鞅 and 韩非子 (paired 2-blank).",
+      "forbidden_substrings": [],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 2,
+      "collection": "Starter collection",
+      "title": "",
+      "text": "缘木求鱼指的是：爬到树上去捉鱼，注定是捉不到的。比喻方向或办法不对，不可能达到目的。",
+      "baseline_card": {
+        "prompt": "“_____”这个成语字面上指爬到树上去捉鱼，注定捉不到，比喻方向或办法不对，不可能达到目的。",
+        "answers": [
+          "缘木求鱼"
+        ],
+        "explanation": "缘木求鱼比喻方向或办法不对，因而不可能达到目的。"
+      },
+      "concept_mode": "single",
+      "max_blanks": 1,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "baseline_ok",
+        "single_concept_1_blank"
+      ],
+      "expected_focus": "Idiom 缘木求鱼 (1 blank).",
+      "forbidden_substrings": [],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 3,
+      "collection": "Starter collection",
+      "title": "",
+      "text": "In chemistry, water forms from diatomic hydrogen and diatomic oxygen.",
+      "baseline_card": {
+        "prompt": "In chemistry, water forms when diatomic ___ and diatomic ___ combine.",
+        "answers": [
+          "hydrogen",
+          "oxygen"
+        ],
+        "explanation": "Water is formed by the combination of diatomic hydrogen and diatomic oxygen."
+      },
+      "concept_mode": "group",
+      "max_blanks": 3,
+      "max_answer_chars": 24,
+      "scenarios": [
+        "baseline_ok",
+        "english"
+      ],
+      "expected_focus": "hydrogen and oxygen (preserve English output language).",
+      "forbidden_substrings": [],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 8,
+      "collection": "美国文学与拉美文学",
+      "title": "马克·吐温的幽默讽刺",
+      "text": "马克·吐温是美国批判现实主义作家，被称为“美国文学史上的林肯”，擅长用幽默讽刺揭示社会问题。\n\n- 《汤姆·索亚历险记》和《哈克贝利·费恩历险记》是姊妹篇。哈克在奴隶制观念与友情之间挣扎，最终撕掉告发信，选择帮助逃亡的奴隶吉姆，作品借此批判奴隶制。\n- 《百万英镑》中，人们看到亨利的百万英镑钞票，态度从轻蔑变为奉承。小说用这一反差讽刺拜金主义。",
+      "baseline_card": {
+        "prompt": "《百万英镑》中，人们看到亨利的钞票后，对他的态度从___变为___；小说借这一反差讽刺了___。",
+        "answers": [
+          "轻蔑",
+          "奉承",
+          "拜金主义"
+        ],
+        "explanation": "人们因亨利的百万英镑钞票而改变态度，从轻蔑转为奉承；这种反差揭示并讽刺了拜金主义。"
+      },
+      "concept_mode": "single",
+      "max_blanks": 1,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "exclude_examples",
+        "core_selection",
+        "single_concept_1_blank"
+      ],
+      "expected_focus": "Core literary identity/style/major works of Mark Twain rather than plot details from the bulleted story examples.",
+      "forbidden_substrings": [
+        "轻蔑",
+        "奉承",
+        "亨利",
+        "吉姆"
+      ],
+      "forbidden_prompt_substrings": [
+        "亨利",
+        "吉姆",
+        "撕掉告发信"
+      ]
+    },
+    {
+      "id": 10,
+      "collection": "美国文学与拉美文学",
+      "title": "欧·亨利与世界三大短篇小说家",
+      "text": "美国的欧·亨利、法国的莫泊桑、俄国的契诃夫合称“世界三大短篇小说家”。欧·亨利的代表作有《麦琪的礼物》《二十年后》《警察与赞美诗》《最后一片常春藤叶》。",
+      "baseline_card": {
+        "prompt": "欧·亨利来自___，莫泊桑来自___，契诃夫来自___；三人合称“世界三大短篇小说家”。",
+        "answers": [
+          "美国",
+          "法国",
+          "俄国"
+        ],
+        "explanation": "欧·亨利是美国作家，莫泊桑是法国作家，契诃夫是俄国作家。欧·亨利的代表作包括《麦琪的礼物》《二十年后》《警察与赞美诗》和《最后一片常春藤叶》。"
+      },
+      "concept_mode": "group",
+      "max_blanks": 3,
+      "max_answer_chars": 12,
+      "group_items": [
+        "《麦琪的礼物》",
+        "《二十年后》",
+        "《警察与赞美诗》",
+        "《最后一片常春藤叶》"
+      ],
+      "scenarios": [
+        "baseline_ok",
+        "group_cap_3",
+        "group_4plus_reveal_variation",
+        "multi_run"
+      ],
+      "expected_focus": "Either the 3 short-story masters/countries (<=3 blanks) OR O. Henry's 4 works with >=1 revealed in prompt and <=3 blanks, varying revealed item across runs.",
+      "forbidden_substrings": [],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 11,
+      "collection": "美国文学与拉美文学",
+      "title": "欧·亨利式结尾",
+      "text": "欧·亨利式结尾是意料之外，情理之中。情节在结尾突然反转，回看前文能找到相应的伏笔。\n\n- 《二十年后》中，巡警借火光看清鲍勃的脸。结尾才揭晓巡警是赴约的老友吉米，他认出鲍勃是通缉犯后请同事代为逮捕。\n- 《警察与赞美诗》中，流浪汉索比一心想进监狱却屡屡失败，决心改过时反被捕。幽默中透出小人物的辛酸，这种效果称为“带泪的微笑”。",
+      "baseline_card": {
+        "prompt": "欧·亨利式结尾的效果是___；情节在结尾会突然___，回看前文时又能找到相应的___。",
+        "answers": [
+          "意料之外，情理之中",
+          "反转",
+          "伏笔"
+        ],
+        "explanation": "欧·亨利式结尾通过前文埋下伏笔，使情节在结尾突然反转，既出人意料，又合乎情理。《二十年后》中，巡警吉米认出鲍勃并让同事逮捕他；《警察与赞美诗》中，索比想进监狱却最终被捕。这种结尾在幽默中透出小人物的辛酸，形成“带泪的微笑”。"
+      },
+      "concept_mode": "single",
+      "max_blanks": 1,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "exclude_examples",
+        "single_focus",
+        "single_concept_1_blank"
+      ],
+      "expected_focus": "Focus on one concise core point (e.g., 欧·亨利式结尾, 意料之外，情理之中, or 伏笔), excluding bulleted plot examples.",
+      "forbidden_substrings": [
+        "吉米",
+        "鲍勃",
+        "索比"
+      ],
+      "forbidden_prompt_substrings": [
+        "吉米",
+        "鲍勃",
+        "索比"
+      ]
+    },
+    {
+      "id": 15,
+      "collection": "大航海与美洲史脉络",
+      "title": "大航海时代",
+      "text": "大航海时代又称“地理大发现时代”。本课所讲的时间是 15 世纪末至 17 世纪。葡萄牙和西班牙率先开辟新航路，使各大洲之间的贸易和文化交流日益密切。新航路也推动了欧洲的殖民扩张，给美洲原住民和被贩运的非洲人造成深重灾难。",
+      "baseline_card": {
+        "prompt": "大航海时代又称“___”，本课所讲的时间范围是___；率先开辟新航路的两个国家是___。",
+        "answers": [
+          "地理大发现时代",
+          "15世纪末至17世纪",
+          "葡萄牙和西班牙"
+        ],
+        "explanation": "新航路使各大洲之间的贸易和文化交流日益密切，也推动欧洲殖民扩张，给美洲原住民和被贩运的非洲人造成深重灾难。"
+      },
+      "concept_mode": "single",
+      "max_blanks": 2,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "single_focus",
+        "atomic_blank"
+      ],
+      "expected_focus": "Focus on one core fact (e.g., 地理大发现时代 alone, or 葡萄牙 and 西班牙 as two separate 1-word blanks), never packing two countries into 1 blank.",
+      "forbidden_substrings": [
+        "葡萄牙和西班牙"
+      ],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 30,
+      "collection": "大航海与美洲史脉络",
+      "title": "拉丁美洲文学的三种源流",
+      "text": "拉丁美洲文学的三种源流是欧洲文学、本土原住民文学、非洲文化。殖民者带来欧洲的语言和文学，原住民传承本族的叙事和歌谣，被强行带到美洲的非洲人及其后代也传承并发展了自己的文化。",
+      "baseline_card": {
+        "prompt": "拉丁美洲文学的三种源流是___、___和___。",
+        "answers": [
+          "欧洲文学",
+          "本土原住民文学",
+          "非洲文化"
+        ],
+        "explanation": "殖民者带来了欧洲的语言和文学；原住民传承本族的叙事和歌谣；被强行带到美洲的非洲人及其后代则传承并发展了非洲文化。"
+      },
+      "concept_mode": "group",
+      "max_blanks": 3,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "baseline_ok",
+        "group_cap_3"
+      ],
+      "expected_focus": "Cohesive 3-source group (up to 3 blanks, 1 per blank).",
+      "forbidden_substrings": [],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 33,
+      "collection": "语言常识",
+      "title": "十二时辰与现代时间的换算",
+      "text": "古人把一昼夜分为十二个时辰，用子、丑、寅、卯、辰、巳、午、未、申、酉、戌、亥十二地支依次命名。一个时辰相当于两小时，子时以午夜为中点，午时以正午为中点。\n\n| 时辰 | 现代时间 | 时辰 | 现代时间 |\n|---|---|---|---|\n| 子 | 23:00–次日 01:00 | 午 | 11:00–13:00 |\n| 丑 | 01:00–03:00 | 未 | 13:00–15:00 |\n| 寅 | 03:00–05:00 | 申 | 15:00–17:00 |\n| 卯 | 05:00–07:00 | 酉 | 17:00–19:00 |\n| 辰 | 07:00–09:00 | 戌 | 19:00–21:00 |\n| 巳 | 09:00–11:00 | 亥 | 21:00–23:00 |",
+      "baseline_card": {
+        "prompt": "古人以十二地支命名一昼夜中的十二个时辰。午时以正午为中点，对应现代时间___；按地支顺序，位于午时之后、申时之前的时辰是___。",
+        "answers": [
+          "11:00–13:00",
+          "未"
+        ],
+        "explanation": "午时以正午（12:00）为中点，前后各一小时，因此对应11:00–13:00；地支依次排列，午之后、申之前是未。"
+      },
+      "concept_mode": "single",
+      "max_blanks": 1,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "single_focus",
+        "dense_table",
+        "single_concept_1_blank"
+      ],
+      "expected_focus": "Focus on one Grade 5-7 core rule (e.g., 两小时 per 时辰, 十二地支, or 子时/午时 anchor), avoiding cramming multiple unrelated blanks.",
+      "forbidden_substrings": [],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 34,
+      "collection": "语言常识",
+      "title": "六书的名称与分类",
+      "text": "六书是传统解释汉字构造与使用的六类方式，分别是象形、指事、会意、形声、转注、假借。东汉许慎在《说文解字》中对六书作了系统阐释。",
+      "baseline_card": {
+        "prompt": "“六书”是传统上解释汉字构造与使用的六类方式，其具体名称是___。",
+        "answers": [
+          "象形、指事、会意、形声、转注、假借"
+        ],
+        "explanation": "六书依次指象形、指事、会意、形声、转注、假借。"
+      },
+      "concept_mode": "group",
+      "max_blanks": 3,
+      "max_answer_chars": 12,
+      "group_items": [
+        "象形",
+        "指事",
+        "会意",
+        "形声",
+        "转注",
+        "假借"
+      ],
+      "scenarios": [
+        "group_4plus_reveal_variation",
+        "atomic_blank",
+        "multi_run"
+      ],
+      "expected_focus": "Never stuff all 6 items into 1 blank; either test 1 concept (《说文解字》/许慎/六书) OR show >=3 categories and blank <=3, varying revealed categories across runs.",
+      "forbidden_substrings": [
+        "象形、指事、会意、形声、转注、假借"
+      ],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 41,
+      "collection": "语言常识",
+      "title": "古代谦敬称呼与常见借代",
+      "text": "谦辞用于谦称自己一方，敬辞用于尊称对方一方。 例如，向别人介绍自己的儿子可以用“犬子”，称呼对方的儿子可以用“令郎”。\n\n| 词语 | 需要掌握的含义 |\n|---|---|\n| 犬子 | 谦称自己的儿子 |\n| 令郎 | 敬称对方的儿子 |\n| 杏林 | 借指中医界或医界，与董奉治病后请人种杏的传说有关 |\n| 杏坛 | 常用来指讲学的场所或教育界，与孔子讲学的典故有关 |\n| 丹青 | 原指绘画所用的红色和青色颜料，后来借指绘画  （例如：“丹青妙手”称赞绘画技艺高超的人）|\n| 须眉 | 本指胡须和眉毛，借指男子 |\n| 巾帼 | 本指古代女子的头饰，借指女子 （例如：“巾帼不让须眉”赞美女子的才干和作为能够与男子相媲美）|",
+      "baseline_card": {
+        "prompt": "向别人介绍自己的儿子时，可以用“___”谦称自己的儿子；称呼对方的儿子时，则用“___”敬称对方。",
+        "answers": [
+          "犬子",
+          "令郎"
+        ],
+        "explanation": "“犬子”用于谦称自己的儿子，“令郎”用于敬称对方的儿子。"
+      },
+      "concept_mode": "single",
+      "max_blanks": 1,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "exclude_examples",
+        "single_focus",
+        "single_concept_1_blank"
+      ],
+      "expected_focus": "Core concepts from the exposition or vocabulary table (e.g., 谦辞/敬辞 or a single term like 杏林/杏坛/丹青/须眉/巾帼) without quizzing the 例如 sentences or 丹青妙手/巾帼不让须眉.",
+      "forbidden_substrings": [
+        "丹青妙手",
+        "巾帼不让须眉"
+      ],
+      "forbidden_prompt_substrings": [
+        "丹青妙手",
+        "巾帼不让须眉",
+        "向别人介绍自己的儿子"
+      ]
+    },
+    {
+      "id": 42,
+      "collection": "地理常识",
+      "title": "澳大利亚的首都",
+      "text": "澳大利亚的首都是堪培拉。 堪培拉是澳大利亚的第八大城市，同时也是澳大利亚最大的内陆城市。",
+      "baseline_card": {
+        "prompt": "澳大利亚的首都是堪培拉。按城市规模，堪培拉是该国第___大城市；按地理位置，它还是该国最大的___城市。",
+        "answers": [
+          "第八",
+          "内陆"
+        ],
+        "explanation": "堪培拉是澳大利亚的第八大城市，同时也是澳大利亚最大的内陆城市。"
+      },
+      "concept_mode": "single",
+      "max_blanks": 1,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "core_selection",
+        "single_concept_1_blank"
+      ],
+      "expected_focus": "Strictly 1 blank testing 堪培拉 (never 第八 or 内陆).",
+      "acceptable_answers": [
+        "堪培拉"
+      ],
+      "forbidden_substrings": [
+        "第八",
+        "内陆"
+      ],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 43,
+      "collection": "地理常识",
+      "title": "“天府之国”的所指",
+      "text": "“天府之国”今天通常是对四川的美称，尤其与成都平原一带有关。 这里土地肥沃，农业条件优越，都江堰水利工程使成都平原的灌溉与农业生产得到保障。",
+      "baseline_card": {
+        "prompt": "“天府之国”今天通常是对四川的美称，尤其与成都平原一带有关。这里土地肥沃、农业条件优越，都江堰水利工程使成都平原的___与农业生产得到保障。",
+        "answers": [
+          "灌溉"
+        ],
+        "explanation": "都江堰水利工程保障了成都平原的灌溉和农业生产。"
+      },
+      "concept_mode": "single",
+      "max_blanks": 1,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "atomic_blank",
+        "core_selection",
+        "refresh_no_drift",
+        "duel_independence",
+        "single_concept_1_blank"
+      ],
+      "refresh_previous_prompt": "今天“天府之国”通常是对___的美称。",
+      "expected_focus": "Strictly 1 core entity blank such as 四川, 成都平原, or 都江堰 (never 都江堰水利工程 or 灌溉), even on refresh.",
+      "acceptable_answers": [
+        "四川",
+        "成都平原",
+        "都江堰",
+        "天府之国"
+      ],
+      "forbidden_substrings": [
+        "都江堰水利工程",
+        "灌溉"
+      ],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 44,
+      "collection": "地理常识",
+      "title": "地中海的位置与出入口",
+      "text": "地中海位于欧洲南部、非洲北部和亚洲西部之间。 从海域周边看，北面主要是欧洲，南面是非洲，东面是亚洲。地中海西面经直布罗陀海峡与大西洋相通，东南面经苏伊士运河与红海相通。",
+      "baseline_card": {
+        "prompt": "地中海西面经___与大西洋相通，东南面经___与红海相通。",
+        "answers": [
+          "直布罗陀海峡",
+          "苏伊士运河"
+        ],
+        "explanation": "直布罗陀海峡连接地中海与大西洋，苏伊士运河连接地中海与红海。"
+      },
+      "concept_mode": "group",
+      "max_blanks": 3,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "group_cap_3",
+        "baseline_ok"
+      ],
+      "expected_focus": "Focus on one aspect: either the 3 bordering continents (欧洲, 非洲, 亚洲) OR the 2 sea passages (直布罗陀海峡, 苏伊士运河).",
+      "forbidden_substrings": [],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 52,
+      "collection": "俄国文史",
+      "title": "普希金：俄国文学之父与双峰地位",
+      "text": "亚历山大·普希金（1799—1837）有八分之一非洲黑人血统（其《彼得大帝的黑奴》即写外曾祖父原型），高尔基赞誉他为“俄国文学之父”“俄国诗歌的太阳”。他是现代标准俄语的奠基人，同时也是俄国浪漫主义的代表与现实主义的奠基人（在俄国文学史上的地位堪比中国的“李白 + 杜甫”）。青年时期他受十二月党人自由思想影响，写下《自由颂》《致恰达耶夫》等反对专制的诗篇而多次遭流放幽禁，还曾写出自由颂歌《致大海》，并于 1836 年创办《现代人》杂志扶持后世作家。",
+      "baseline_card": {
+        "prompt": "亚历山大·普希金既被视为俄国浪漫主义的代表，也是俄国___的奠基人；其在俄国文学史上的综合地位堪比中国的“___”。",
+        "answers": [
+          "现实主义",
+          "李白 + 杜甫"
+        ],
+        "explanation": "普希金兼具浪漫主义代表与现实主义奠基人的“双峰”地位，其文学史地位被比作李白与杜甫的结合。"
+      },
+      "concept_mode": "single",
+      "max_blanks": 1,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "core_selection",
+        "single_focus",
+        "single_concept_1_blank"
+      ],
+      "expected_focus": "Core literary status (e.g., 普希金, 俄国文学之父, 现代标准俄语, or 现实主义), avoiding side analogies or ancestry trivia.",
+      "forbidden_substrings": [
+        "李白 + 杜甫",
+        "八分之一"
+      ],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 53,
+      "collection": "俄国文史",
+      "title": "普希金的创作坐标：“多余人”与“小人物”开端",
+      "text": "在 1830 年“波尔金诺的秋天”，普希金迎来一生创作高峰，留下了两大文学坐标：\n\n长篇诗体小说《叶甫盖尼·奥涅金》（1823—1831）塑造了俄国文学史上第一个“多余人”形象——痛恨上层贵族空虚生活、有思想觉醒，却又因脱离底层人民而行动无力（类似于鲁迅笔下既挤不进长衫坐席又不愿融入短衣帮的《孔乙己》）。\n《别尔金小说集》中的《驿站长》聚焦沙皇十四等文官制度里最低等的第十四等小吏，开启了果戈理、契诃夫持续关注底层“小人物”的传统。1837 年，普希金因捍卫妻子名誉在决斗中重伤离世，年仅三十八岁。",
+      "baseline_card": {
+        "prompt": "在 1830 年“波尔金诺的秋天”，普希金迎来创作高峰。《叶甫盖尼·奥涅金》塑造了俄国文学史上第一个“___”形象；《驿站长》则开启了果戈理、契诃夫持续关注底层“___”的传统。",
+        "answers": [
+          "多余人",
+          "小人物"
+        ],
+        "explanation": "《叶甫盖尼·奥涅金》开创了俄国文学中的“多余人”形象，《驿站长》则开启了关注底层“小人物”的文学传统。"
+      },
+      "concept_mode": "group",
+      "max_blanks": 3,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "baseline_ok",
+        "refresh_rotation",
+        "duel_independence"
+      ],
+      "refresh_previous_prompt": "《叶甫盖尼·奥涅金》塑造了俄国文学史上第一个“___”形象。",
+      "expected_focus": "Core literary coordinates (多余人, 小人物, 《叶甫盖尼·奥涅金》, 《驿站长》), avoiding parenthetical analogy (孔乙己) or trivia (三十八岁).",
+      "forbidden_substrings": [
+        "孔乙己",
+        "三十八岁"
+      ],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 55,
+      "collection": "俄国文史",
+      "title": "果戈理与“含泪的笑”",
+      "text": "尼古拉·果戈理（1809—1852）接过普希金交棒的现实主义火炬，是俄国文学“自然派”奠基人、批判现实主义作家和讽刺文学大师。他最鲜明的艺术风格是“含泪的笑”——用极度夸张、幽默荒唐的讽刺情节逗得读者哈哈大笑，笑完却因为这些荒诞人物正是老百姓在现实官场中不得不承受的统治者，进而感到冰冷与心酸落泪。",
+      "baseline_card": {
+        "prompt": "尼古拉·果戈理最鲜明的艺术风格是“___”：他以极度夸张、幽默荒唐的讽刺情节逗得读者哈哈大笑，笑后却因荒诞人物正是现实中老百姓不得不承受的统治者，而感到冰冷、心酸并落泪。",
+        "answers": [
+          "含泪的笑"
+        ],
+        "explanation": "“含泪的笑”概括了果戈理以夸张幽默引发笑声，同时揭示现实压迫的辛酸这一艺术效果。"
+      },
+      "concept_mode": "single",
+      "max_blanks": 1,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "baseline_ok",
+        "single_concept_1_blank"
+      ],
+      "expected_focus": "Single concept 含泪的笑 or 果戈理 (1 blank).",
+      "forbidden_substrings": [],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 65,
+      "collection": "日本文史",
+      "title": "夏目漱石：“国民大作家”与《我是猫》",
+      "text": "夏目漱石（1867—1916，本名夏目金之助）被誉为日本“国民大作家”，与森鸥外、芥川龙之介并称“日本近代文学三大文豪”（头像曾首次作为日本作家印在日元千元钞票上）。他兼具深厚汉学修养与留英英文背景，作品多聚焦知识分子对明治“文明开化”庸俗弊端的反思（还有中篇《哥儿》、长篇《心》等）。代表长篇《我是猫》巧用穷中学英语教师苦沙弥家一只没有名字、不会抓老鼠却善于思考的猫做第一人称讲述者，通过苦沙弥与崇尚“缺义理、缺人情、缺廉耻”的暴发实业家金田之间的冲突，辛辣讽刺日本社会拜金逐利的荒诞。",
+      "baseline_card": {
+        "prompt": "在《我是猫》中，夏目漱石让一只___的猫充当第一人称讲述者，并通过穷中学英语教师苦沙弥与暴发实业家金田之间的冲突，辛辣讽刺日本社会___的荒诞。",
+        "answers": [
+          "没有名字、不会抓老鼠却善于思考",
+          "拜金逐利"
+        ],
+        "explanation": "作品以猫的独特视角展开，通过苦沙弥与金田的冲突揭示日本社会的拜金逐利现象。"
+      },
+      "concept_mode": "single",
+      "max_blanks": 1,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "atomic_blank",
+        "single_focus",
+        "single_concept_1_blank"
+      ],
+      "expected_focus": "Concise core term (e.g., 《我是猫》, 夏目漱石, 国民大作家, or 拜金逐利), never a long descriptive clause.",
+      "forbidden_substrings": [
+        "没有名字、不会抓老鼠却善于思考",
+        "缺义理"
+      ],
+      "forbidden_prompt_substrings": []
+    },
+    {
+      "id": 67,
+      "collection": "日本文史",
+      "title": "川端康成：1968 年诺贝尔文学奖与“物哀”新感觉派",
+      "text": "川端康成（1899—1972）是日本“新感觉派”代表作家，1968 年凭借《雪国》《古都》《千只鹤》获得诺贝尔文学奖（继印度泰戈尔、以色列阿格农之后第三位获该奖的亚洲作家）。他自幼成为孤儿的身世塑造了纤细忧伤的情感底色，善于把日本传统的“物哀”审美融入现代人的孤独与感伤中；除早年清纯成名作《伊豆的舞女》外，他的短篇名作《父母的心》（与高中课文《花未眠》）也曾入选我国中小学语文教材。",
+      "baseline_card": {
+        "prompt": "日本“新感觉派”代表作家川端康成于1968年凭借___、___、___获得诺贝尔文学奖。",
+        "answers": [
+          "《雪国》",
+          "《古都》",
+          "《千只鹤》"
+        ],
+        "explanation": "川端康成凭借《雪国》《古都》《千只鹤》获得1968年诺贝尔文学奖。"
+      },
+      "concept_mode": "group",
+      "max_blanks": 3,
+      "max_answer_chars": 12,
+      "scenarios": [
+        "baseline_ok",
+        "group_cap_3"
+      ],
+      "expected_focus": "Either the 3 Nobel-winning works (<=3 blanks, 1 work per blank) OR single core school/award.",
+      "forbidden_substrings": [],
+      "forbidden_prompt_substrings": []
+    }
+  ]
+}

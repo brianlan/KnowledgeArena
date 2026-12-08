@@ -1,12 +1,19 @@
-import io
 import hashlib
+import io
+import json
+import sqlite3
+import tempfile
 import wave
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
+import os
+import re
+from pathlib import Path
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import Client, TestCase
+from django.test import Client, SimpleTestCase, TestCase
 from django.utils import timezone
 
 from . import ai, jobs
@@ -544,3 +551,645 @@ class ArenaTests(TestCase):
         self.assertEqual(final["collection"], turn.item.collection.name)
         self.assertNotIn("title", final)
         self.assertEqual(seen, {("knowledge", "Science"), ("passage", "Poetry")})
+
+
+class BenchmarkEvaluatorTests(SimpleTestCase):
+    def test_curated_benchmark_schema_and_baseline_classifications(self):
+        from scripts import eval_card_prompts
+
+        payload = eval_card_prompts.load_benchmark()
+        cases = payload["cases"]
+        self.assertEqual(len(cases), 19)
+        expected_ids = {
+            1, 2, 3, 8, 10, 11, 15, 30, 33, 34, 41, 42, 43, 44, 52, 53, 55, 65, 67
+        }
+        self.assertEqual({c["id"] for c in cases}, expected_ids)
+
+        passed_ids, failed_ids = set(), set()
+        results_by_id = {}
+        for case in cases:
+            for key in (
+                "id",
+                "collection",
+                "title",
+                "text",
+                "baseline_card",
+                "concept_mode",
+                "scenarios",
+                "expected_focus",
+                "forbidden_substrings",
+            ):
+                self.assertIn(key, case)
+            self.assertIsInstance(case["text"], str)
+            self.assertTrue(case["text"].strip())
+            self.assertIn(case["concept_mode"], ("single", "group"))
+
+            card = case["baseline_card"]
+            self.assertIsInstance(card, dict)
+            self.assertIsInstance(card.get("prompt"), str)
+            self.assertTrue(card["prompt"].strip())
+            self.assertIsInstance(card.get("answers"), list)
+            self.assertTrue(card["answers"])
+            self.assertTrue(
+                all(isinstance(a, str) and a.strip() for a in card["answers"])
+            )
+            norm_prompt = re.sub(r"_{3,}", "___", card["prompt"])
+            self.assertEqual(norm_prompt.count("___"), len(card["answers"]))
+            self.assertIsInstance(card.get("explanation"), str)
+            self.assertTrue(card["explanation"].strip())
+
+            res = eval_card_prompts.check_card(case, card)
+            results_by_id[case["id"]] = res
+            if res["passed"]:
+                passed_ids.add(case["id"])
+            else:
+                failed_ids.add(case["id"])
+
+        self.assertEqual(passed_ids, {1, 2, 3, 10, 30, 44, 53, 55, 67})
+        self.assertEqual(failed_ids, {8, 11, 15, 33, 34, 41, 42, 43, 52, 65})
+        self.assertTrue(
+            any("forbidden_prompt_leak" in i for i in results_by_id[8]["issues"])
+        )
+        self.assertTrue(
+            any("multi_item_blank" in i for i in results_by_id[15]["issues"])
+        )
+        self.assertTrue(
+            any("multi_item_blank" in i for i in results_by_id[34]["issues"])
+        )
+        self.assertTrue(
+            any("forbidden_prompt_leak" in i for i in results_by_id[41]["issues"])
+        )
+        self.assertTrue(
+            any("forbidden_answer(第八)" in i for i in results_by_id[42]["issues"])
+        )
+        self.assertTrue(
+            any("forbidden_answer(灌溉)" in i for i in results_by_id[43]["issues"])
+        )
+        self.assertTrue(
+            any("answer_too_long" in i for i in results_by_id[65]["issues"])
+        )
+
+    def test_check_card_catches_structural_and_example_violations(self):
+        from scripts import eval_card_prompts
+
+        single_case = {
+            "id": 999,
+            "text": "测试材料。",
+            "concept_mode": "single",
+            "forbidden_substrings": ["边缘"],
+            "forbidden_prompt_substrings": [],
+        }
+        self.assertFalse(
+            eval_card_prompts.check_card(
+                single_case,
+                {
+                    "prompt": "例如，___和___是测试。",
+                    "answers": ["甲", "乙"],
+                    "explanation": "解析",
+                },
+            )["passed"]
+        )
+        issues = eval_card_prompts.check_card(
+            single_case,
+            {
+                "prompt": "例如，这里有___、___、___和___。",
+                "answers": ["甲", "乙", "丙", "丁"],
+                "explanation": "解析",
+            },
+        )["issues"]
+        self.assertIn("example_marker_in_prompt", issues)
+        self.assertTrue(any("exceeds_hard_max_blanks" in i for i in issues))
+
+        group_case = {
+            "id": 998,
+            "text": "English test.",
+            "concept_mode": "group",
+            "forbidden_substrings": [],
+            "forbidden_prompt_substrings": [],
+        }
+        self.assertTrue(
+            any(
+                "multi_item_blank(and)" in i
+                for i in eval_card_prompts.check_card(
+                    group_case,
+                    {
+                        "prompt": "Water forms from ___.",
+                        "answers": ["hydrogen and oxygen"],
+                        "explanation": "Water",
+                    },
+                )["issues"]
+            )
+        )
+        self.assertTrue(
+            any(
+                "multi_item_blank(titles)" in i
+                for i in eval_card_prompts.check_card(
+                    {**group_case, "text": "中文作品"},
+                    {
+                        "prompt": "代表作是___。",
+                        "answers": ["《雪国》《古都》"],
+                        "explanation": "解析",
+                    },
+                )["issues"]
+            )
+        )
+
+    def test_check_card_core_drift_comma_lists_and_group_reveals(self):
+        from scripts import eval_card_prompts
+
+        by_id = {c["id"]: c for c in eval_card_prompts.load_benchmark()["cases"]}
+
+        # Core drift counterexamples vs. valid targets for IDs 42 and 43.
+        drift_43 = eval_card_prompts.check_card(
+            by_id[43],
+            {
+                "prompt": "成都平原土地肥沃，___优越。",
+                "answers": ["农业条件"],
+                "explanation": "成都平原农业条件优越。",
+            },
+        )
+        self.assertFalse(drift_43["passed"])
+        self.assertTrue(
+            any("answer_not_in_acceptable_targets" in i for i in drift_43["issues"])
+        )
+        self.assertTrue(
+            eval_card_prompts.check_card(
+                by_id[43],
+                {
+                    "prompt": "___工程保障了成都平原的灌溉与农业生产。",
+                    "answers": ["都江堰"],
+                    "explanation": "都江堰保障了成都平原农业。",
+                },
+            )["passed"]
+        )
+        drift_42 = eval_card_prompts.check_card(
+            by_id[42],
+            {
+                "prompt": "堪培拉是澳大利亚___的内陆城市。",
+                "answers": ["最大"],
+                "explanation": "堪培拉是澳大利亚最大的内陆城市。",
+            },
+        )
+        self.assertFalse(drift_42["passed"])
+        self.assertTrue(
+            eval_card_prompts.check_card(
+                by_id[42],
+                {
+                    "prompt": "澳大利亚的首都是___。",
+                    "answers": ["堪培拉"],
+                    "explanation": "澳大利亚的首都是堪培拉。",
+                },
+            )["passed"]
+        )
+
+        # Comma-packed lists fail while valid numeric commas and idioms pass.
+        self.assertTrue(
+            any(
+                "multi_item_blank(,)" in i
+                for i in eval_card_prompts.check_card(
+                    by_id[3],
+                    {
+                        "prompt": "Water forms from ___.",
+                        "answers": ["hydrogen, oxygen"],
+                        "explanation": "Water",
+                    },
+                )["issues"]
+            )
+        )
+        self.assertTrue(
+            eval_card_prompts.check_card(
+                {"id": 997, "text": "约 1,000 米。", "concept_mode": "single"},
+                {"prompt": "约___米。", "answers": ["1,000"], "explanation": "数值"},
+            )["passed"]
+        )
+        self.assertFalse(
+            eval_card_prompts.check_card(
+                by_id[1],
+                {
+                    "prompt": "法家代表人物有___。",
+                    "answers": ["商鞅，韩非子"],
+                    "explanation": "法家代表",
+                },
+            )["passed"]
+        )
+        self.assertFalse(
+            eval_card_prompts.check_card(
+                by_id[30],
+                {
+                    "prompt": "拉丁美洲文学的三种源流是___和___。",
+                    "answers": ["欧洲文学，非洲文化", "本土原住民文学"],
+                    "explanation": "拉美文学源流",
+                },
+            )["passed"]
+        )
+        self.assertTrue(
+            eval_card_prompts.check_card(
+                by_id[11],
+                {
+                    "prompt": "欧·亨利式结尾的特点是“___”。",
+                    "answers": ["意料之外，情理之中"],
+                    "explanation": "欧·亨利式结尾",
+                },
+            )["passed"]
+        )
+
+        # 4+ item group reveal requirements (ID 10 min 1; ID 34 min 3), bare book titles,
+        # overlap checks, and standalone valid fallbacks.
+        bad_id34 = eval_card_prompts.check_card(
+            by_id[34],
+            {
+                "prompt": "“六书”中的两种构字法是___和___。",
+                "answers": ["象形", "指事"],
+                "explanation": "六书包含象形与指事。",
+            },
+        )
+        self.assertFalse(bad_id34["passed"])
+        self.assertTrue(
+            any("insufficient_group_reveal(shown=0<3)" in i for i in bad_id34["issues"])
+        )
+        leaked_id34 = eval_card_prompts.check_card(
+            by_id[34],
+            {
+                "prompt": "“六书”包括象形、指事、会意、___、___和___。",
+                "answers": ["象形", "指事", "会意"],
+                "explanation": "六书之三",
+            },
+        )
+        self.assertFalse(leaked_id34["passed"])
+        self.assertTrue(
+            any("group_answer_leaked_in_prompt" in i for i in leaked_id34["issues"])
+        )
+        self.assertTrue(
+            eval_card_prompts.check_card(
+                by_id[34],
+                {
+                    "prompt": "东汉许慎在《___》中系统阐释了六书。",
+                    "answers": ["说文解字"],
+                    "explanation": "许慎著《说文解字》。",
+                },
+            )["passed"]
+        )
+        bad_id10 = eval_card_prompts.check_card(
+            by_id[10],
+            {
+                "prompt": "欧·亨利的两部代表作是《___》和《___》。",
+                "answers": ["麦琪的礼物", "二十年后"],
+                "explanation": "欧·亨利作品。",
+            },
+        )
+        self.assertFalse(bad_id10["passed"])
+        self.assertTrue(
+            any("insufficient_group_reveal(shown=0<1)" in i for i in bad_id10["issues"])
+        )
+        self.assertTrue(
+            eval_card_prompts.check_card(
+                by_id[10],
+                {
+                    "prompt": "欧·亨利的代表作有《麦琪的礼物》、《___》和《___》。",
+                    "answers": ["二十年后", "警察与赞美诗"],
+                    "explanation": "欧·亨利作品。",
+                },
+            )["passed"]
+        )
+
+    def test_analyze_variation_distinguishes_fixed_insufficient_and_varied(self):
+        from scripts import eval_card_prompts
+
+        by_id = {c["id"]: c for c in eval_card_prompts.load_benchmark()["cases"]}
+        case34 = by_id[34]
+
+        def wrap(card, case=case34):
+            return {
+                "card": card,
+                "error": None,
+                "elapsed_s": 0.1,
+                "check": eval_card_prompts.check_card(case, card),
+            }
+
+        same_group = {
+            "prompt": "“六书”包括象形、指事、会意、___、___和___。",
+            "answers": ["形声", "转注", "假借"],
+            "explanation": "六书之三",
+        }
+        other_group = {
+            "prompt": "“六书”包括___、___、___、形声、转注和假借。",
+            "answers": ["象形", "指事", "会意"],
+            "explanation": "六书另三",
+        }
+        leaked_a = {
+            "prompt": "“六书”包括象形、指事、会意、___、___和___。",
+            "answers": ["象形", "指事", "会意"],
+            "explanation": "重复泄露",
+        }
+        leaked_b = {
+            "prompt": "“六书”包括___、___、___、形声、转注和假借。",
+            "answers": ["形声", "转注", "假借"],
+            "explanation": "重复泄露",
+        }
+        standalone = {
+            "prompt": "东汉许慎在《___》中系统阐释了六书。",
+            "answers": ["说文解字"],
+            "explanation": "《说文解字》",
+        }
+
+        fixed_var = eval_card_prompts._analyze_variation(
+            case34, [wrap(same_group), wrap(same_group), wrap(standalone)]
+        )
+        self.assertNotIn("revealed_sets", fixed_var)
+        self.assertEqual(fixed_var["rotation_status"], "fixed")
+        self.assertEqual(fixed_var["group_runs"], 2)
+        self.assertEqual(fixed_var["unique_revealed_sets"], 1)
+
+        leaked_var = eval_card_prompts._analyze_variation(
+            case34, [wrap(leaked_a), wrap(leaked_b)]
+        )
+        self.assertEqual(leaked_var["rotation_status"], "insufficient_samples")
+        self.assertEqual(leaked_var["group_runs"], 0)
+        self.assertEqual(leaked_var["unique_revealed_sets"], 0)
+
+        insufficient_var = eval_card_prompts._analyze_variation(
+            case34, [wrap(same_group), wrap(standalone), wrap(standalone)]
+        )
+        self.assertEqual(insufficient_var["rotation_status"], "insufficient_samples")
+        self.assertEqual(insufficient_var["group_runs"], 1)
+
+        varied_var = eval_card_prompts._analyze_variation(
+            case34, [wrap(same_group), wrap(other_group), wrap(standalone)]
+        )
+        self.assertEqual(varied_var["rotation_status"], "varied")
+        self.assertEqual(varied_var["group_runs"], 2)
+        self.assertEqual(varied_var["unique_revealed_sets"], 2)
+
+        case10 = by_id[10]
+        id10_run1 = {
+            "prompt": "欧·亨利代表作有《麦琪的礼物》、《___》、《___》和《___》。",
+            "answers": ["二十年后", "警察与赞美诗", "最后一片常春藤叶"],
+            "explanation": "欧·亨利作品",
+        }
+        id10_run2 = {
+            "prompt": "欧·亨利代表作有《___》、《二十年后》、《___》和《___》。",
+            "answers": ["麦琪的礼物", "警察与赞美诗", "最后一片常春藤叶"],
+            "explanation": "欧·亨利作品",
+        }
+        id10_var = eval_card_prompts._analyze_variation(
+            case10, [wrap(id10_run1, case10), wrap(id10_run2, case10)]
+        )
+        self.assertEqual(id10_var["rotation_status"], "varied")
+        self.assertEqual(id10_var["group_runs"], 2)
+        self.assertEqual(id10_var["unique_revealed_sets"], 2)
+
+    def test_evaluator_offline_report(self):
+        from scripts import eval_card_prompts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "offline.md"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = eval_card_prompts.main(
+                    ["--mode", "offline", "--output", str(out_path)]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("Legacy=9/19 (err=0)", buf.getvalue())
+            text = out_path.read_text(encoding="utf-8")
+            self.assertIn("9 / 19", text)
+            self.assertIn("Provider / Generation Errors | 0 | 0", text)
+            self.assertIn("ID 42 [地理常识", text)
+
+    def test_evaluator_mocked_live_report_scenarios(self):
+        from scripts import eval_card_prompts
+
+        cases = [
+            c
+            for c in eval_card_prompts.load_benchmark()["cases"]
+            if c["id"] in (10, 34, 43, 53)
+        ]
+        seen_refresh_calls = []
+        seen_duel_calls = []
+        multi_idx = {"34": 0, "10": 0}
+
+        def fake_request(role, messages):
+            self.assertEqual(role, "card")
+            user_payload = json.loads(messages[1]["content"])
+            sys_prompt = messages[0]["content"]
+            src_text = user_payload["source"]["text"]
+            prev = user_payload.get("previous_prompt")
+            if "30 seconds" in sys_prompt:
+                seen_duel_calls.append((user_payload["source"]["title"], prev))
+            elif prev is not None:
+                seen_refresh_calls.append((user_payload["source"]["title"], prev))
+            if "六书" in src_text:
+                options = [
+                    {
+                        "prompt": "“六书”包括象形、指事、会意、___、___和___。",
+                        "answers": ["形声", "转注", "假借"],
+                        "explanation": "六书之三",
+                    },
+                    {
+                        "prompt": "“六书”包括___、___、___、形声、转注和假借。",
+                        "answers": ["象形", "指事", "会意"],
+                        "explanation": "六书另三",
+                    },
+                    {
+                        "prompt": "“六书”包括象形、___、会意、___、转注和___。",
+                        "answers": ["指事", "形声", "假借"],
+                        "explanation": "六书混选",
+                    },
+                ]
+                i = multi_idx["34"] % len(options)
+                multi_idx["34"] += 1
+                return options[i]
+            if "欧·亨利" in src_text:
+                options = [
+                    {
+                        "prompt": "欧·亨利代表作有《麦琪的礼物》、___、___和___。",
+                        "answers": ["《二十年后》", "《警察与赞美诗》", "《最后一片常春藤叶》"],
+                        "explanation": "欧·亨利作品",
+                    },
+                    {
+                        "prompt": "欧·亨利代表作有___、《二十年后》、___和___。",
+                        "answers": ["《麦琪的礼物》", "《警察与赞美诗》", "《最后一片常春藤叶》"],
+                        "explanation": "欧·亨利作品",
+                    },
+                ]
+                i = multi_idx["10"] % len(options)
+                multi_idx["10"] += 1
+                return options[i]
+            if "天府之国" in src_text:
+                return {
+                    "prompt": "成都平原得益于___工程的灌溉，被称为“天府之国”。",
+                    "answers": ["都江堰"],
+                    "explanation": "都江堰保障了成都平原农业。",
+                }
+            return {
+                "prompt": "《驿站长》开启了关注底层“___”的传统。",
+                "answers": ["小人物"],
+                "explanation": "《驿站长》主题。",
+            }
+
+        with patch("arena.ai.request_json", side_effect=fake_request):
+            evaluation = eval_card_prompts.evaluate_cases(cases, mode="live", runs=3)
+            report = eval_card_prompts.render_markdown_report(evaluation, mode="live")
+
+        by_id = {c["id"]: c for c in cases}
+        self.assertEqual(
+            seen_refresh_calls,
+            [
+                (by_id[43]["title"], by_id[43]["refresh_previous_prompt"]),
+                (by_id[43]["title"], by_id[43]["refresh_previous_prompt"]),
+                (by_id[53]["title"], by_id[53]["refresh_previous_prompt"]),
+                (by_id[53]["title"], by_id[53]["refresh_previous_prompt"]),
+            ],
+        )
+        self.assertEqual(
+            seen_duel_calls,
+            [
+                (by_id[43]["title"], None),
+                (by_id[43]["title"], None),
+                (by_id[53]["title"], None),
+                (by_id[53]["title"], None),
+            ],
+        )
+
+        for row in evaluation["results"]:
+            self.assertTrue(row["legacy"]["check"]["passed"])
+            self.assertTrue(row["current"]["check"]["passed"])
+        for extra in evaluation["extra"]:
+            if extra["kind"] in ("refresh", "duel"):
+                self.assertTrue(extra["legacy"]["check"]["passed"])
+                self.assertTrue(extra["current"]["check"]["passed"])
+
+        multi_items = {e["case"]["id"]: e for e in evaluation["extra"] if e["kind"] == "multi_run"}
+        self.assertEqual(multi_items[34]["variation"]["rotation_status"], "varied")
+        self.assertGreaterEqual(multi_items[34]["variation"]["unique_revealed_sets"], 2)
+        self.assertEqual(multi_items[10]["variation"]["rotation_status"], "varied")
+        self.assertIn("Scenario Checks (Refresh / Duel / Multi-Run)", report)
+        self.assertIn("Rotation status:** `varied`", report)
+        self.assertIn("Duel · ID 43", report)
+
+    def test_evaluator_handles_malformed_cards_and_live_missing_key_exit_nonzero(self):
+        from scripts import eval_card_prompts
+
+        cases = [
+            c
+            for c in eval_card_prompts.load_benchmark()["cases"]
+            if c["id"] in (1, 2)
+        ]
+        malformed_entry = {
+            "card": {"prompt": "Missing answers ___", "explanation": 123},
+            "error": None,
+            "elapsed_s": 0.01,
+            "check": eval_card_prompts.check_card(
+                cases[0], {"prompt": "Missing answers ___", "explanation": 123}
+            ),
+        }
+        self.assertFalse(malformed_entry["check"]["passed"])
+        rendered = eval_card_prompts._fmt_card(malformed_entry)
+        self.assertIn("invalid_answers", rendered)
+        self.assertIn("`None`", rendered)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "live-no-key.md"
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with (
+                patch.dict(
+                    os.environ,
+                    {"CARD_MODEL_KEY": "", "MINIMAX_API_KEY": ""},
+                    clear=False,
+                ),
+                patch("scripts.eval_card_prompts.load_dotenv"),
+                redirect_stdout(out_buf),
+                redirect_stderr(err_buf),
+            ):
+                rc = eval_card_prompts.main(
+                    ["--mode", "live", "--limit", "2", "--output", str(out_path)]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("err=2", out_buf.getvalue())
+            self.assertIn("usable live comparison pairs", err_buf.getvalue())
+            report = out_path.read_text(encoding="utf-8")
+            self.assertIn("Provider / Generation Errors | 2 | 2", report)
+            self.assertIn("ERROR (`The card model key is missing.`)", report)
+
+            for empty_args in (["--ids", "99999"], ["--limit", "0"]):
+                err_empty = io.StringIO()
+                empty_out = Path(tmp) / "empty-live.md"
+                with (
+                    patch("arena.ai.request_json") as mock_req,
+                    redirect_stderr(err_empty),
+                ):
+                    rc_empty = eval_card_prompts.main(
+                        ["--mode", "live", *empty_args, "--output", str(empty_out)]
+                    )
+                self.assertEqual(rc_empty, 1)
+                self.assertIn("no benchmark cases matched", err_empty.getvalue())
+                mock_req.assert_not_called()
+                self.assertFalse(empty_out.exists())
+
+    def test_export_sqlite_handles_hash_filename_and_protects_source_file(self):
+        from scripts import eval_card_prompts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "sample#1.sqlite3"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE arena_collection (id INTEGER PRIMARY KEY, name TEXT);
+                CREATE TABLE arena_item (
+                    id INTEGER PRIMARY KEY, collection_id INTEGER, kind TEXT,
+                    title TEXT, text TEXT, archived INTEGER
+                );
+                CREATE TABLE arena_card (
+                    id INTEGER PRIMARY KEY, item_id INTEGER, active INTEGER, content TEXT
+                );
+                INSERT INTO arena_collection VALUES (1, 'Geo');
+                INSERT INTO arena_item VALUES (1, 1, 'knowledge', 'Capital', 'Canberra', 0);
+                INSERT INTO arena_item VALUES (2, 1, 'knowledge', 'Old', 'Archived', 1);
+                INSERT INTO arena_item VALUES (3, 1, 'passage', 'Poem', 'Line 1', 0);
+                INSERT INTO arena_card VALUES (10, 1, 1, '{"prompt":"___","answers":["Canberra"],"explanation":"ok"}');
+                """
+            )
+            conn.close()
+            original_bytes = db_path.read_bytes()
+
+            with patch(
+                "scripts.eval_card_prompts.sqlite3.connect", wraps=sqlite3.connect
+            ) as mock_connect:
+                rows = eval_card_prompts.export_sqlite_items(db_path)
+
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["id"], 1)
+            self.assertEqual(rows[0]["baseline_card"]["answers"], ["Canberra"])
+            called_uri = mock_connect.call_args[0][0]
+            self.assertTrue(called_uri.startswith("file:///"))
+            self.assertIn("sample%231.sqlite3?mode=ro", called_uri)
+            self.assertTrue(mock_connect.call_args.kwargs.get("uri"))
+
+            alias_path = Path(tmp) / "alias.sqlite3"
+            alias_path.symlink_to(db_path)
+            for same_output in (db_path, alias_path):
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    rc = eval_card_prompts.main(
+                        [
+                            "--export-sqlite",
+                            str(db_path),
+                            "--output",
+                            str(same_output),
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertIn("Refusing to overwrite", err_buf.getvalue())
+                self.assertEqual(db_path.read_bytes(), original_bytes)
+
+            exported_json = Path(tmp) / "exported.json"
+            self.assertEqual(
+                eval_card_prompts.main(
+                    ["--export-sqlite", str(db_path), "--output", str(exported_json)]
+                ),
+                0,
+            )
+            self.assertEqual(
+                json.loads(exported_json.read_text(encoding="utf-8"))["items"][0]["id"],
+                1,
+            )
