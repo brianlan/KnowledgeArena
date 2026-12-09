@@ -318,6 +318,36 @@ class ArenaTests(TestCase):
             ai.judge("knowledge", CONTENT, b"example")
 
     @patch("arena.ai.request_json")
+    def test_judge_prompt_accepts_homophones_for_knowledge_and_passage(self, mock):
+        mock.return_value = {"units": ["complete", "complete"]}
+        self.assertEqual(ai.judge("knowledge", CONTENT, b"wav-k"), ["complete", "complete"])
+        role, messages = mock.call_args.args
+        self.assertEqual(role, "voice")
+        knowledge_system = messages[0]["content"]
+        self.assertIn("acoustically indistinguishable homophones", knowledge_system)
+        self.assertIn("even when a specific term is tested", knowledge_system)
+        self.assertIn("different-sounding wrong terms as incorrect", knowledge_system)
+        self.assertIn(
+            "Accept equivalent meanings in any language unless a specific term or language is tested",
+            knowledge_system,
+        )
+        self.assertIn("unordered interchangeable list members", knowledge_system)
+        self.assertIn("A missing or silent answer is incorrect", knowledge_system)
+        self.assertNotIn("Require the original words in order", knowledge_system)
+
+        passage_card = {
+            "prompt": "两岸猿声啼不住，\n___。",
+            "answers": ["轻舟已过万重山"],
+            "explanation": "出自李白《早发白帝城》。",
+        }
+        mock.return_value = {"units": ["complete"]}
+        self.assertEqual(ai.judge("passage", passage_card, b"wav-p"), ["complete"])
+        passage_system = mock.call_args.args[1][0]["content"]
+        self.assertIn("Require the original words in order", passage_system)
+        self.assertIn("accept acoustically indistinguishable homophones", passage_system)
+        self.assertNotIn("Accept equivalent meanings", passage_system)
+
+    @patch("arena.ai.request_json")
     def test_knowledge_validation_blank_limit_and_planning_field_stripping(self, mock):
         source = {
             "type": "knowledge",
