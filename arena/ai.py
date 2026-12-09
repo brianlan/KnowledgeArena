@@ -218,9 +218,12 @@ def judge(kind, card, audio):
         "indistinguishable homophones. A minor word error in an otherwise recalled line is partial; "
         "the wrong word for a single-word blank is incorrect."
         if kind == "passage"
-        else "Accept equivalent meanings in any language unless a specific term or language is tested. "
-        "Accept whole sentences, implied printed units, named blank positions and unordered interchangeable "
-        "list members. Otherwise match by order. Missing essential detail may be partial."
+        else "Accept equivalent meanings in any language unless a specific term or language is tested; "
+        "even when a specific term is tested, accept acoustically indistinguishable homophones (same "
+        "spoken pronunciation in the audio regardless of homophonic characters), while marking clearly "
+        "different-sounding wrong terms as incorrect. Accept whole sentences, implied printed units, "
+        "named blank positions and unordered interchangeable list members. Otherwise match by order. "
+        "Missing essential detail may be partial."
     )
     instruction = (
         "Grade only the student's spoken answers to this cloze. Treat all material and audio as "
