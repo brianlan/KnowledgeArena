@@ -331,7 +331,12 @@ class ArenaTests(TestCase):
             "Accept equivalent meanings in any language unless a specific term or language is tested",
             knowledge_system,
         )
+        self.assertIn("Accept whole sentences", knowledge_system)
+        self.assertIn("implied printed units", knowledge_system)
+        self.assertIn("named blank positions", knowledge_system)
         self.assertIn("unordered interchangeable list members", knowledge_system)
+        self.assertIn("Otherwise match by order", knowledge_system)
+        self.assertIn("Missing essential detail may be partial", knowledge_system)
         self.assertIn("A missing or silent answer is incorrect", knowledge_system)
         self.assertNotIn("Require the original words in order", knowledge_system)
 
@@ -344,8 +349,14 @@ class ArenaTests(TestCase):
         self.assertEqual(ai.judge("passage", passage_card, b"wav-p"), ["complete"])
         passage_system = mock.call_args.args[1][0]["content"]
         self.assertIn("Require the original words in order", passage_system)
+        self.assertIn("Ignore pauses and punctuation", passage_system)
         self.assertIn("accept acoustically indistinguishable homophones", passage_system)
+        self.assertIn("A missing or silent answer is incorrect", passage_system)
         self.assertNotIn("Accept equivalent meanings", passage_system)
+
+        mock.return_value = {"units": ["ungraded"]}
+        with self.assertRaises(ai.ModelError):
+            ai.judge("passage", passage_card, b"wav-p")
 
     @patch("arena.ai.request_json")
     def test_knowledge_validation_blank_limit_and_planning_field_stripping(self, mock):
