@@ -2,6 +2,14 @@
 
 面向电脑和手机浏览器的语音学习与双人抢答应用。顶部可随时切换简体中文或 English，默认简体中文。登录后语言偏好随账号同步，学习材料、题目、答案和解释使用原文语言。管理员组织知识集并导入材料，学生通过填空、口答和间隔复习学习，也可以参加邀请赛和匹配赛。[首版规则](docs/v1-rules.md) · [Stitch 设计稿](.stitch/designs/training-room.png)
 
+## 核心功能
+
+- **双语界面与共享题库**：全站支持简体中文与 English 即时切换（未登录保留在浏览器 Cookie，登录后随账号同步）；学习条目分为知识点（`knowledge`）和诗词／节选（`passage`），题干、答案与解释保持材料原语言。
+- **FSRS 间隔复习自学**：可选单轮题量（1 至 100 题，默认 20 题），按到期优先抽取，不足时从未学条目中随机补足并打乱顺序；卡片正面仅展示知识集、类型与题干（隐藏条目标题防止泄题），背面揭晓各空答案、解释与条目标题；支持 **跳过（Skip）**、**忘记了（Forgot）**、**语音作答（Speak）** 以及录音中随时取消重录。
+- **双人实时语音抢答 PK**：支持定向邀请与共享知识集交集随机匹配；开赛时临时独立生成对战题目（不参照当前自学卡）；知识点出题聚焦小学五年级至初一核心考点，单概念严格 1 空、成组考点最多 3 空，示例仅作辅助理解不入题；每题限时 30 秒，支持提交前取消重录、掉线重连与后台超时结算。
+- **语音判题与半对罚时机制**：语音判题支持声学同音字词容错并拦截明显错误词汇；知识点对战启用软判题（捕获核心含义但仅略去次要细节的空判为 `partial`，整题含至少一空 `partial` 且无 `incorrect` 时记为半对并加罚 3 秒），先手半对时本轮保留最多 3 秒（不超过 30 秒截止）的反超窗口；诗词／节选对战仍须全部空完整正确才得分。
+- **个人统计与排行**：训练室首页展示今日待复习数、近 7 天练习量、口答正确率与累计奖牌；排行榜按学生累计奖牌数降序排列。
+
 ## 启动
 
 需要 Docker 与支持可选 `env_file` 的 Compose。首次部署时，复制环境配置并填入两个模型密钥。已导出的同名环境变量也可供 Compose 使用。
@@ -12,9 +20,9 @@ docker compose up --build -d
 docker compose exec web python manage.py createsuperuser
 ```
 
-电脑打开 [本机应用](http://localhost:8765)。登录管理员账号后，在 **管理（Manage）** 创建学生和知识集、导入材料。在 **管理条目与出题任务（Manage items & jobs）** 可以查看出题状态、预览卡片、重生成、修改或归档条目。修改账号密码可运行 `docker compose exec web python manage.py changepassword USERNAME`。
+电脑打开 [本机应用](http://localhost:8765)。登录管理员账号后，在 **管理（Manage）** 创建学生和知识集、导入材料。在 **管理条目与出题任务（Manage items & jobs）** 可以查看出题状态、预览卡片、重生成、修改或归档条目。修改账号密码可运行 `docker compose exec web python manage.py changepassword USERNAME`。如果修改了 `.env` 中的 API 密钥或其他环境变量，执行 `docker compose up -d` 即可重建受影响容器并保留现有数据卷。
 
-程序由 Django Web 进程和独立出题 worker 组成，数据保存在命名卷 `arena_data`。SQLite 事务把入队和导入作为一次写入；worker 在事务外调用模型，并校验任务版本后发布卡片。适用于首版单机、小规模使用。Web 与 worker 应共用同一个本地数据卷。
+程序由 Django Web 进程和独立出题 worker 组成，数据保存在命名卷 `arena_data`。SQLite 事务把入队和导入作为一次写入；worker（默认 3 个工作线程）在事务外调用模型，并校验任务版本后发布卡片，同时负责推进已超时的对战房间。适用于首版单机、小规模使用。Web 与 worker 应共用同一个本地数据卷。
 
 ## 手机与局域网 HTTPS
 
@@ -38,9 +46,9 @@ docker compose exec web python manage.py createsuperuser
 
 ## 管理员批量导入
 
-网页支持逐行粘贴知识点、保留原始换行的诗词／节选，以及 UTF-8 CSV。CSV 列为 `type,text,title,collection`，其中 `title` 可空，`collection` 缺省时使用网页当前选中的知识集 ID。多行字段需用双引号包围。导入上限为每批 1,000 条。重复文本在同一知识集内跳过；格式错误会给出行号，整批回滚。
+网页支持逐行粘贴知识点、保留原始换行的诗词／节选，以及 UTF-8 CSV。CSV 列为 `type,text,title,collection`，其中 `title` 可空（去除首尾空白后最多 240 字符），`collection` 缺省时使用网页当前选中的知识集 ID；CSV 文件上限 4 MB，多行字段需用双引号包围。每次导入上限为 1,000 条（请求体上限 9 MiB）。重复正文在同一知识集内跳过（`knowledge` 去除首尾空白、`passage` 保留首尾空白与换行）；格式错误会给出行号，整批回滚。
 
-脚本使用 `POST /api/v1/items/import`。管理员在服务器 `.env` 配置一个高熵 `ARENA_IMPORT_TOKEN`，重新创建 Web 容器后生效。令牌仅用于写入导入接口。知识集 ID 可从管理员登录后的 `GET /api/library` 响应中查看。以下示例假定知识集 ID 为 1，调用者已导出同一枚令牌。
+脚本使用 `POST /api/v1/items/import`。管理员在服务器 `.env` 配置一个高熵 `ARENA_IMPORT_TOKEN`，重新创建 Web 容器后生效。令牌仅用于写入导入接口。知识集 ID 可在管理员登录后访问 `GET /api/library` 从响应的 `collections` 数组中查看。以下示例假定知识集 ID 为 1，调用者已导出同一枚令牌：
 
 ```sh
 curl -fsS http://localhost:8765/api/v1/items/import \
@@ -57,7 +65,7 @@ curl -fsS http://localhost:8765/api/v1/items/import \
 JSON
 ```
 
-响应为 `{"added": 2, "skipped": 0}`。每行也可单独指定 `collection`。成功入队后 worker 自动生成卡片，模型出错会重试，连续三次失败后可在管理页重新生成。刷新成功时才替换旧卡。
+响应为 `{"added": 2, "skipped": 0}`。每行也可单独指定 `collection`。成功入队后 worker 自动生成卡片，模型出错会重试，连续三次失败后可在管理页重新生成。刷新成功时才替换旧卡，保留个人复习进度。
 
 ### 批量刷新学习卡
 
@@ -77,16 +85,32 @@ docker compose exec web python manage.py refresh_cards --all
 
 预览时请使用与正式执行相同的筛选参数；`--all` 批量刷新建议在无学生对战时执行（复习出题与 PK 题目共用后台 3 个 worker 线程并按入队顺序处理，大批量任务可能延后新开对局出题，但现有学习卡仍可正常复习）。
 
-## 模型与录音
+## 模型、录音与提示词评测
 
 | 用途 | 默认模型 | 密钥 | 可覆盖配置 |
 | --- | --- | --- | --- |
 | 自学与 PK 出题 | MiniMax-M3.1-Flash | MINIMAX_API_KEY | CARD_MODEL_URL、CARD_MODEL、CARD_MODEL_KEY、CARD_REASONING_EFFORT |
 | 语音判题 | stepaudio-3-chat-preview | STEPFUN_API_KEY | VOICE_MODEL_URL、VOICE_MODEL、VOICE_MODEL_KEY |
 
-模型配置使用上述提供商兼容的 Chat Completions 接口。未显式设置 `CARD_REASONING_EFFORT` 时，使用 MiniMax 出题模型会默认发送 `reasoning_effort=max`，切换为其他提供商或将其设为空字符串时会省略该字段。语音适配器发送单声道 PCM WAV，只在内存中处理录音，保存逐空结果和评级。配置 `MODEL_PROXY` 可为模型请求指定 HTTP 代理；容器内的代理地址须能从容器访问。
+模型配置使用上述提供商兼容的 Chat Completions 接口。未显式设置 `CARD_REASONING_EFFORT` 时，使用 MiniMax 出题模型会默认发送 `reasoning_effort=max`，切换为其他提供商或将其设为空字符串时会省略该字段。语音适配器发送单声道 PCM WAV，只在内存中处理录音，保存逐空结果和评级。配置 `MODEL_PROXY` 可为模型请求指定 HTTP 代理；容器内的代理地址须能从容器访问。另有 `QUICK_SECONDS`（默认 10 秒）、`EXTRA_BLANK_SECONDS`（默认 5 秒）和 `ARENA_TIME_ZONE`（默认 `Asia/Shanghai`）可在 `.env` 中配置。
 
-PK 的 Stop & submit 会结束采样，将录音的 SHA-256 摘要发送给服务器登记停录时刻，再上传录音。服务器校验内容与摘要一致，并按计入知识点半对 +3 秒罚时后的等效时刻结算（详见[首版规则](docs/v1-rules.md#对战)）。每题最多一分。先手判题尚未返回或处于半对反超窗口时，本轮会等待。刷新比赛页可重连到当前回合；后台 worker 也会推进已超时的对局。
+PK 的 Stop & submit 会结束采样，将录音的 SHA-256 摘要发送给服务器登记停录时刻，再上传录音。服务器校验内容与摘要一致，并按计入知识点半对 `+3 秒` 罚时后的等效时刻结算（详见[首版规则](docs/v1-rules.md#对战)）。每题最多一分。先手判题尚未返回或处于半对反超窗口时，本轮会等待。刷新比赛页可重连到当前回合；后台 worker 也会推进已超时的对局。
+
+### 知识点出题基准评测
+
+仓库内置知识点出题基准集 `benchmarks/knowledge_cards.json` 与评测脚本 `scripts/eval_card_prompts.py`，用于离线校验或在线对比新旧出题提示词：
+
+```sh
+PY=/home/rlan/anaconda3/envs/mykik_py311/bin/python
+# 离线校验基准样例的合规性与多样性
+"$PY" scripts/eval_card_prompts.py --mode offline
+
+# 在线对比少量样例的真实模型出题效果
+"$PY" scripts/eval_card_prompts.py --mode live --runs 1 --limit 3
+
+# 从 SQLite 数据文件只读导出在用 knowledge 条目用于整理基准集
+"$PY" scripts/eval_card_prompts.py --export-sqlite .data/arena.sqlite3 --output .data/exported-items.json
+```
 
 ## 数据迁移
 
@@ -125,8 +149,10 @@ PY=/home/rlan/anaconda3/envs/mykik_py311/bin/python
 ```sh
 "$PY" manage.py test
 "$PY" manage.py makemigrations --check --dry-run
+ruff check .
+git diff --check
 ```
 
-如已安装 Python Playwright，可运行 `ARENA_TEST_BROWSER=/path/to/chrome "$PY" manage.py test`，在 Chromium 的电脑和手机视口验证语言切换、表单草稿、录音和双人对战。
+如已安装 Python Playwright，可运行 `ARENA_TEST_BROWSER=/path/to/chrome "$PY" manage.py test`，在 Chromium 的电脑和手机视口验证语言切换、表单草稿、自学防泄题卡片正反面、录音取消重录以及带软判题 `+3s` 罚时的双人对战流程。
 
-回归测试覆盖语言偏好、访问权限、幂等导入、卡片换版、FSRS、语音判题故障、匹配交集、提交顺序、奖牌和断线结算。测试使用独立数据库及模拟模型，无需模型额度。
+回归测试覆盖语言偏好、访问权限、幂等导入、批量刷新与换版、可配置抽题与 FSRS、同音字词判题、语音判题故障、匹配交集、半对罚时与结算路径、奖牌以及断线／超时结算；测试使用独立数据库及模拟模型，无需模型额度。
