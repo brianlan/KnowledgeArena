@@ -164,12 +164,9 @@ export async function room(root, id, signal) {
     if (!mine && !other) return '';
     let note;
     if (!d.point) {
-      note =
-        mine && other
-          ? 'Both answers were graded partial (+3s penalty).'
-          : mine
-            ? 'Your answer was graded partial (+3s penalty).'
-            : "Opponent's answer was graded partial (+3s penalty).";
+      note = mine
+        ? 'Your answer was graded partial (+3s penalty).'
+        : "Opponent's answer was graded partial (+3s penalty).";
     } else if (d.point === state.user.id) {
       note =
         mine && other

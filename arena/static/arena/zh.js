@@ -185,7 +185,6 @@ export const zh = {
   'No point this round': '本题双方均未得分',
   'You won this point': '你拿下了这一分',
   '{name} won this point': '{name} 获得本题的分数',
-  'Both answers were graded partial (+3s penalty).': '双方回答均为半对（各加罚 3 秒）。',
   'Your answer was graded partial (+3s penalty).': '你的回答为半对（+3 秒罚时）。',
   "Opponent's answer was graded partial (+3s penalty).": '对手回答为半对（+3 秒罚时）。',
   'Both answers were graded partial (+3s penalty), and you won the round.':

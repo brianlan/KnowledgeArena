@@ -330,7 +330,7 @@ def room_data(duel, user):
             other_sub = turn.submissions.exclude(user=user).first()
             data["opponent_status"] = other_sub.status if other_sub else None
             winner_sub = (
-                turn.submissions.filter(user_id=turn.winner_id).first()
+                (sub if turn.winner_id == user.id else other_sub)
                 if turn.winner_id
                 else None
             )
