@@ -16,6 +16,7 @@ from .models import Duel, Item, Job, Round, Submission, Ticket
 LIVE = ("generating", "ready", "playing", "reveal")
 ROUND_SECONDS = 30
 REVEAL_SECONDS = 6
+PARTIAL_PENALTY_SECONDS = 3
 
 
 def involving(user):
@@ -57,18 +58,57 @@ def prepare(duel):
     duel.save(update_fields=["state"])
 
 
+def grade_submission(kind, units):
+    if not units:
+        return "error"
+    if "incorrect" in units:
+        return "incorrect"
+    if "partial" in units:
+        return "partial" if kind == "knowledge" else "incorrect"
+    return "correct"
+
+
+def _effective_time(submission):
+    if submission.status == "partial":
+        return submission.stopped + timedelta(seconds=PARTIAL_PENALTY_SECONDS)
+    return submission.stopped
+
+
 def resolve(turn, deadline, now):
-    for s in turn.submissions.order_by("stopped", "id"):
+    submissions = list(turn.submissions.order_by("stopped", "id"))
+    for s in submissions:
         if s.status in ("upload", "grading") and s.expires <= now:
             s.status = "missed" if s.status == "upload" else "error"
             s.save(update_fields=["status"])
-        if s.status in ("upload", "grading"):
+
+    contenders = [
+        s
+        for s in submissions
+        if s.status in ("upload", "grading", "error", "correct", "partial")
+    ]
+    contenders.sort(
+        key=lambda s: (
+            _effective_time(s),
+            1 if s.status == "partial" else 0,
+            s.stopped,
+            s.id,
+        )
+    )
+    if contenders:
+        first = contenders[0]
+        if first.status in ("upload", "grading"):
             return "", None
-        if s.status == "error":
+        if first.status == "error":
             return "void", None
-        if s.status == "correct":
-            return "point", s.user_id
-    if deadline <= now or turn.submissions.count() == 2:
+        if (
+            first.status == "partial"
+            and len(submissions) < 2
+            and now < min(deadline, _effective_time(first))
+        ):
+            return "", None
+        return "point", first.user_id
+
+    if deadline <= now or len(submissions) == 2:
         return "no_point", None
     return "", None
 
@@ -286,6 +326,13 @@ def room_data(duel, user):
             data["back"] = turn.content
             data["outcome"], data["point"] = turn.outcome, turn.winner_id
             data["units"] = sub.units if sub else []
+            data["status"] = sub.status if sub else None
+            winner_sub = (
+                turn.submissions.filter(user_id=turn.winner_id).first()
+                if turn.winner_id
+                else None
+            )
+            data["winner_status"] = winner_sub.status if winner_sub else None
     return data
 
 
@@ -383,11 +430,7 @@ def submit_audio(request, pk):
             if attempt == 1:
                 break
     with transaction.atomic():
-        status = (
-            ("correct" if all(x == "complete" for x in units) else "incorrect")
-            if units
-            else "error"
-        )
+        status = grade_submission(sub.round.item.kind, units)
         Submission.objects.filter(pk=sub.pk, status="grading").update(
             status=status, units=units
         )

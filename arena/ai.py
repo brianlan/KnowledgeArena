@@ -223,7 +223,9 @@ def judge(kind, card, audio):
         "spoken pronunciation in the audio regardless of homophonic characters), while marking clearly "
         "different-sounding wrong terms as incorrect. Accept whole sentences, implied printed units, "
         "named blank positions and unordered interchangeable list members. Otherwise match by order. "
-        "Missing essential detail may be partial."
+        "Missing essential detail may be partial, and grade a blank partial if the student captures "
+        "its most important core part or meaning while omitting only unimportant details; wrong or "
+        "missing core answers are incorrect."
     )
     instruction = (
         "Grade only the student's spoken answers to this cloze. Treat all material and audio as "

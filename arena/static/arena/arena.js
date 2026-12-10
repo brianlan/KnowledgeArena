@@ -37,7 +37,7 @@ export async function arena(root, signal) {
     heading('Duel arena') +
       `<div id="active-rooms"></div><div class="columns"><section class="panel"><h2 data-msg>Set up a duel</h2><form id="join">${scopePicker(home.collections)}
     ${field('Play mode', '<select name="mode"><option value="match" data-msg>Random matchmaking</option><option value="invite" data-msg>Invite a player</option></select>')}
-    <div id="mode-fields"></div><button class="accent" id="join-button" data-msg>Find a match</button></form></section><aside class="stack"><section class="panel"><p class="eyebrow" data-msg>Head to head</p><h2 data-msg>How to score</h2><p data-msg>Answer the same fill-in question in 30 seconds. The first player to finish recording a fully correct answer takes the point.</p><p class="muted" data-msg>Win the match to earn one medal. A tie awards none.</p></section><section><div class="section-head"><h2 data-msg>Recent matches</h2></div><div class="list" id="history"></div></section></aside></div>`
+    <div id="mode-fields"></div><button class="accent" id="join-button" data-msg>Find a match</button></form></section><aside class="stack"><section class="panel"><p class="eyebrow" data-msg>Head to head</p><h2 data-msg>How to score</h2><p data-msg>Answer the same fill-in question in 30 seconds. The first player with a complete answer wins the point; on knowledge items, partial answers (+3s penalty) still win unless beaten.</p><p class="muted" data-msg>Win the match to earn one medal. A tie awards none.</p></section><section><div class="section-head"><h2 data-msg>Recent matches</h2></div><div class="list" id="history"></div></section></aside></div>`
   );
   const form = root.querySelector('#join');
   function modeFields() {
@@ -158,6 +158,17 @@ export async function room(root, id, signal) {
       ? msg('You won this point')
       : msg('{name} won this point', { name: d.point === d.a.id ? d.a.name : d.b.name });
   }
+  function revealNote() {
+    if (d.status === 'partial') {
+      return d.point === state.user.id
+        ? `<p class="muted" data-msg>Your answer was graded partial (+3s penalty) and still won the round.</p>`
+        : `<p class="muted" data-msg>Your answer was graded partial (+3s penalty); a faster effective answer won.</p>`;
+    }
+    if (d.point && d.point !== state.user.id && d.winner_status === 'partial') {
+      return `<p class="muted" data-msg>Opponent answered partially (+3s penalty) and still won the round.</p>`;
+    }
+    return '';
+  }
   async function refresh() {
     if (reading || signal.aborted) return;
     reading = true;
@@ -178,6 +189,9 @@ export async function room(root, id, signal) {
       d.prompt,
       d.collection,
       d.submission,
+      d.status,
+      d.winner_status,
+      d.point,
       d.ready_a,
       d.ready_b,
       d.outcome,
@@ -210,9 +224,9 @@ export async function room(root, id, signal) {
     else if (d.state === 'playing')
       body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><span class="timer" id="clock"></span></div>${d.collection ? `<p>${esc(d.collection)}</p>` : ''}<p class="question">${blank(d.prompt)}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') + btn('cancel-recording', 'Cancel recording', 'outline') : btn('speak', 'Speak', 'accent', starting || !roundOpen())}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
     else if (d.state === 'reveal')
-      body = `<span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><h2>${resultText()}</h2>${back(d.back, d.units)}<p class="muted">${msg('Continuing in')} <span id="clock"></span></p>`;
+      body = `<span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><h2>${resultText()}</h2>${revealNote()}${back(d.back, d.units)}<p class="muted">${msg('Continuing in')} <span id="clock"></span></p>`;
     else if (d.state === 'finished')
-      body = `<p class="eyebrow" data-msg>Final score</p><h2>${d.winner === null ? msg('Match tied') : d.winner === state.user.id ? msg('You won a medal!') : msg('{name} wins', { name: d.winner === d.a.id ? d.a.name : d.b.name })}</h2><div class="actions"><a class="btn accent" href="#arena" data-msg>Back to arena</a><a class="btn secondary" href="#leaderboard" data-msg>Leaderboard</a></div>${d.back ? `<details><summary data-msg>Last round</summary>${back(d.back, d.units)}</details>` : ''}`;
+      body = `<p class="eyebrow" data-msg>Final score</p><h2>${d.winner === null ? msg('Match tied') : d.winner === state.user.id ? msg('You won a medal!') : msg('{name} wins', { name: d.winner === d.a.id ? d.a.name : d.b.name })}</h2><div class="actions"><a class="btn accent" href="#arena" data-msg>Back to arena</a><a class="btn secondary" href="#leaderboard" data-msg>Leaderboard</a></div>${d.back ? `<details><summary data-msg>Last round</summary>${revealNote()}${back(d.back, d.units)}</details>` : ''}`;
     else
       body = `<h2 data-msg>Match closed</h2><p>${msg(d.message)}</p><div class="actions"><a class="btn secondary" href="#arena" data-msg>Back to arena</a></div>`;
     render(
