@@ -166,8 +166,8 @@ export const zh = {
   'Find a match': '开始匹配',
   'Head to head': '双人抢答',
   'How to score': '得分规则',
-  'Answer the same fill-in question in 30 seconds. The first player with a complete answer wins the point; on knowledge items, partial answers (+3s penalty) still win unless beaten.':
-    '双方在 30 秒内回答同一道填空题。最先结束录音且全部答对的选手得分；知识点题若答对核心但略去次要细节，判为半对并加罚 3 秒参与抢答比快，无人反超同样得分。',
+  'Answer the same fill-in question in 30 seconds. The earliest adjusted stop time wins the point: partial knowledge answers add a 3s penalty, while passages require a complete answer.':
+    '双方在 30 秒内回答同一道填空题。按计入罚时后的最早停录时间决出这一分：知识点题半对加罚 3 秒，篇目题须全部答对才能得分。',
   'Win the match to earn one medal. A tie awards none.': '胜者获得一枚奖牌，平局时双方均不获奖牌。',
   'Recent matches': '最近的对战',
   Opponent: '对手',
@@ -185,10 +185,19 @@ export const zh = {
   'No point this round': '本题双方均未得分',
   'You won this point': '你拿下了这一分',
   '{name} won this point': '{name} 获得本题的分数',
+  'Both answers were graded partial (+3s penalty).': '双方回答均为半对（各加罚 3 秒）。',
+  'Your answer was graded partial (+3s penalty).': '你的回答为半对（+3 秒罚时）。',
+  "Opponent's answer was graded partial (+3s penalty).": '对手回答为半对（+3 秒罚时）。',
+  'Both answers were graded partial (+3s penalty), and you won the round.':
+    '双方回答均为半对（各加罚 3 秒），你拿下本题。',
   'Your answer was graded partial (+3s penalty) and still won the round.':
     '你的回答为半对（+3 秒罚时），依然拿下本题。',
-  'Your answer was graded partial (+3s penalty); a faster effective answer won.':
-    '你的回答为半对（+3 秒罚时），对手以更早的等效时间拿下本题。',
+  "Opponent's answer was graded partial (+3s penalty); your complete answer took the point.":
+    '对手回答为半对（+3 秒罚时），你凭借完整作答拿下本题。',
+  'Both answers were graded partial (+3s penalty); opponent won the round.':
+    '双方回答均为半对（各加罚 3 秒），对手拿下本题。',
+  'Your answer was graded partial (+3s penalty); opponent won the point.':
+    '你的回答为半对（+3 秒罚时），对手拿下本题。',
   'Opponent answered partially (+3s penalty) and still won the round.':
     '对手回答为半对（+3 秒罚时），依然拿下本题。',
   vs: '对阵',

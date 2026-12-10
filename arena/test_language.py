@@ -1127,10 +1127,14 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
 
         # Verify updated lobby scoring copy in zh-CN and en on narrow 320px viewport.
         second.locator("nav [href='#arena']").click()
-        self.expect(second.locator(".columns")).to_contain_text("半对并加罚 3 秒")
+        self.expect(second.locator(".columns")).to_contain_text(
+            "按计入罚时后的最早停录时间决出这一分：知识点题半对加罚 3 秒，篇目题须全部答对才能得分。"
+        )
         self.assertLessEqual(second.evaluate("document.documentElement.scrollWidth"), 320)
         self.switch(second, "en")
-        self.expect(second.locator(".columns")).to_contain_text("partial answers (+3s penalty)")
+        self.expect(second.locator(".columns")).to_contain_text(
+            "The earliest adjusted stop time wins the point: partial knowledge answers add a 3s penalty, while passages require a complete answer."
+        )
         self.assertLessEqual(second.evaluate("document.documentElement.scrollWidth"), 320)
         self.switch(second, "zh-CN")
 
@@ -1179,19 +1183,39 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             self.expect(second.locator(".answers")).to_be_visible()
             judge_b.assert_called_once()
 
-        self.expect(first.locator(".study-card")).to_contain_text("Study 获得本题的分数")
+        # Both players see headings unchanged plus bilingual partial (+3s) penalty notes.
+        self.expect(first.locator(".study-card h2")).to_have_text("Study 获得本题的分数")
         self.expect(first.locator(".study-card")).to_contain_text(
-            "你的回答为半对（+3 秒罚时），对手以更早的等效时间拿下本题。"
+            "你的回答为半对（+3 秒罚时），对手拿下本题。"
         )
         self.switch(first, "en")
         self.expect(first.locator(".study-card")).to_contain_text(
-            "Your answer was graded partial (+3s penalty); a faster effective answer won."
+            "Your answer was graded partial (+3s penalty); opponent won the point."
         )
         self.expect(second.locator(".study-card h2")).to_have_text("你拿下了这一分")
+        self.expect(second.locator(".study-card")).to_contain_text(
+            "对手回答为半对（+3 秒罚时），你凭借完整作答拿下本题。"
+        )
+        self.switch(second, "en")
+        self.expect(second.locator(".study-card")).to_contain_text(
+            "Opponent's answer was graded partial (+3s penalty); your complete answer took the point."
+        )
+        self.switch(second, "zh-CN")
         self.assertLessEqual(second.evaluate("document.documentElement.scrollWidth"), 320)
 
+        # Reveal transitions to finished and preserves the note in Last round details.
+        writer.submit(
+            lambda: Duel.objects.filter(pk=duel.pk).update(
+                clock=timezone.now() - timedelta(seconds=1)
+            )
+        ).result()
+        self.expect(first.locator(".study-card details summary")).to_have_text("Last round")
+        first.locator(".study-card details summary").click()
+        self.expect(first.locator(".study-card details")).to_contain_text(
+            "Your answer was graded partial (+3s penalty); opponent won the point."
+        )
+
         # Duel 2: first player gets partial and wins when opponent answers incorrect.
-        writer.submit(lambda: Duel.objects.filter(pk=duel.pk).update(state="finished", clock=None)).result()
         duel2 = writer.submit(
             lambda: Duel.objects.create(
                 a=self.admin,
@@ -1249,4 +1273,65 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(second.locator(".study-card")).to_contain_text(
             "Opponent answered partially (+3s penalty) and still won the round."
         )
+        self.assertLessEqual(second.evaluate("document.documentElement.scrollWidth"), 320)
+
+        # Duel 3: void round (partial vs earlier grading error) states penalty without claiming a winner.
+        writer.submit(
+            lambda: Duel.objects.filter(pk=duel2.pk).update(state="finished", clock=None)
+        ).result()
+        duel3 = writer.submit(
+            lambda: Duel.objects.create(
+                a=self.admin,
+                b=self.student,
+                scope=[self.collection.pk],
+                size=1,
+                mode="invite",
+                state="playing",
+                ready_a=True,
+                ready_b=True,
+                clock=timezone.now() - timedelta(seconds=1),
+            )
+        ).result()
+        writer.submit(
+            Round.objects.create,
+            duel=duel3,
+            number=1,
+            item=self.item,
+            content=two_blank_content,
+        ).result()
+        for p in (first, second):
+            p.evaluate("id => location.hash = 'room/' + id", duel3.pk)
+            self.expect(p.locator("#speak")).to_be_visible()
+
+        with patch("arena.ai.judge", return_value=["complete", "partial"]) as judge_a:
+            first.locator("#speak").click()
+            self.expect(first.locator("#finish")).to_be_visible()
+            first.locator("#finish").click()
+            self.expect(first.locator(".badge")).to_have_text("答案已收到，正在等待结果")
+            judge_a.assert_called_once()
+        with patch("arena.ai.judge", side_effect=ai.ModelError("unavailable")) as judge_b:
+            second.locator("#speak").click()
+            self.expect(second.locator("#finish")).to_be_visible()
+            second.locator("#finish").click()
+            self.expect(second.locator(".answers")).to_be_visible()
+            self.assertEqual(judge_b.call_count, 2)
+
+        self.expect(first.locator(".study-card h2")).to_have_text("本题作废 · 判题服务不可用")
+        self.expect(first.locator(".study-card")).to_contain_text("你的回答为半对（+3 秒罚时）。")
+        self.expect(first.locator(".study-card")).not_to_contain_text("拿下")
+        self.switch(first, "en")
+        self.expect(first.locator(".study-card")).to_contain_text(
+            "Your answer was graded partial (+3s penalty)."
+        )
+        self.expect(first.locator(".study-card")).not_to_contain_text("won")
+        self.expect(second.locator(".study-card h2")).to_have_text(
+            "Round void · grading unavailable"
+        )
+        self.expect(second.locator(".study-card")).to_contain_text(
+            "Opponent's answer was graded partial (+3s penalty)."
+        )
+        self.expect(second.locator(".study-card")).not_to_contain_text("won")
+        self.switch(second, "zh-CN")
+        self.expect(second.locator(".study-card")).to_contain_text("对手回答为半对（+3 秒罚时）。")
+        self.expect(second.locator(".study-card")).not_to_contain_text("拿下")
         self.assertLessEqual(second.evaluate("document.documentElement.scrollWidth"), 320)

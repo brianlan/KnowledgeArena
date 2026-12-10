@@ -37,7 +37,7 @@ export async function arena(root, signal) {
     heading('Duel arena') +
       `<div id="active-rooms"></div><div class="columns"><section class="panel"><h2 data-msg>Set up a duel</h2><form id="join">${scopePicker(home.collections)}
     ${field('Play mode', '<select name="mode"><option value="match" data-msg>Random matchmaking</option><option value="invite" data-msg>Invite a player</option></select>')}
-    <div id="mode-fields"></div><button class="accent" id="join-button" data-msg>Find a match</button></form></section><aside class="stack"><section class="panel"><p class="eyebrow" data-msg>Head to head</p><h2 data-msg>How to score</h2><p data-msg>Answer the same fill-in question in 30 seconds. The first player with a complete answer wins the point; on knowledge items, partial answers (+3s penalty) still win unless beaten.</p><p class="muted" data-msg>Win the match to earn one medal. A tie awards none.</p></section><section><div class="section-head"><h2 data-msg>Recent matches</h2></div><div class="list" id="history"></div></section></aside></div>`
+    <div id="mode-fields"></div><button class="accent" id="join-button" data-msg>Find a match</button></form></section><aside class="stack"><section class="panel"><p class="eyebrow" data-msg>Head to head</p><h2 data-msg>How to score</h2><p data-msg>Answer the same fill-in question in 30 seconds. The earliest adjusted stop time wins the point: partial knowledge answers add a 3s penalty, while passages require a complete answer.</p><p class="muted" data-msg>Win the match to earn one medal. A tie awards none.</p></section><section><div class="section-head"><h2 data-msg>Recent matches</h2></div><div class="list" id="history"></div></section></aside></div>`
   );
   const form = root.querySelector('#join');
   function modeFields() {
@@ -159,15 +159,33 @@ export async function room(root, id, signal) {
       : msg('{name} won this point', { name: d.point === d.a.id ? d.a.name : d.b.name });
   }
   function revealNote() {
-    if (d.status === 'partial') {
-      return d.point === state.user.id
-        ? `<p class="muted" data-msg>Your answer was graded partial (+3s penalty) and still won the round.</p>`
-        : `<p class="muted" data-msg>Your answer was graded partial (+3s penalty); a faster effective answer won.</p>`;
+    const mine = d.status === 'partial';
+    const other = d.opponent_status === 'partial';
+    if (!mine && !other) return '';
+    let note;
+    if (!d.point) {
+      note =
+        mine && other
+          ? 'Both answers were graded partial (+3s penalty).'
+          : mine
+            ? 'Your answer was graded partial (+3s penalty).'
+            : "Opponent's answer was graded partial (+3s penalty).";
+    } else if (d.point === state.user.id) {
+      note =
+        mine && other
+          ? 'Both answers were graded partial (+3s penalty), and you won the round.'
+          : mine
+            ? 'Your answer was graded partial (+3s penalty) and still won the round.'
+            : "Opponent's answer was graded partial (+3s penalty); your complete answer took the point.";
+    } else {
+      note =
+        mine && other
+          ? 'Both answers were graded partial (+3s penalty); opponent won the round.'
+          : mine
+            ? 'Your answer was graded partial (+3s penalty); opponent won the point.'
+            : 'Opponent answered partially (+3s penalty) and still won the round.';
     }
-    if (d.point && d.point !== state.user.id && d.winner_status === 'partial') {
-      return `<p class="muted" data-msg>Opponent answered partially (+3s penalty) and still won the round.</p>`;
-    }
-    return '';
+    return `<p class="muted" data-msg>${esc(note)}</p>`;
   }
   async function refresh() {
     if (reading || signal.aborted) return;
@@ -190,6 +208,7 @@ export async function room(root, id, signal) {
       d.collection,
       d.submission,
       d.status,
+      d.opponent_status,
       d.winner_status,
       d.point,
       d.ready_a,

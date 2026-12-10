@@ -865,9 +865,9 @@ class ArenaTests(TestCase):
             r = self.ca.get(f"/api/arena/{pk}").json()
             self.assertEqual(r["point"], winner)
             final = self.settle(pk)
-        self.assertEqual(
-            final["state"], "cancelled" if statuses[0] == "error" else "finished"
-        )
+            self.assertEqual(
+                final["state"], "cancelled" if statuses[0] == "error" else "finished"
+            )
 
     def test_duel_soft_partial_grading_and_three_second_penalty(self):
         # Unit checks on blank aggregation across 1/2/3 blanks for knowledge vs passage.
@@ -927,147 +927,255 @@ class ArenaTests(TestCase):
         self.assertEqual(self.ca.get(f"/api/arena/{pk_poem}").json()["outcome"], "no_point")
         self.settle(pk_poem)
 
-        # 1) Single partial stays playing during the 3s overtake window, then wins via maintain_rooms().
-        pk = self.round()
-        Duel.objects.filter(pk=pk).update(clock=timezone.now() - timedelta(seconds=6))
-        sub_a = post(
-            self.ca,
-            f"arena/{pk}/act",
-            {"number": 1, "action": "stop", "digest": hashlib.sha256(wav_file().read()).hexdigest()},
-        ).json()["submission"]
-        with patch("arena.ai.judge", return_value=["complete", "partial"]):
-            graded = self.ca.post(
-                f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()}
-            ).json()
-        self.assertEqual(Submission.objects.get(pk=sub_a).status, "partial")
-        self.assertEqual(graded["state"], "playing")
-        self.assertEqual(graded["submission"], "partial")
+        digest = hashlib.sha256(wav_file().read()).hexdigest()
+        now_ref = [timezone.now().replace(microsecond=0)]
 
-        Submission.objects.filter(pk=sub_a).update(stopped=timezone.now() - timedelta(seconds=2.9))
-        maintain_rooms()
-        self.assertEqual(Duel.objects.get(pk=pk).state, "playing")
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
 
-        Submission.objects.filter(pk=sub_a).update(stopped=timezone.now() - timedelta(seconds=3.1))
-        maintain_rooms()
-        room_a = self.ca.get(f"/api/arena/{pk}").json()
-        room_b = self.cb.get(f"/api/arena/{pk}").json()
-        self.assertEqual(room_a["state"], "reveal")
-        self.assertEqual((room_a["outcome"], room_a["point"]), ("point", self.a.pk))
-        self.assertEqual((room_a["status"], room_a["winner_status"]), ("partial", "partial"))
-        self.assertEqual((room_b["status"], room_b["winner_status"]), (None, "partial"))
-        self.settle(pk)
+            def open_round():
+                now_ref[0] += timedelta(seconds=10)
+                pk_r = self.round()
+                Duel.objects.filter(pk=pk_r).update(clock=now_ref[0])
+                return pk_r, now_ref[0]
 
-        # 2) Partial at t=5s is overtaken by opponent correct inside 3s penalty window.
-        pk = self.round()
-        sub_a, sub_b = self.submissions(pk)
-        with patch("arena.ai.judge", return_value=["partial", "partial"]):
-            res_partial = self.ca.post(
-                f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()}
-            ).json()
-        self.assertEqual(res_partial["state"], "playing")
-        with patch("arena.ai.judge", return_value=["complete", "complete"]):
-            res_overtake = self.cb.post(
-                f"/api/arena/{pk}/audio", {"submission": sub_b, "audio": wav_file()}
-            ).json()
-        self.assertEqual((res_overtake["state"], res_overtake["point"]), ("reveal", self.b.pk))
-        room_a = self.ca.get(f"/api/arena/{pk}").json()
-        self.assertEqual((room_a["status"], room_a["winner_status"]), ("partial", "correct"))
-        self.settle(pk)
+            def stop_at(client, pk_r, offset_s):
+                base_clock = Duel.objects.get(pk=pk_r).clock
+                now_ref[0] = base_clock + timedelta(seconds=offset_s)
+                return post(
+                    client,
+                    f"arena/{pk_r}/act",
+                    {"number": 1, "action": "stop", "digest": digest},
+                ).json()["submission"]
 
-        # Also verify exact relative timing (partial at t=5s -> 8s eff vs correct at t=6.5s).
-        pk2 = self.round()
-        sub_a2, sub_b2 = self.submissions(pk2)
-        now = timezone.now()
-        Duel.objects.filter(pk=pk2).update(clock=now - timedelta(seconds=7))
-        Submission.objects.filter(pk=sub_a2).update(
-            stopped=now - timedelta(seconds=2), status="partial", units=["partial", "partial"]
-        )
-        Submission.objects.filter(pk=sub_b2).update(
-            stopped=now - timedelta(seconds=0.5), status="correct", units=["complete", "complete"]
-        )
-        res_a = self.ca.get(f"/api/arena/{pk2}").json()
-        self.assertEqual((res_a["state"], res_a["point"]), ("reveal", self.b.pk))
-        self.assertEqual((res_a["status"], res_a["winner_status"]), ("partial", "correct"))
-        self.settle(pk2)
+            # 1) Single partial holds before exact 3s boundary, then settles via maintain_rooms()
+            # (verified in DB before GET) and preserves status fields on reveal and finished.
+            pk, base = open_round()
+            sub_a = stop_at(self.ca, pk, 5)
+            now_ref[0] = base + timedelta(seconds=6)
+            with patch("arena.ai.judge", return_value=["complete", "partial"]):
+                graded = self.ca.post(
+                    f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()}
+                ).json()
+            self.assertEqual(Submission.objects.get(pk=sub_a).status, "partial")
+            self.assertEqual(graded["state"], "playing")
+            self.assertEqual(graded["submission"], "partial")
+            self.assertNotIn("status", graded)
+            self.assertNotIn("opponent_status", graded)
+            self.assertNotIn("winner_status", graded)
 
-        # 3) Partial at t=5s beats slower correct at t=9s (eff 8s < 9s).
-        pk = self.round()
-        sub_a, sub_b = self.submissions(pk)
-        now = timezone.now()
-        Duel.objects.filter(pk=pk).update(clock=now - timedelta(seconds=10))
-        Submission.objects.filter(pk=sub_a).update(stopped=now - timedelta(seconds=5), status="partial")
-        Submission.objects.filter(pk=sub_b).update(stopped=now - timedelta(seconds=1), status="correct")
-        res = self.ca.get(f"/api/arena/{pk}").json()
-        self.assertEqual((res["state"], res["point"], res["winner_status"]), ("reveal", self.a.pk, "partial"))
-        self.settle(pk)
+            now_ref[0] = base + timedelta(seconds=7.9)
+            maintain_rooms()
+            self.assertEqual(Duel.objects.get(pk=pk).state, "playing")
+            self.assertEqual(Round.objects.get(duel_id=pk, number=1).outcome, "")
 
-        # 4) Partial settles immediately when opponent finishes incorrect inside 3s window.
-        pk = self.round()
-        sub_a, sub_b = self.submissions(pk)
-        now = timezone.now()
-        Duel.objects.filter(pk=pk).update(clock=now - timedelta(seconds=7))
-        Submission.objects.filter(pk=sub_a).update(stopped=now - timedelta(seconds=2), status="partial")
-        Submission.objects.filter(pk=sub_b).update(stopped=now - timedelta(seconds=0.5), status="incorrect")
-        res = self.ca.get(f"/api/arena/{pk}").json()
-        self.assertEqual((res["state"], res["point"], res["winner_status"]), ("reveal", self.a.pk, "partial"))
-        self.settle(pk)
+            now_ref[0] = base + timedelta(seconds=8)
+            maintain_rooms()
+            self.assertEqual(Duel.objects.get(pk=pk).state, "reveal")
+            turn = Round.objects.get(duel_id=pk, number=1)
+            self.assertEqual((turn.outcome, turn.winner_id), ("point", self.a.pk))
 
-        # 5) Two partial submissions: earlier stopped wins (eff 8s < 9s).
-        pk = self.round()
-        sub_a, sub_b = self.submissions(pk)
-        now = timezone.now()
-        Duel.objects.filter(pk=pk).update(clock=now - timedelta(seconds=7))
-        Submission.objects.filter(pk=sub_a).update(stopped=now - timedelta(seconds=2), status="partial")
-        Submission.objects.filter(pk=sub_b).update(stopped=now - timedelta(seconds=1), status="partial")
-        res = self.ca.get(f"/api/arena/{pk}").json()
-        self.assertEqual((res["state"], res["point"], res["winner_status"]), ("reveal", self.a.pk, "partial"))
-        self.settle(pk)
-
-        # 6) Exact effective-time tie (partial at 5s -> 8s vs correct at 8s) awards point to correct.
-        pk = self.round()
-        sub_a, sub_b = self.submissions(pk)
-        base = timezone.now() - timedelta(seconds=10)
-        Duel.objects.filter(pk=pk).update(clock=base)
-        Submission.objects.filter(pk=sub_a).update(stopped=base + timedelta(seconds=5), status="partial")
-        Submission.objects.filter(pk=sub_b).update(stopped=base + timedelta(seconds=8), status="correct")
-        res = self.ca.get(f"/api/arena/{pk}").json()
-        self.assertEqual((res["state"], res["point"], res["winner_status"]), ("reveal", self.b.pk, "correct"))
-        self.settle(pk)
-
-        # 7) Near round deadline (partial at 28.5s): stays playing until 30s, settles after deadline.
-        pk = self.round()
-        now = timezone.now()
-        Duel.objects.filter(pk=pk).update(clock=now - timedelta(seconds=29))
-        sub_a = post(
-            self.ca,
-            f"arena/{pk}/act",
-            {"number": 1, "action": "stop", "digest": hashlib.sha256(wav_file().read()).hexdigest()},
-        ).json()["submission"]
-        Submission.objects.filter(pk=sub_a).update(stopped=now - timedelta(seconds=0.5), status="partial")
-        self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["state"], "playing")
-        Duel.objects.filter(pk=pk).update(clock=now - timedelta(seconds=30.1))
-        res = self.ca.get(f"/api/arena/{pk}").json()
-        self.assertEqual((res["state"], res["point"], res["winner_status"]), ("reveal", self.a.pk, "partial"))
-        self.settle(pk)
-
-        # 8) Error before partial effective time voids round; error after partial effective time does not.
-        for err_offset, expected_outcome, expected_point, expected_final in [
-            (6, "void", None, "cancelled"),
-            (9, "point", self.a.pk, "finished"),
-        ]:
-            pk = self.round()
-            sub_a, sub_b = self.submissions(pk)
-            base = timezone.now() - timedelta(seconds=12)
-            Duel.objects.filter(pk=pk).update(clock=base)
-            Submission.objects.filter(pk=sub_a).update(
-                stopped=base + timedelta(seconds=5), status="partial"
+            room_a = self.ca.get(f"/api/arena/{pk}").json()
+            room_b = self.cb.get(f"/api/arena/{pk}").json()
+            self.assertEqual((room_a["state"], room_a["outcome"], room_a["point"]), ("reveal", "point", self.a.pk))
+            self.assertEqual(
+                (room_a["status"], room_a["opponent_status"], room_a["winner_status"]),
+                ("partial", None, "partial"),
             )
-            Submission.objects.filter(pk=sub_b).update(
-                stopped=base + timedelta(seconds=err_offset), status="error"
+            self.assertEqual(
+                (room_b["status"], room_b["opponent_status"], room_b["winner_status"]),
+                (None, "partial", "partial"),
             )
-            res = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual((res["outcome"], res["point"]), (expected_outcome, expected_point))
-            self.assertEqual(self.settle(pk)["state"], expected_final)
+            now_ref[0] = Duel.objects.get(pk=pk).clock
+            maintain_rooms()
+            self.assertEqual(Duel.objects.get(pk=pk).state, "finished")
+            fin_a = self.ca.get(f"/api/arena/{pk}").json()
+            fin_b = self.cb.get(f"/api/arena/{pk}").json()
+            self.assertEqual(
+                (fin_a["state"], fin_a["status"], fin_a["opponent_status"], fin_a["winner_status"]),
+                ("finished", "partial", None, "partial"),
+            )
+            self.assertEqual(
+                (fin_b["state"], fin_b["status"], fin_b["opponent_status"], fin_b["winner_status"]),
+                ("finished", None, "partial", "partial"),
+            )
+
+            # 2) Separate GET path settles an expired 3s window without maintain_rooms().
+            pk, base = open_round()
+            sub_a = stop_at(self.ca, pk, 5)
+            now_ref[0] = base + timedelta(seconds=5.5)
+            with patch("arena.ai.judge", return_value=["complete", "partial"]):
+                self.ca.post(f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()})
+            now_ref[0] = base + timedelta(seconds=8)
+            res_get = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((res_get["state"], res_get["point"]), ("reveal", self.a.pk))
+            self.assertEqual(
+                (res_get["status"], res_get["opponent_status"], res_get["winner_status"]),
+                ("partial", None, "partial"),
+            )
+            now_ref[0] = Duel.objects.get(pk=pk).clock
+            fin_get = self.cb.get(f"/api/arena/{pk}").json()
+            self.assertEqual(
+                (fin_get["state"], fin_get["status"], fin_get["opponent_status"], fin_get["winner_status"]),
+                ("finished", None, "partial", "partial"),
+            )
+
+            # 3) Reverse grading order: 6.5s complete grades BEFORE 5s partial; still stays open
+            # until the earlier stop grades, then B wins cleanly and both players see statuses.
+            pk, base = open_round()
+            sub_a = stop_at(self.ca, pk, 5)
+            sub_b = stop_at(self.cb, pk, 6.5)
+            now_ref[0] = base + timedelta(seconds=7)
+            with patch("arena.ai.judge", return_value=["complete", "complete"]):
+                res_b = self.cb.post(
+                    f"/api/arena/{pk}/audio", {"submission": sub_b, "audio": wav_file()}
+                ).json()
+            self.assertEqual(res_b["state"], "playing")
+            self.assertNotIn("opponent_status", res_b)
+            with patch("arena.ai.judge", return_value=["partial", "partial"]):
+                res_a = self.ca.post(
+                    f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()}
+                ).json()
+            self.assertEqual((res_a["state"], res_a["point"]), ("reveal", self.b.pk))
+            self.assertEqual(
+                (res_a["status"], res_a["opponent_status"], res_a["winner_status"]),
+                ("partial", "correct", "correct"),
+            )
+            rev_b = self.cb.get(f"/api/arena/{pk}").json()
+            self.assertEqual(
+                (rev_b["status"], rev_b["opponent_status"], rev_b["winner_status"]),
+                ("correct", "partial", "correct"),
+            )
+            now_ref[0] = Duel.objects.get(pk=pk).clock
+            fin_a = self.ca.get(f"/api/arena/{pk}").json()
+            fin_b = self.cb.get(f"/api/arena/{pk}").json()
+            self.assertEqual(
+                (fin_a["state"], fin_a["status"], fin_a["opponent_status"], fin_a["winner_status"]),
+                ("finished", "partial", "correct", "correct"),
+            )
+            self.assertEqual(
+                (fin_b["state"], fin_b["status"], fin_b["opponent_status"], fin_b["winner_status"]),
+                ("finished", "correct", "partial", "correct"),
+            )
+
+            # 4) Reverse grading order where 5s partial beats slower 9s complete (9s grades first).
+            pk, base = open_round()
+            sub_a = stop_at(self.ca, pk, 5)
+            sub_b = stop_at(self.cb, pk, 9)
+            now_ref[0] = base + timedelta(seconds=9.5)
+            with patch("arena.ai.judge", return_value=["complete", "complete"]):
+                first_res = self.cb.post(
+                    f"/api/arena/{pk}/audio", {"submission": sub_b, "audio": wav_file()}
+                ).json()
+            self.assertEqual(first_res["state"], "playing")
+            with patch("arena.ai.judge", return_value=["partial", "complete"]):
+                second_res = self.ca.post(
+                    f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()}
+                ).json()
+            self.assertEqual(
+                (second_res["state"], second_res["point"], second_res["status"], second_res["opponent_status"], second_res["winner_status"]),
+                ("reveal", self.a.pk, "partial", "correct", "partial"),
+            )
+            self.settle(pk)
+
+            # 5) Partial settles immediately when opponent finishes incorrect inside 3s window.
+            pk, base = open_round()
+            sub_a = stop_at(self.ca, pk, 5)
+            sub_b = stop_at(self.cb, pk, 6.5)
+            now_ref[0] = base + timedelta(seconds=7)
+            with patch("arena.ai.judge", return_value=["complete", "partial"]):
+                self.ca.post(f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()})
+            with patch("arena.ai.judge", return_value=["complete", "incorrect"]):
+                res = self.cb.post(f"/api/arena/{pk}/audio", {"submission": sub_b, "audio": wav_file()}).json()
+            self.assertEqual(
+                (res["state"], res["point"], res["status"], res["opponent_status"], res["winner_status"]),
+                ("reveal", self.a.pk, "incorrect", "partial", "partial"),
+            )
+            self.settle(pk)
+
+            # 6) Two partial submissions: earlier stopped wins (eff 8s < 9s).
+            pk, base = open_round()
+            sub_a = stop_at(self.ca, pk, 5)
+            sub_b = stop_at(self.cb, pk, 6)
+            now_ref[0] = base + timedelta(seconds=6.5)
+            with patch("arena.ai.judge", return_value=["partial", "partial"]):
+                self.ca.post(f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()})
+                res = self.cb.post(f"/api/arena/{pk}/audio", {"submission": sub_b, "audio": wav_file()}).json()
+            self.assertEqual(
+                (res["state"], res["point"], res["status"], res["opponent_status"], res["winner_status"]),
+                ("reveal", self.a.pk, "partial", "partial", "partial"),
+            )
+            self.settle(pk)
+
+            # 7) Exact effective-time tie (partial at 5s -> 8s vs correct at 8s) awards point to correct.
+            pk, base = open_round()
+            sub_a = stop_at(self.ca, pk, 5)
+            sub_b = stop_at(self.cb, pk, 8)
+            now_ref[0] = base + timedelta(seconds=8.5)
+            with patch("arena.ai.judge", return_value=["partial", "complete"]):
+                self.ca.post(f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()})
+            with patch("arena.ai.judge", return_value=["complete", "complete"]):
+                res = self.cb.post(f"/api/arena/{pk}/audio", {"submission": sub_b, "audio": wav_file()}).json()
+            self.assertEqual(
+                (res["state"], res["point"], res["status"], res["opponent_status"], res["winner_status"]),
+                ("reveal", self.b.pk, "correct", "partial", "correct"),
+            )
+            self.settle(pk)
+
+            # 8) Near round deadline: unopposed 28.5s partial settles at exact 30s deadline via worker.
+            pk, base = open_round()
+            sub_a = stop_at(self.ca, pk, 28.5)
+            now_ref[0] = base + timedelta(seconds=29)
+            with patch("arena.ai.judge", return_value=["partial", "complete"]):
+                self.ca.post(f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()})
+            now_ref[0] = base + timedelta(seconds=29.9)
+            maintain_rooms()
+            self.assertEqual(Duel.objects.get(pk=pk).state, "playing")
+            now_ref[0] = base + timedelta(seconds=30)
+            maintain_rooms()
+            self.assertEqual(Duel.objects.get(pk=pk).state, "reveal")
+            self.assertEqual(Round.objects.get(duel_id=pk, number=1).winner_id, self.a.pk)
+            self.settle(pk)
+
+            # 9) Near round deadline overtake: 28.5s partial overtaken by 29.5s complete even when
+            # B's grading finishes after the 30s round deadline (at t=31s).
+            pk, base = open_round()
+            sub_a = stop_at(self.ca, pk, 28.5)
+            now_ref[0] = base + timedelta(seconds=29)
+            with patch("arena.ai.judge", return_value=["partial", "complete"]):
+                res_a = self.ca.post(f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()}).json()
+            self.assertEqual(res_a["state"], "playing")
+            sub_b = stop_at(self.cb, pk, 29.5)
+            now_ref[0] = base + timedelta(seconds=30.5)
+            maintain_rooms()
+            self.assertEqual(Duel.objects.get(pk=pk).state, "playing")
+            self.assertEqual(Round.objects.get(duel_id=pk, number=1).outcome, "")
+            now_ref[0] = base + timedelta(seconds=31)
+            with patch("arena.ai.judge", return_value=["complete", "complete"]):
+                res_b = self.cb.post(f"/api/arena/{pk}/audio", {"submission": sub_b, "audio": wav_file()}).json()
+            self.assertEqual((res_b["state"], res_b["point"]), ("reveal", self.b.pk))
+            self.assertEqual(
+                (res_b["status"], res_b["opponent_status"], res_b["winner_status"]),
+                ("correct", "partial", "correct"),
+            )
+            self.settle(pk)
+
+            # 10) Error before partial effective time voids round; error after partial effective time does not.
+            for err_offset, expected_outcome, expected_point, expected_final in [
+                (6, "void", None, "cancelled"),
+                (9, "point", self.a.pk, "finished"),
+            ]:
+                pk, base = open_round()
+                sub_a = stop_at(self.ca, pk, 5)
+                sub_b = stop_at(self.cb, pk, err_offset)
+                Submission.objects.filter(pk=sub_a).update(status="partial")
+                Submission.objects.filter(pk=sub_b).update(status="error")
+                res = self.ca.get(f"/api/arena/{pk}").json()
+                self.assertEqual((res["outcome"], res["point"]), (expected_outcome, expected_point))
+                self.assertEqual(
+                    (res["status"], res["opponent_status"], res["winner_status"]),
+                    ("partial", "error", None if expected_point is None else "partial"),
+                )
+                self.assertEqual(self.settle(pk)["state"], expected_final)
 
     def test_matchmaking_intersection_and_no_duplicate_items(self):
         other = Collection.objects.create(name="History")

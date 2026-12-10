@@ -75,7 +75,7 @@ def _effective_time(submission):
 
 
 def resolve(turn, deadline, now):
-    submissions = list(turn.submissions.order_by("stopped", "id"))
+    submissions = list(turn.submissions.all())
     for s in submissions:
         if s.status in ("upload", "grading") and s.expires <= now:
             s.status = "missed" if s.status == "upload" else "error"
@@ -327,6 +327,8 @@ def room_data(duel, user):
             data["outcome"], data["point"] = turn.outcome, turn.winner_id
             data["units"] = sub.units if sub else []
             data["status"] = sub.status if sub else None
+            other_sub = turn.submissions.exclude(user=user).first()
+            data["opponent_status"] = other_sub.status if other_sub else None
             winner_sub = (
                 turn.submissions.filter(user_id=turn.winner_id).first()
                 if turn.winner_id
