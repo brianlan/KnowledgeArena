@@ -112,6 +112,10 @@ export async function practice(root, signal) {
   function syncFeedback() {
     const cardBox = root.querySelector('.study-card');
     if (!cardBox) return;
+    // The selection holds only fresh reasons: drop anything the current
+    // snapshot already marked as sent (e.g. saved while its reply was lost),
+    // so the count, the Submit rule and the payload all use the same set.
+    for (const code of card.reported_reasons ?? []) fbSelected.delete(code);
     cardBox.querySelector('.feedback-panel')?.remove();
     const feedbackBtn = cardBox.querySelector('.ghost-feedback');
     if (!feedbackBtn) return;

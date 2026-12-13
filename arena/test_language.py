@@ -1832,6 +1832,74 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(page.locator(".feedback-panel .chip.sent").nth(1)).to_be_disabled()
         self.expect(page.locator(".feedback-panel .chip:not(.sent)")).to_have_count(1)
 
+    def test_study_sent_chip_is_pruned_from_selection_after_snapshot(self):
+        self.open_browser()
+        page = self.page(self.live_server_url, 390)
+        self.login(page, self.student)
+        self.switch(page, "en")
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+        seen = []
+
+        def drop_reply(route):
+            # Treat the POST as saved server-side (re-inserted below) but lose
+            # its reply, like a network failure after processing.
+            seen.append(json.loads(route.request.post_data or "{}"))
+            route.abort()
+
+        def cleanup_routes():
+            try:
+                page.unroute("**/api/feedback", drop_reply)
+            except Exception:
+                pass
+
+        self.addCleanup(cleanup_routes)
+        page.route("**/api/feedback", drop_reply)
+        # Submit a question reason on the front; its reply never arrives.
+        page.locator(".ghost-feedback").click()
+        panel = page.locator(".feedback-panel")
+        self.expect(panel).to_be_visible()
+        panel.locator(".chip").nth(0).click()
+        panel.locator("[data-feedback-submit]").click()
+        page.wait_for_timeout(200)
+        self.assertEqual(len(seen), 1)
+        self.expect(page.locator("#notice")).to_be_visible()
+        # The server did save it, so the next snapshot knows the reason.
+        writer = ThreadPoolExecutor(max_workers=1)
+
+        def save_report():
+            Feedback.objects.create(
+                user=self.student,
+                item=self.item,
+                scene="study",
+                card=Card.objects.get(item=self.item),
+                reasons=seen[0]["reasons"],
+                snapshot={"scene": "study"},
+            )
+
+        writer.submit(save_report).result()
+        writer.shutdown()
+        # Forgot applies the newer snapshot: the chip is Sent and disabled...
+        page.locator("#forgot").click()
+        self.expect(page.locator("#next")).to_be_visible()
+        self.expect(page.locator(".ghost-feedback")).to_have_text("⚑ Reported (1)")
+        self.expect(page.locator(".feedback-panel .chip.sent")).to_have_count(1)
+        self.expect(page.locator(".feedback-panel .chip.sent").nth(0)).to_be_disabled()
+        # ...but it must no longer count as a selection: Submit shows (0)
+        # and is disabled, so no duplicate POST can be sent.
+        self.expect(page.locator(".feedback-panel")).to_be_visible()
+        self.expect(page.locator("[data-feedback-submit]")).to_be_disabled()
+        self.expect(page.locator("[data-feedback-submit]")).to_have_text("Submit feedback (0)")
+        # Selecting one fresh reason sends only that reason.
+        page.unroute("**/api/feedback", drop_reply)
+        page.locator(".feedback-panel .chip:not(.sent)").nth(0).click()
+        with page.expect_request("**/api/feedback") as captured:
+            page.locator("[data-feedback-submit]").click()
+        payload = json.loads(captured.value.post_data)
+        self.assertEqual(payload["reasons"], ["too_many_blanks"])
+        self.expect(page.locator(".feedback-panel")).to_have_count(0)
+        self.expect(page.locator(".ghost-feedback")).to_have_text("⚑ Reported (2)")
+
     def test_study_mobile_back_trigger_stays_top_right_with_long_title(self):
         long_collection = Collection.objects.create(name="Long titles", tags=["T"])
         long_item = Item.objects.create(
