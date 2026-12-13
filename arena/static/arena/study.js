@@ -101,7 +101,12 @@ export async function practice(root, signal) {
     return Boolean(card.back && card.can_grade_feedback);
   }
   function hasLocalAudio() {
-    return Boolean(lastAudio && lastAudio.id === card.id && lastAudio.position === card.position);
+    return Boolean(
+      lastAudio &&
+        lastAudio.id === card.id &&
+        lastAudio.position === card.position &&
+        lastAudio.reviewId === card.review_id
+    );
   }
   function syncFeedback() {
     const cardBox = root.querySelector('.study-card');
@@ -109,9 +114,12 @@ export async function practice(root, signal) {
     cardBox.querySelector('.feedback-panel')?.remove();
     const feedbackBtn = cardBox.querySelector('.ghost-feedback');
     if (!feedbackBtn) return;
+    feedbackBtn.classList.toggle('reported', (card.reported_reasons?.length ?? 0) > 0);
     feedbackBtn.setAttribute('aria-expanded', String(fbOpen));
-    if (!fbOpen) return;
-    feedbackBtn.insertAdjacentHTML(
+    const eyebrow = cardBox.querySelector('.eyebrow');
+    if (!fbOpen || !eyebrow) return;
+    // The panel sits below the header row so the trigger keeps its corner.
+    eyebrow.insertAdjacentHTML(
       'afterend',
       feedbackPanel({
         showGrading: showGrading(),
@@ -123,15 +131,8 @@ export async function practice(root, signal) {
     );
     localize(cardBox.querySelector('.feedback-panel'));
     bindFeedbackPanel(cardBox.querySelector('.feedback-panel'), {
-      onToggle: (code) => {
-        if (fbSelected.has(code)) fbSelected.delete(code);
-        else fbSelected.add(code);
-        const chip = cardBox.querySelector(`.chip[data-code='${code}']`);
-        chip.setAttribute('aria-pressed', String(fbSelected.has(code)));
-        const submitBtn = cardBox.querySelector('[data-feedback-submit]');
-        setMessage(submitBtn, 'Submit feedback ({n})', { n: fbSelected.size });
-        submitBtn.disabled = !fbSelected.size || fbSubmitting;
-      },
+      selected: fbSelected,
+      submitting: fbSubmitting,
       onSubmit: submitDrawer,
       onCancel: () => {
         fbOpen = false;
@@ -142,13 +143,12 @@ export async function practice(root, signal) {
   }
   async function submitDrawer() {
     if (fbSubmitting || !fbSelected.size) return;
-    const submitBtn = root.querySelector('[data-feedback-submit]');
+    const target = { id: card.id, position: card.position };
     const reasons = [...fbSelected];
     const gradingSelected = reasons.some(
       (code) => FEEDBACK_REASONS.find((r) => r.code === code)?.group === 'grading'
     );
     fbSubmitting = true;
-    if (submitBtn) submitBtn.disabled = true;
     try {
       const result = await submitFeedback({
         scene: 'study',
@@ -157,8 +157,12 @@ export async function practice(root, signal) {
         reasons,
         audio: showGrading() && gradingSelected && hasLocalAudio() ? lastAudio.audio : null
       });
-      card.reported_reasons = result.reported_reasons;
       fbSubmitting = false;
+      // Ignore a response for a card we already advanced past.
+      if (card.id !== target.id || card.position !== target.position || signal.aborted || !root.isConnected) {
+        return;
+      }
+      card.reported_reasons = result.reported_reasons;
       fbOpen = false;
       fbSelected.clear();
       syncFeedback();
@@ -169,8 +173,10 @@ export async function practice(root, signal) {
       notify('Feedback submitted');
     } catch (error) {
       fbSubmitting = false;
-      if (submitBtn) submitBtn.disabled = false;
-      notify(error.message);
+      syncFeedback();
+      if (card.id === target.id && card.position === target.position && !signal.aborted) {
+        notify(error.message);
+      }
     }
   }
   function draw() {
@@ -294,8 +300,14 @@ export async function practice(root, signal) {
       retryAudio = null;
       release();
       sending = false;
-      if (name === 'speak' && voice) {
-        lastAudio = { id: voice.id, position: voice.position, audio: voice.audio };
+      // Retain the WAV only when this upload actually produced the returned review.
+      if (name === 'speak' && voice && card.audio_accepted && card.review_id) {
+        lastAudio = {
+          id: voice.id,
+          position: voice.position,
+          reviewId: card.review_id,
+          audio: voice.audio
+        };
       }
       if (card.position !== previous) {
         lastAudio = null;
@@ -307,8 +319,9 @@ export async function practice(root, signal) {
     } catch (e) {
       sending = false;
       buttons.forEach((b) => {
-        if (!b.dataset.busy) b.disabled = false;
+        if (!b.dataset.busy && !b.closest('.feedback-panel')) b.disabled = false;
       });
+      syncFeedback();
       if (voice) {
         setMessage(
           root.querySelector('#record-state'),

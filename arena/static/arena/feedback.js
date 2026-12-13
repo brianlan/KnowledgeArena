@@ -1,5 +1,5 @@
 import { api } from './core.js';
-import { msg } from './i18n.js';
+import { msg, setMessage } from './i18n.js';
 
 export const FEEDBACK_REASONS = [
   { code: 'trivial_point', group: 'question', label: 'Key point not important' },
@@ -18,7 +18,9 @@ export const FEEDBACK_REASONS = [
 export function feedbackTrigger(count = 0) {
   const label = count ? msg('⚑ Reported ({n})', { n: count }) : msg('⚑ Feedback');
   return (
-    '<button type="button" class="ghost-feedback" aria-haspopup="true" aria-expanded="false">' +
+    '<button type="button" class="ghost-feedback' +
+    (count ? ' reported' : '') +
+    '" aria-haspopup="true" aria-expanded="false">' +
     label +
     '</button>'
   );
@@ -82,13 +84,22 @@ export function feedbackPanel({ showGrading, hasAudio, submitted, selected, subm
   );
 }
 
-// Wire the current panel to host callbacks; chip/cancel/submit handlers call
-// back so the host mutates its own state and re-renders via feedbackPanel().
-export function bindFeedbackPanel(panel, { onToggle, onSubmit, onCancel }) {
+// Wire the current panel to host callbacks. The binder owns the DOM details:
+// chip pressed state, the localized count label and the submit-enabled rule
+// are all derived here from the host-owned `selected` Set.
+export function bindFeedbackPanel(panel, { selected, submitting = false, onSubmit, onCancel }) {
+  const submitBtn = panel.querySelector('[data-feedback-submit]');
+  const refresh = () => {
+    setMessage(submitBtn, 'Submit feedback ({n})', { n: selected.size });
+    submitBtn.disabled = !selected.size || submitting;
+  };
   panel.addEventListener('click', (event) => {
     const chip = event.target.closest('.chip:not(.sent)');
     if (chip) {
-      onToggle(chip.dataset.code);
+      if (selected.has(chip.dataset.code)) selected.delete(chip.dataset.code);
+      else selected.add(chip.dataset.code);
+      chip.setAttribute('aria-pressed', String(selected.has(chip.dataset.code)));
+      refresh();
       return;
     }
     if (event.target.closest('[data-feedback-cancel]')) {

@@ -806,10 +806,11 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
 
         self.addCleanup(lambda: [r.abort() for r in held_skips])
         page.route("**/api/study/act", intercept_study_act)
-        page.locator("#skip").click()
-        deadline = 0
-        while not held_skips and deadline < 50:
-            deadline += 1
+        with page.expect_request("**/api/study/act"):
+            page.locator("#skip").click()
+        # Bounded wait that keeps dispatching Playwright events so the route
+        # handler can receive and hold the skip.
+        page.wait_for_timeout(100)
         self.assertEqual(len(held_skips), 1)
         self.expect(page.locator("#speak")).to_be_disabled()
 
@@ -1416,11 +1417,20 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         trigger.click()
         self.expect(panel.locator(".chip.sent")).to_have_count(2)
         self.expect(panel.locator(".chip.sent").nth(0)).to_be_disabled()
+        # An unsent selection survives a language switch: the chip stays
+        # pressed and the localized submit count keeps its argument.
+        panel.locator(".chip").nth(2).click()
+        self.expect(panel.locator(".chip").nth(2)).to_have_attribute("aria-pressed", "true")
         # Switching language translates the open drawer in place.
         self.switch(page, "zh-CN")
+        self.expect(panel.locator(".chip").nth(2)).to_have_attribute("aria-pressed", "true")
+        self.expect(panel.locator(".chip").nth(2)).to_contain_text("一个空里需要填的内容过多")
+        self.expect(submit).to_have_text("提交反馈 (1)")
         self.expect(panel.locator(".feedback-group-label")).to_have_text("题目问题")
         self.expect(panel.locator(".chip.sent").nth(0)).to_contain_text("✓ 已提交")
         self.expect(trigger).to_have_text("⚑ 已反馈 (2)")
+        panel.locator(".chip").nth(2).click()
+        self.expect(submit).to_have_text("提交反馈 (0)")
         # Speak back: grading chips and the audio-attached notice appear.
         page.locator("#speak").click()
         self.expect(page.locator("#cancel-recording")).to_be_visible()
@@ -1472,4 +1482,202 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(panel.locator(".audio-note")).to_have_count(0)
         self.assertEqual(
             writer.submit(lambda: Feedback.objects.count()).result(), 3
+        )
+
+    def test_study_report_response_after_advance_is_ignored(self):
+        second = Item.objects.create(
+            collection=self.collection, kind="knowledge", text="Second ready item"
+        )
+        Card.objects.create(
+            item=second,
+            content={
+                "prompt": "Say the ___ aloud.",
+                "answers": ["Second"],
+                "explanation": "Second",
+            },
+        )
+        self.open_browser()
+        page = self.page(self.live_server_url, 390)
+        self.login(page, self.student)
+        self.switch(page, "en")
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+        held = []
+
+        def hold_feedback(route):
+            held.append(route)
+
+        def cleanup_routes():
+            for route in held:
+                try:
+                    route.abort()
+                except Exception:
+                    pass
+
+        self.addCleanup(cleanup_routes)
+        page.route("**/api/feedback", hold_feedback)
+        page.locator(".ghost-feedback").click()
+        panel = page.locator(".feedback-panel")
+        self.expect(panel).to_be_visible()
+        panel.locator(".chip").nth(0).click()
+        with page.expect_request("**/api/feedback"):
+            panel.locator("[data-feedback-submit]").click()
+        page.wait_for_timeout(100)
+        self.assertEqual(len(held), 1)
+        # Advance while the report is still in flight.
+        page.locator("#skip").click()
+        self.expect(page.locator(".study-card .question")).to_be_visible()
+        self.expect(page.locator(".feedback-panel")).to_have_count(0)
+        # Release the stale response: it must not touch the new card.
+        held[0].fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"id": 1, "reported_reasons": ["trivial_point"]}),
+        )
+        page.wait_for_timeout(300)
+        self.expect(page.locator(".ghost-feedback")).to_have_text("⚑ Feedback")
+        self.expect(page.locator(".feedback-panel")).to_have_count(0)
+        self.assertFalse(page.locator("#notice").is_visible())
+        # The new card stays fully usable: no sent chips, nothing disabled.
+        page.locator(".ghost-feedback").click()
+        self.expect(page.locator(".feedback-panel .chip")).to_have_count(3)
+        self.assertEqual(
+            page.locator(".feedback-panel .chip").nth(0).get_attribute("aria-pressed"),
+            "false",
+        )
+        self.expect(page.locator("[data-feedback-submit]")).to_be_disabled()
+
+    def test_study_speak_without_audio_acceptance_offers_no_recording(self):
+        second = Item.objects.create(
+            collection=self.collection, kind="knowledge", text="Second ready item"
+        )
+        Card.objects.create(
+            item=second,
+            content={
+                "prompt": "Say the ___ aloud.",
+                "answers": ["Second"],
+                "explanation": "Second",
+            },
+        )
+        self.open_browser()
+        page = self.page(self.live_server_url, 390)
+        self.login(page, self.student)
+        self.switch(page, "en")
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+        page.locator("#speak").click()
+        self.expect(page.locator("#cancel-recording")).to_be_visible()
+        with page.expect_response("**/api/study/act") as graded:
+            with patch("arena.ai.judge", return_value=["complete"]):
+                page.locator("#speak").click()
+        real_back = graded.value.json()
+        self.assertTrue(real_back["audio_accepted"])
+        self.expect(page.locator("#next")).to_be_visible()
+        # A late Speak upload graded elsewhere must fall back to the
+        # no-audio path: reply with the real back but audio_accepted false.
+        page.locator("#next").click()
+        self.expect(page.locator("#speak")).to_be_visible()
+        already_graded = dict(real_back)
+        already_graded["position"] = 1
+        already_graded["audio_accepted"] = False
+        page.route(
+            "**/api/study/act",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(already_graded),
+            ),
+        )
+        page.locator("#speak").click()
+        page.locator("#speak").click()
+        self.expect(page.locator("#next")).to_be_visible()
+        page.locator(".ghost-feedback").click()
+        panel = page.locator(".feedback-panel")
+        self.expect(panel).to_be_visible()
+        self.expect(panel.locator(".chip")).to_have_count(5)
+        self.expect(panel.locator(".audio-note")).to_contain_text(
+            "Local recording unavailable"
+        )
+
+    def test_study_feedback_error_is_localized_and_state_restored(self):
+        self.open_browser()
+        page = self.page(self.live_server_url, 390)
+        self.login(page, self.student)
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+        page.locator(".ghost-feedback").click()
+        panel = page.locator(".feedback-panel")
+        self.expect(panel).to_be_visible()
+        panel.locator(".chip").nth(0).click()
+        panel.locator("[data-feedback-submit]").click()
+        self.expect(page.locator("#notice")).to_have_text("反馈已提交")
+        # A rejected duplicate keeps the drawer controls consistent with the
+        # current selection instead of blanket-resetting them.
+        page.route(
+            "**/api/feedback",
+            lambda route: route.fulfill(
+                status=409,
+                content_type="application/json",
+                body=json.dumps({"error": "These reasons were already reported."}),
+            ),
+        )
+        page.locator(".ghost-feedback").click()
+        self.expect(panel.locator(".chip.sent").nth(0)).to_be_disabled()
+        panel.locator(".chip").nth(1).click()
+        panel.locator("[data-feedback-submit]").click()
+        self.expect(page.locator("#notice")).to_have_text("这些原因已经反馈过。")
+        self.assertEqual(
+            panel.locator(".chip").nth(1).get_attribute("aria-pressed"), "true"
+        )
+        self.expect(panel.locator("[data-feedback-submit]")).to_be_enabled()
+
+    def test_study_feedback_panel_placement_and_trigger_states(self):
+        self.open_browser()
+        page = self.page(self.live_server_url, 1200)
+        self.login(page, self.student)
+        self.switch(page, "en")
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+        trigger = page.locator(".ghost-feedback")
+        self.expect(trigger).to_be_visible()
+        self.assertGreaterEqual(trigger.bounding_box()["height"], 44)
+        card_box = page.locator(".study-card").bounding_box()
+        before = trigger.bounding_box()
+        self.assertGreater(
+            before["x"] + before["width"] / 2, card_box["x"] + card_box["width"] * 0.6
+        )
+        # The panel renders below the header row and never moves the trigger.
+        trigger.click()
+        panel = page.locator(".feedback-panel")
+        self.expect(panel).to_be_visible()
+        eyebrow = page.locator(".eyebrow").bounding_box()
+        self.assertGreaterEqual(panel.bounding_box()["y"], eyebrow["y"] + eyebrow["height"])
+        after = trigger.bounding_box()
+        self.assertAlmostEqual(before["x"], after["x"], delta=1)
+        trigger.click()
+        self.expect(panel).to_have_count(0)
+        # Reporting turns the trigger soft green (44px hit area preserved).
+        page.locator(".ghost-feedback").click()
+        panel.locator(".chip").nth(0).click()
+        panel.locator("[data-feedback-submit]").click()
+        self.expect(page.locator("#notice")).to_have_text("Feedback submitted")
+        self.expect(trigger).to_have_text("⚑ Reported (1)")
+        page.wait_for_timeout(200)
+        self.assertEqual(
+            trigger.evaluate("el => getComputedStyle(el).backgroundColor"),
+            "rgb(242, 248, 244)",
+        )
+        self.assertEqual(
+            trigger.evaluate("el => getComputedStyle(el).color"), "rgb(36, 102, 68)"
+        )
+        self.assertGreaterEqual(trigger.bounding_box()["height"], 44)
+        # Mobile: the panel still sits below the header row.
+        page.set_viewport_size({"width": 390, "height": 820})
+        page.wait_for_timeout(100)
+        page.locator(".ghost-feedback").click()
+        self.expect(page.locator(".feedback-panel")).to_be_visible()
+        eyebrow = page.locator(".eyebrow").bounding_box()
+        self.assertGreaterEqual(
+            page.locator(".feedback-panel").bounding_box()["y"],
+            eyebrow["y"] + eyebrow["height"],
         )

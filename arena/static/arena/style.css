@@ -841,7 +841,7 @@ button.full {
   display: inline-flex;
   align-items: center;
   gap: 0.3rem;
-  min-height: 40px;
+  min-height: 44px;
   padding: 0.3rem 0.8rem;
   border: 1px solid var(--line);
   border-radius: 9px;
@@ -851,6 +851,11 @@ button.full {
   letter-spacing: 0.06em;
   text-transform: uppercase;
   cursor: pointer;
+}
+.ghost-feedback.reported {
+  border-color: #bfe0cd;
+  background: #f2f8f4;
+  color: var(--green);
 }
 .ghost-feedback:disabled {
   opacity: 0.5;

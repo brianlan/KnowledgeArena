@@ -51,6 +51,24 @@ def reported_reasons(user, card):
     return sorted(codes, key=order.__getitem__)
 
 
+def result_review(study, card):
+    """The review that produced study.result, tolerating results saved before
+    review_id existed: the back was produced by the most recent same-grade
+    review for this user/card (a study card is graded at most once per session)."""
+    result = study.result or {}
+    if result.get("review_id"):
+        review = Review.objects.filter(
+            pk=result["review_id"], user=study.user, card=card
+        ).first()
+        if review:
+            return review
+    return (
+        Review.objects.filter(user=study.user, card=card, grade=result.get("grade"))
+        .order_by("-at", "-pk")
+        .first()
+    )
+
+
 def snapshot(study):
     while study.position < len(study.cards):
         card = Card.objects.select_related("item__collection").get(
@@ -71,8 +89,10 @@ def snapshot(study):
             }
             if study.result:
                 data["title"] = card.item.title
-                data["review_id"] = study.result["review_id"]
-                data["can_grade_feedback"] = study.result["grade"] != "A"
+                review = result_review(study, card)
+                if review:
+                    data["review_id"] = review.pk
+                data["can_grade_feedback"] = bool(review) and study.result["grade"] != "A"
             return data
         study.position += 1
         study.save(update_fields=["position"])
@@ -177,7 +197,11 @@ def act(request):
             study.save()
             return snapshot(study)
         if study.result:
-            return snapshot(study)
+            data = snapshot(study)
+            if action == "speak":
+                # A late Speak upload did not produce the displayed review.
+                data["audio_accepted"] = False
+            return data
         if study.claim and study.claimed_at > timezone.now() - timedelta(minutes=2):
             raise Problem("Your answer is being graded.", 409)
         if action == "forgot":
@@ -207,4 +231,6 @@ def act(request):
             digest=digest,
             meta=meta,
         )
-        return snapshot(study)
+        data = snapshot(study)
+        data["audio_accepted"] = True
+        return data
