@@ -159,12 +159,16 @@ export async function room(root, id, signal) {
   // drawer or the checked chips (reveal uses one slot, finished one per round).
   const fbState = { open: false, selected: new Set(), submitting: false, roundNumber: null };
   const finishedFeedback = new Map();
-  // One opening per round, tracked from the click (not the acknowledgement):
-  // it blocks a second pause POST for the same opening, and only a
-  // still-current opening may consume a pause reply. An applicable snapshot
-  // that confirms the same reveal is still paused opens the drawer; advance,
-  // leaving reveal, Cancel and errors retire it.
-  let opening = null;
+  // Each pause/resume click owns one action object, tracked from the click
+  // until its own reply settles. The round number identifies the data, not
+  // the click: completions compare object identity, so a late reply can
+  // never act on a newer action's state. An opening's drawer may only open
+  // after ITS OWN pause POST was answered (`accepted`), so a poll for an
+  // older pause can never expose Cancel; advance or leaving reveal retires
+  // it. Cancel's resume keeps the trigger unavailable until it settles, so
+  // the resume write cannot be overtaken by a new opening.
+  let opening = null; // { number, accepted } | null
+  let resuming = null; // round number of the outstanding resume, if any
   let fbAttempts = 0;
   // Reasons this view has already confirmed per round (round_id → set): a
   // room response built before an acknowledgement must never erase it.
@@ -209,8 +213,9 @@ export async function room(root, id, signal) {
     if (mine) d.reported_reasons = mergeReported(d.reported_reasons, mine);
     offset = Date.parse(d.time) - Date.now();
     if (opening !== null) {
-      const wanted = opening;
+      const wanted = opening.number;
       if (
+        opening.accepted &&
         !fbState.open &&
         d.state === 'reveal' &&
         d.number === wanted &&
@@ -249,23 +254,25 @@ export async function room(root, id, signal) {
     draw();
   }
   async function openRevealFeedback() {
-    if (fbState.open || opening !== null) return;
+    if (fbState.open || opening !== null || resuming !== null) return;
     const pausedNumber = d.number;
     // Claim the opening before the request: the trigger renders unavailable
     // across redraws, so one opening can never send two pause POSTs.
-    opening = pausedNumber;
+    const mine = { number: pausedNumber, accepted: false };
+    opening = mine;
     draw();
     try {
       const fresh = await act({ action: 'feedback_pause', number: pausedNumber });
       if (!fresh) {
-        // The pause was accepted but a newer request started and this reply
-        // was discarded as stale. Reconcile with the displayed snapshot: if
-        // it already confirms the same paused reveal, open now; otherwise
-        // keep the opening for apply() to open on the next confirming
-        // snapshot. An older unpaused read must not consume the click;
-        // advance or leaving reveal still retires it. A retired opening
-        // (Cancel, round change) may not consume its late reply at all.
-        if (signal.aborted || opening !== pausedNumber) return;
+        // This click's pause was answered by the server, but a newer request
+        // started and the reply was discarded as stale. Only now may a
+        // matching paused reveal open the drawer — one already displayed or
+        // the next confirming snapshot — so a poll for an older pause can
+        // never expose Cancel before the click's own acceptance. An older
+        // unpaused read must not consume the accepted click; advance or
+        // leaving reveal still retires it.
+        if (signal.aborted || opening !== mine) return;
+        mine.accepted = true;
         if (d.state === 'reveal' && d.number === pausedNumber && d.pause?.me_paused) {
           opening = null;
           openDrawer(pausedNumber);
@@ -274,22 +281,30 @@ export async function room(root, id, signal) {
       }
     } catch (error) {
       if (signal.aborted) return;
+      // A failed completion retires only the action that owns the
+      // transition, never a newer unrelated opening.
+      if (opening !== mine) return;
       opening = null;
       notify(error.message);
       await refresh();
       return;
     }
-    if (signal.aborted) return;
+    if (signal.aborted || opening !== mine) return;
     opening = null;
     openDrawer(pausedNumber);
   }
   async function cancelRevealFeedback() {
+    if (resuming !== null) return;
     const roundNumber = fbState.roundNumber;
     fbState.open = false;
     fbState.selected = new Set();
     // An explicit close also retires an in-flight or awaiting opening, so a
     // late pause reply can never reinstate the pause or reopen the drawer.
     opening = null;
+    // The resume write must not be overtaken by a new opening: the trigger
+    // stays unavailable until this reply settles.
+    resuming = roundNumber;
+    draw();
     try {
       const fresh = await act({ action: 'feedback_resume', number: roundNumber });
       if (fresh === null) return;
@@ -297,6 +312,11 @@ export async function room(root, id, signal) {
       if (signal.aborted) return;
       notify(error.message);
       await refresh();
+    } finally {
+      if (!signal.aborted) {
+        resuming = null;
+        draw();
+      }
     }
   }
   async function submitDuelFeedback(roundId, number, selected, st) {
@@ -419,6 +439,7 @@ export async function room(root, id, signal) {
       fbState.open,
       fbState.submitting,
       opening,
+      resuming,
       (d.reported_reasons || []).length,
       (d.rounds || [])
         .map((r) => {
@@ -458,7 +479,7 @@ export async function room(root, id, signal) {
       for (const code of reasons) fbState.selected.delete(code);
       const trigger = fbState.open
         ? ''
-        : feedbackTrigger(reasons.length, opening !== null);
+        : feedbackTrigger(reasons.length, opening !== null || resuming !== null);
       const panel = fbState.open
         ? feedbackPanel({
             showGrading: Boolean(d.gradable),
