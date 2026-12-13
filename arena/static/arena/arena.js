@@ -164,11 +164,13 @@ export async function room(root, id, signal) {
   // the click: completions compare object identity, so a late reply can
   // never act on a newer action's state. An opening's drawer may only open
   // after ITS OWN pause POST was answered (`accepted`), so a poll for an
-  // older pause can never expose Cancel; advance or leaving reveal retires
-  // it. Cancel's resume keeps the trigger unavailable until it settles, so
-  // the resume write cannot be overtaken by a new opening.
+  // older pause can never expose Cancel. Both locks end with their reveal:
+  // advance or leaving reveal retires them, while the latest retired click
+  // may still report why the server refused it. Cancel's resume keeps the
+  // trigger unavailable until it settles, so the resume write cannot be
+  // overtaken by a new opening.
   let opening = null; // { number, accepted } | null
-  let resuming = null; // round number of the outstanding resume, if any
+  let resuming = null; // { number } of the outstanding resume, if any
   let fbAttempts = 0;
   // Reasons this view has already confirmed per round (round_id → set): a
   // room response built before an acknowledgement must never erase it.
@@ -230,6 +232,15 @@ export async function room(root, id, signal) {
         opening = null;
       }
     }
+    if (
+      resuming !== null &&
+      (d.state !== 'reveal' || d.number !== resuming.number)
+    ) {
+      // Cancel's lock ends with its reveal: after an advance the next
+      // reveal can pause before the old resume reply arrives, and that old
+      // completion may no longer clear a replacement's lock.
+      resuming = null;
+    }
     draw();
   }
   // One guarded apply point: a response may only redraw the room when no
@@ -281,9 +292,12 @@ export async function room(root, id, signal) {
       }
     } catch (error) {
       if (signal.aborted) return;
-      // A failed completion retires only the action that owns the
-      // transition, never a newer unrelated opening.
-      if (opening !== mine) return;
+      // A newer click owns the transition; this completion must not clobber
+      // it. But this being still the latest click — its opening merely
+      // retired with its reveal — the server's refusal is the player's only
+      // hint why the click did nothing, so it is delivered without
+      // touching any tracking state.
+      if (opening !== null && opening !== mine) return;
       opening = null;
       notify(error.message);
       await refresh();
@@ -302,18 +316,22 @@ export async function room(root, id, signal) {
     // late pause reply can never reinstate the pause or reopen the drawer.
     opening = null;
     // The resume write must not be overtaken by a new opening: the trigger
-    // stays unavailable until this reply settles.
-    resuming = roundNumber;
+    // stays unavailable until this reply settles, but only within this
+    // reveal — advance or leaving reveal retires the lock with its round.
+    const mine = { number: roundNumber };
+    resuming = mine;
     draw();
     try {
       const fresh = await act({ action: 'feedback_resume', number: roundNumber });
       if (fresh === null) return;
     } catch (error) {
-      if (signal.aborted) return;
+      // A retired or superseded resume no longer owns any controls; only
+      // its own still-attached failure may notify.
+      if (signal.aborted || resuming !== mine) return;
       notify(error.message);
       await refresh();
     } finally {
-      if (!signal.aborted) {
+      if (!signal.aborted && resuming === mine) {
         resuming = null;
         draw();
       }
