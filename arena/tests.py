@@ -2590,26 +2590,20 @@ class FeedbackTests(TestCase):
 
 
     def test_question_feedback_on_returning_front_stays_unlinked(self):
-        # A first session leaves a voice review behind on one card.
+        # A first session leaves one voice review behind on its front card.
         s = post(self.ca, "study/start", self.scope).json()
         self.speak(s)
-        post(
-            self.ca,
-            "study/act",
-            {"id": s["id"], "position": s["position"], "action": "next"},
-        )
-        post(
-            self.ca,
-            "study/act",
-            {"id": s["id"], "position": 1, "action": "forgot"},
-        )
-        self.assertEqual(Review.objects.count(), 2)
-        # A returning session serves the same cards as due fronts again.
-        Progress.objects.filter(user=self.a).update(
+        review = Review.objects.get()
+        # Backdate only that card's progress and restart with count=1: it is
+        # then the sole due card, so session shuffling cannot serve a
+        # different card first.
+        Progress.objects.filter(user=self.a, item=review.card.item).update(
             due=timezone.now() - timedelta(days=1)
         )
-        post(self.ca, "study/start", self.scope)
+        s2 = post(self.ca, "study/start", {**self.scope, "count": 1}).json()
         card_pk = Study.objects.get(user=self.a).cards[0]
+        self.assertEqual(card_pk, review.card_id)
+        self.assertIsNone(s2["back"])
         r = self.feedback(
             self.ca,
             {"scene": "study", "card_id": card_pk, "reasons": ["trivial_point"]},
