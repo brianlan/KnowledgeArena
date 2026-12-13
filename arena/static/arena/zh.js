@@ -374,4 +374,8 @@ export const zh = {
   'Feedback not found.': '找不到该反馈。',
   'Status must be open or resolved.': '状态必须是待处理或已处理。',
   'Recording not found.': '未找到对应的录音文件。',
+  'Card {n}': '第 {n} 张',
+  'Review {n}': '评分 {n}',
+  'Duel {n}': '对战 {n}',
+  'Round {n}': '第 {n} 题',
 };

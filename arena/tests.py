@@ -2910,14 +2910,20 @@ class AdminFeedbackTests(TestCase):
             [e["id"] for e in data["feedback"]], reverse=True))
         shape = data["feedback"][0]
         self.assertEqual(shape["user"]["name"], "Alice")
-        self.assertIn("scene_ref", shape)
+        self.assertIn("card_id", shape)
+        self.assertIn("review_id", shape)
         self.assertIn("audio_url", shape)
         self.assertIn("snapshot", shape)
         self.assertIsNone(shape["audio_url"])
-        # Scene filter.
+        # Scene filter; rows carry numeric identifiers for localized labels.
         data = self.get("admin/feedback?scene=duel").json()
         self.assertEqual([e["scene"] for e in data["feedback"]], ["duel"])
-        self.assertEqual(data["feedback"][0]["scene_ref"], f"duel {duel.pk} · round 1")
+        self.assertEqual(data["feedback"][0]["duel_id"], duel.pk)
+        self.assertEqual(data["feedback"][0]["round_number"], 1)
+        self.assertIsNone(data["feedback"][0]["card_id"])
+        study = self.get("admin/feedback?scene=study").json()["feedback"]
+        self.assertEqual(study[0]["card_id"], self.card.pk)
+        self.assertIsNone(study[0]["duel_id"])
         # Category filter (exact CSV column, SQLite-safe).
         self.assertEqual(self.get("admin/feedback?category=grading").json()["total"], 1)
         self.assertEqual(self.get("admin/feedback?category=question").json()["total"], 2)

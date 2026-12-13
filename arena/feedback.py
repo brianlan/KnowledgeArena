@@ -271,19 +271,16 @@ def submit(request):
 
 
 def _admin_row(fb):
-    ref = (
-        f"card {fb.card_id}"
-        if fb.scene == "study"
-        else f"duel {fb.duel_id} · round {fb.round.number}"
-    )
-    if fb.scene == "study" and fb.review_id:
-        ref += f" · review {fb.review_id}"
+    duel = fb.scene == "duel"
     return {
         "id": fb.pk,
         "created_at": fb.created_at.isoformat(),
         "user": {"id": fb.user_id, "name": nickname(fb.user)},
         "scene": fb.scene,
-        "scene_ref": ref,
+        "card_id": None if duel else fb.card_id,
+        "review_id": None if duel or not fb.review_id else fb.review_id,
+        "duel_id": fb.duel_id if duel else None,
+        "round_number": (fb.round.number if fb.round else None) if duel else None,
         "categories": fb.categories,
         "reasons": fb.reasons,
         "status": fb.status,

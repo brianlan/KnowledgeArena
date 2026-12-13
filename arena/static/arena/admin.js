@@ -233,6 +233,11 @@ function fbSnapshot(fb) {
 
 function fbCard(fb) {
   const resolved = fb.status === 'resolved';
+  const ref =
+    fb.scene === 'study'
+      ? msg('Card {n}', { n: fb.card_id }) +
+        (fb.review_id ? ' · ' + msg('Review {n}', { n: fb.review_id }) : '')
+      : msg('Duel {n}', { n: fb.duel_id }) + ' · ' + msg('Round {n}', { n: fb.round_number });
   const tags =
     `<span class="tag" data-msg>${esc(fb.scene === 'study' ? 'Study' : 'Duel')}</span>` +
     fb.categories
@@ -245,7 +250,7 @@ function fbCard(fb) {
   return (
     `<article class="fb-card panel${resolved ? ' resolved' : ''}" data-id="${fb.id}">` +
     `<div class="row-between"><div class="tags">${tags}</div><button class="outline" data-toggle data-msg>${resolved ? 'Reopen' : 'Mark resolved'}</button></div>` +
-    `<small class="meta">#${fb.id} · ${esc(fb.user.name)} · ${dateLabel(fb.created_at, 'datetime')} · ${esc(fb.scene_ref)}</small>` +
+    `<small class="meta">#${fb.id} · ${esc(fb.user.name)} · ${dateLabel(fb.created_at, 'datetime')} · ${ref}</small>` +
     `<div class="chips">${pills}</div>` +
     fbSnapshot(fb) +
     '</article>'
@@ -253,50 +258,54 @@ function fbCard(fb) {
 }
 
 export async function feedbackAdmin(root) {
-  let page = 1;
-  const filters = { scene: '', category: '', reason: '', status: '' };
-  const filterBar =
+  // The query that produced the rows on screen. Requests carry a candidate
+  // query; it is only committed (and rendered) once the request succeeds, so
+  // a failed load can neither lose filters nor skip a page on retry.
+  const committed = { page: 1, scene: '', category: '', reason: '', status: '' };
+  let loads = 0;
+  const filterBar = (q) =>
     '<form class="searchbar panel">' +
-    field('Scene', '<select name="scene"><option value="" data-msg>All scenes</option><option value="study" data-msg>Study</option><option value="duel" data-msg>Duel</option></select>') +
-    field('Category', '<select name="category"><option value="" data-msg>All categories</option><option value="question" data-msg>Question</option><option value="grading" data-msg>Grading</option></select>') +
-    field('Reason', '<select name="reason"><option value="" data-msg>All reasons</option>' + FEEDBACK_REASONS.map((r) => `<option value="${r.code}">${msg(r.label)}</option>`).join('') + '</select>') +
-    field('Status', '<select name="status"><option value="" data-msg>All statuses</option><option value="open" data-msg>Open</option><option value="resolved" data-msg>Resolved</option></select>') +
+    field('Scene', `<select name="scene"><option value="" data-msg>All scenes</option><option value="study"${q.scene === 'study' ? ' selected' : ''} data-msg>Study</option><option value="duel"${q.scene === 'duel' ? ' selected' : ''} data-msg>Duel</option></select>`) +
+    field('Category', `<select name="category"><option value="" data-msg>All categories</option><option value="question"${q.category === 'question' ? ' selected' : ''} data-msg>Question</option><option value="grading"${q.category === 'grading' ? ' selected' : ''} data-msg>Grading</option></select>`) +
+    field('Reason', '<select name="reason"><option value="" data-msg>All reasons</option>' + FEEDBACK_REASONS.map((r) => `<option value="${r.code}"${q.reason === r.code ? ' selected' : ''} data-msg>${esc(r.label)}</option>`).join('') + '</select>') +
+    field('Status', `<select name="status"><option value="" data-msg>All statuses</option><option value="open"${q.status === 'open' ? ' selected' : ''} data-msg>Open</option><option value="resolved"${q.status === 'resolved' ? ' selected' : ''} data-msg>Resolved</option></select>`) +
     '<button data-msg>Apply filters</button></form>';
-  async function load() {
-    const qs = new URLSearchParams({ page, ...filters });
-    const data = await api('admin/feedback?' + qs);
+  async function load(requested) {
+    const mine = ++loads;
+    const data = await api('admin/feedback?' + new URLSearchParams(requested));
+    if (mine !== loads) return; // a newer request superseded this response
+    Object.assign(committed, requested);
     render(
       root,
       heading('User feedback', '<a class="btn secondary" href="#admin" data-msg>Admin tools</a>') +
         `<p class="intro"><span class="meta">${msg('{count} / {total}', { count: data.feedback.length, total: data.total })}</span> <code class="cli-hint">python manage.py export_feedback --output ./feedback-dump</code></p>` +
-        filterBar +
+        filterBar(committed) +
         '<div class="list">' +
         (data.feedback.map(fbCard).join('') || empty('No feedback matches these filters.')) +
         '</div>' +
-        `<div class="actions">${page > 1 ? '<button id="prev" class="outline" data-msg>Previous page</button>' : ''}${page * 25 < data.total ? '<button id="more" class="outline" data-msg>Next page</button>' : ''}</div>`
+        `<div class="actions">${committed.page > 1 ? '<button id="prev" class="outline" data-msg>Previous page</button>' : ''}${committed.page * 25 < data.total ? '<button id="more" class="outline" data-msg>Next page</button>' : ''}</div>`
     );
     formAction(
       '.searchbar',
       async (e) => {
-        Object.assign(filters, Object.fromEntries(new FormData(e.target)));
-        page = 1;
-        await load();
+        await load({ ...committed, ...Object.fromEntries(new FormData(e.target)), page: 1 });
       },
       root
     );
-    action('#prev', async () => { page--; await load(); }, root);
-    action('#more', async () => { page++; await load(); }, root);
+    action('#prev', async () => { await load({ ...committed, page: committed.page - 1 }); }, root);
+    action('#more', async () => { await load({ ...committed, page: committed.page + 1 }); }, root);
     root.querySelectorAll('.fb-card').forEach((el) => {
       action(
         '[data-toggle]',
         async () => {
           const status = el.classList.contains('resolved') ? 'open' : 'resolved';
           await api(`admin/feedback/${el.dataset.id}/status`, { status });
-          await load();
+          await load({ ...committed });
         },
         el
       );
     });
   }
+  await load({ ...committed });
   await load();
 }
