@@ -16,6 +16,17 @@ import {
 } from './core.js';
 import { render, msg, setMessage } from './i18n.js';
 import { Recorder } from './recorder.js';
+import {
+  FEEDBACK_REASONS,
+  feedbackTrigger,
+  feedbackPanel,
+  bindFeedbackPanel,
+  submitFeedback
+} from './feedback.js';
+
+const GRADING = new Set(
+  FEEDBACK_REASONS.filter((r) => r.group === 'grading').map((r) => r.code)
+);
 
 function roomLink(d) {
   const other = d.a.id === state.user.id ? d.b : d.a;
@@ -139,7 +150,37 @@ export async function room(root, id, signal) {
     starting = false,
     signature = '',
     offset = 0,
-    heldNumber = null;
+    heldNumber = null,
+    syncs = 0;
+  // In-memory per-round recordings: grading feedback for a round attaches the
+  // round's WAV while the match room stays open. Cleared on leaving the room.
+  const roundAudios = new Map();
+  // Host-owned drawer state: 700ms polling re-renders never drop the open
+  // drawer or the checked chips (reveal uses one slot, finished one per round).
+  const fbState = { open: false, selected: new Set(), submitting: false, roundNumber: null };
+  const finishedFeedback = new Map();
+  // Each pause/resume click owns one action object, tracked from the click
+  // until its own reply settles. The round number identifies the data, not
+  // the click: completions compare object identity, so a late reply can
+  // never act on a newer action's state. An opening's drawer may only open
+  // after ITS OWN pause POST was answered (`accepted`), so a poll for an
+  // older pause can never expose Cancel. Both locks end with their reveal:
+  // advance or leaving reveal retires them, while the latest retired click
+  // may still report why the server refused it. Cancel's resume keeps the
+  // trigger unavailable until it settles, so the resume write cannot be
+  // overtaken by a new opening.
+  let opening = null; // { number, accepted } | null
+  let resuming = null; // { number } of the outstanding resume, if any
+  // The identity of the latest feedback click, kept for notices: the locks
+  // end with their reveal, but the player's latest intent may still need to
+  // report why the server refused it. A newer reveal pause or finished
+  // feedback click replaces it; an advance that merely retires the locks
+  // does not.
+  let latestIntent = null;
+  let fbAttempts = 0;
+  // Reasons this view has already confirmed per round (round_id → set): a
+  // room response built before an acknowledgement must never erase it.
+  const acknowledged = new Map();
   let poll, clock;
   const release = () => {
     recorder.release();
@@ -151,32 +192,225 @@ export async function room(root, id, signal) {
   const roundOpen = () =>
     d?.state === 'playing' && Boolean(d.prompt) && remainingMs(d.deadline) > 0;
   const request = (name, body) => api('arena/' + id + name, body);
-  function resultText() {
-    if (d.outcome === 'void') return msg('Round void · grading unavailable');
-    if (!d.point) return msg('No point this round');
-    return d.point === state.user.id
+  function roundOutcome(r) {
+    if (r.outcome === 'void') return msg('Round void · grading unavailable');
+    if (!r.point) return msg('No point this round');
+    return r.point === state.user.id
       ? msg('You won this point')
-      : msg('{name} won this point', { name: d.point === d.a.id ? d.a.name : d.b.name });
+      : msg('{name} won this point', { name: r.point === d.a.id ? d.a.name : d.b.name });
   }
-  function revealNote() {
-    const mine = d.status === 'partial';
-    const other = d.opponent_status === 'partial';
-    if (!mine && !other) return '';
+  function resultText() {
+    return roundOutcome(d);
+  }
+  // Feedback only ever adds reasons for a round, so a response built before
+  // newer acknowledgements must union with what this view already confirmed
+  // (the same rule the study flow applies per card).
+  function mergeReported(incoming, known) {
+    const order = FEEDBACK_REASONS.map((r) => r.code);
+    return [...new Set([...(incoming ?? []), ...(known ?? [])])].sort(
+      (a, b) => order.indexOf(a) - order.indexOf(b)
+    );
+  }
+  function apply(snapshot) {
+    d = snapshot;
+    for (const r of d.rounds || []) {
+      const known = acknowledged.get(r.round_id);
+      if (known) r.reported_reasons = mergeReported(r.reported_reasons, known);
+    }
+    const mine = acknowledged.get(d.round_id);
+    if (mine) d.reported_reasons = mergeReported(d.reported_reasons, mine);
+    offset = Date.parse(d.time) - Date.now();
+    if (opening !== null) {
+      const wanted = opening.number;
+      if (
+        opening.accepted &&
+        !fbState.open &&
+        d.state === 'reveal' &&
+        d.number === wanted &&
+        d.pause?.me_paused
+      ) {
+        opening = null;
+        openDrawer(wanted);
+      } else if (d.state !== 'reveal' || d.number !== wanted) {
+        // Advance or leaving reveal retires the click. An unpaused read of
+        // the same reveal does not: a request that started later may still
+        // have read before the pause commit.
+        opening = null;
+      }
+    }
+    if (
+      resuming !== null &&
+      (d.state !== 'reveal' || d.number !== resuming.number)
+    ) {
+      // Cancel's lock ends with its reveal: after an advance the next
+      // reveal can pause before the old resume reply arrives, and that old
+      // completion may no longer clear a replacement's lock.
+      resuming = null;
+    }
+    draw();
+  }
+  // One guarded apply point: a response may only redraw the room when no
+  // newer request was started, so a delayed reply (e.g. a resume landing
+  // after the match finished) can never replace the current room state.
+  async function act(payload) {
+    const seq = ++syncs;
+    const response = await request('/act', payload);
+    if (seq !== syncs || signal.aborted) return null;
+    apply(response);
+    return response;
+  }
+  function openDrawer(number) {
+    // At most one live opening: a late pause reply must never re-initialize
+    // an already-open drawer (that would wipe the user's selection).
+    if (fbState.open) return;
+    fbState.open = true;
+    fbState.attempt = ++fbAttempts;
+    fbState.roundNumber = number;
+    fbState.selected = new Set();
+    fbState.submitting = false;
+    draw();
+  }
+  async function openRevealFeedback() {
+    if (fbState.open || opening !== null || resuming !== null) return;
+    const pausedNumber = d.number;
+    // Claim the opening before the request: the trigger renders unavailable
+    // across redraws, so one opening can never send two pause POSTs.
+    const mine = { number: pausedNumber, accepted: false };
+    opening = mine;
+    const intent = {};
+    latestIntent = intent;
+    draw();
+    try {
+      const fresh = await act({ action: 'feedback_pause', number: pausedNumber });
+      if (!fresh) {
+        // This click's pause was answered by the server, but a newer request
+        // started and the reply was discarded as stale. Only now may a
+        // matching paused reveal open the drawer — one already displayed or
+        // the next confirming snapshot — so a poll for an older pause can
+        // never expose Cancel before the click's own acceptance. An older
+        // unpaused read must not consume the accepted click; advance or
+        // leaving reveal still retires it.
+        if (signal.aborted || opening !== mine) return;
+        mine.accepted = true;
+        if (d.state === 'reveal' && d.number === pausedNumber && d.pause?.me_paused) {
+          opening = null;
+          openDrawer(pausedNumber);
+        }
+        return;
+      }
+    } catch (error) {
+      // Locks end with their reveal, but the latest feedback click may
+      // still report why the server refused it. A newer click that already
+      // completed must keep its own outcome: only the latest intent's
+      // refusal is delivered, and the superseded catch neither notifies nor
+      // refreshes.
+      if (signal.aborted || intent !== latestIntent) return;
+      opening = null;
+      notify(error.message);
+      await refresh();
+      return;
+    }
+    if (signal.aborted || opening !== mine) return;
+    opening = null;
+    openDrawer(pausedNumber);
+  }
+  async function cancelRevealFeedback() {
+    if (resuming !== null) return;
+    const roundNumber = fbState.roundNumber;
+    fbState.open = false;
+    fbState.selected = new Set();
+    // An explicit close also retires an in-flight or awaiting opening, so a
+    // late pause reply can never reinstate the pause or reopen the drawer.
+    opening = null;
+    // The resume write must not be overtaken by a new opening: the trigger
+    // stays unavailable until this reply settles, but only within this
+    // reveal — advance or leaving reveal retires the lock with its round.
+    const mine = { number: roundNumber };
+    resuming = mine;
+    draw();
+    try {
+      await act({ action: 'feedback_resume', number: roundNumber });
+    } catch (error) {
+      // A retired or superseded resume no longer owns any controls; only
+      // its own still-attached failure may notify.
+      if (signal.aborted || resuming !== mine) return;
+      notify(error.message);
+      await refresh();
+    } finally {
+      if (!signal.aborted && resuming === mine) {
+        resuming = null;
+        draw();
+      }
+    }
+  }
+  async function submitDuelFeedback(roundId, number, selected, st) {
+    const attempt = st.attempt;
+    const reasons = [...selected];
+    st.submitting = true;
+    try {
+      const result = await submitFeedback({
+        scene: 'duel',
+        duelId: d.id,
+        roundId,
+        reasons,
+        audio: reasons.some((r) => GRADING.has(r)) ? roundAudios.get(number) : null
+      });
+      const sent = new Set(result.reported_reasons || []);
+      // Reasons only accumulate per round: an older reply accepted after a
+      // newer one must union into the cache, never replace it.
+      acknowledged.set(roundId, mergeReported(sent, acknowledged.get(roundId)));
+      const round = (d.rounds || []).find((r) => r.round_id === roundId);
+      if (round) {
+        round.reported_reasons = mergeReported(
+          result.reported_reasons,
+          round.reported_reasons
+        );
+      } else if (d.round_id === roundId) {
+        d.reported_reasons = mergeReported(
+          result.reported_reasons,
+          d.reported_reasons
+        );
+      }
+      // The acknowledgement carries every changed value. A superseded reply
+      // only redraws the recorded reasons (badge, Sent chips); the owning
+      // attempt reconciles its selection, closes the drawer and renders once.
+      if (signal.aborted || attempt !== st.attempt) {
+        draw();
+        return;
+      }
+      st.submitting = false;
+      // Reconcile the selection with what the server actually recorded.
+      for (const code of [...selected]) if (sent.has(code)) selected.delete(code);
+      st.open = false;
+      notify('Feedback submitted');
+      draw();
+      if (d.state !== 'finished') await refresh();
+    } catch (error) {
+      if (signal.aborted || attempt !== st.attempt) return;
+      st.submitting = false;
+      notify(error.message);
+      draw();
+    }
+  }
+  function partialNote(status, other, point) {
+    const mine = status === 'partial';
+    const opp = other === 'partial';
+    if (!mine && !opp) return '';
     let note;
-    if (!d.point) {
+    if (!point) {
       note = mine
         ? 'Your answer was graded partial (+3s penalty).'
         : "Opponent's answer was graded partial (+3s penalty).";
-    } else if (d.point === state.user.id) {
+    } else if (point === state.user.id) {
       note =
-        mine && other
+        mine && opp
           ? 'Both answers were graded partial (+3s penalty), and you won the round.'
           : mine
             ? 'Your answer was graded partial (+3s penalty) and still won the round.'
             : "Opponent's answer was graded partial (+3s penalty); your complete answer took the point.";
     } else {
       note =
-        mine && other
+        mine && opp
           ? 'Both answers were graded partial (+3s penalty); opponent won the round.'
           : mine
             ? 'Your answer was graded partial (+3s penalty); opponent won the point.'
@@ -184,20 +418,31 @@ export async function room(root, id, signal) {
     }
     return `<p class="muted" data-msg>${esc(note)}</p>`;
   }
+  function revealNote() {
+    return partialNote(d.status, d.opponent_status, d.point);
+  }
   async function refresh() {
     if (reading || signal.aborted) return;
     reading = true;
+    const seq = ++syncs;
     try {
       const fresh = await request('');
-      if (signal.aborted) return;
-      d = fresh;
-      offset = Date.parse(d.time) - Date.now();
-      draw();
+      if (signal.aborted || seq !== syncs) return;
+      apply(fresh);
     } finally {
       reading = false;
     }
   }
   function draw() {
+    if (fbState.open && fbState.roundNumber !== d.number) {
+      // The round moved on while the drawer was open (e.g. the 60s cap
+      // expired); close it so the current state renders cleanly.
+      fbState.open = false;
+      fbState.selected = new Set();
+    }
+    // Pause status is deliberately excluded: tick() updates the timer bar in
+    // place from the polled payload, so polling never re-renders the card
+    // while the drawer is open.
     const key = JSON.stringify([
       d.state,
       d.number,
@@ -214,7 +459,19 @@ export async function room(root, id, signal) {
       d.generated,
       pending,
       recorder.recording,
-      starting
+      starting,
+      fbState.open,
+      fbState.submitting,
+      opening,
+      resuming,
+      (d.reported_reasons || []).length,
+      (d.rounds || [])
+        .map((r) => {
+          const st = finishedFeedback.get(r.number);
+          return `${st?.open ? 1 : 0}${st?.submitting ? 1 : 0}`;
+        })
+        .join(',') + '|' +
+        (d.rounds || []).map((r) => (r.reported_reasons || []).length).join(',')
     ]);
     if (signature === key) return;
     signature = key;
@@ -239,10 +496,73 @@ export async function room(root, id, signal) {
       body = '<h2 data-msg>Get ready</h2><p class="timer" id="clock"></p>';
     else if (d.state === 'playing')
       body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><span class="timer" id="clock"></span></div>${d.collection ? `<p>${esc(d.collection)}</p>` : ''}<p class="question">${blank(d.prompt)}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') + btn('cancel-recording', 'Cancel recording', 'outline') : btn('speak', 'Speak', 'accent', starting || !roundOpen())}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
-    else if (d.state === 'reveal')
-      body = `<span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><h2>${resultText()}</h2>${revealNote()}${back(d.back, d.units)}<p class="muted">${msg('Continuing in')} <span id="clock"></span></p>`;
-    else if (d.state === 'finished')
-      body = `<p class="eyebrow" data-msg>Final score</p><h2>${d.winner === null ? msg('Match tied') : d.winner === state.user.id ? msg('You won a medal!') : msg('{name} wins', { name: d.winner === d.a.id ? d.a.name : d.b.name })}</h2><div class="actions"><a class="btn accent" href="#arena" data-msg>Back to arena</a><a class="btn secondary" href="#leaderboard" data-msg>Leaderboard</a></div>${d.back ? `<details><summary data-msg>Last round</summary>${revealNote()}${back(d.back, d.units)}</details>` : ''}`;
+    else if (d.state === 'reveal') {
+      const reasons = d.reported_reasons || [];
+      // Mirror the study flow: a reason recorded by any reply (even a
+      // superseded one) can no longer be part of the live selection.
+      for (const code of reasons) fbState.selected.delete(code);
+      const trigger = fbState.open
+        ? ''
+        : feedbackTrigger(reasons.length, opening !== null || resuming !== null);
+      const panel = fbState.open
+        ? feedbackPanel({
+            showGrading: Boolean(d.gradable),
+            hasAudio: roundAudios.has(d.number),
+            submitted: new Set(reasons),
+            selected: fbState.selected,
+            submitting: fbState.submitting
+          })
+        : '';
+      body =
+        `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span>${trigger}</div><h2>${resultText()}</h2>${revealNote()}${back(d.back, d.units)}${panel}` +
+        '<div class="timer-bar" role="status"><span class="timer-status" id="timer-status"></span><span class="timer-note" id="timer-note"></span><span id="clock"></span></div>';
+    }
+    else if (d.state === 'finished') {
+      const rounds = (d.rounds || []).map((r) => {
+        let st = finishedFeedback.get(r.number);
+        if (!st) {
+          st = {
+            open: false,
+            expanded: false,
+            selected: new Set(),
+            submitting: false,
+            roundNumber: r.number
+          };
+          finishedFeedback.set(r.number, st);
+        }
+        const reasons = r.reported_reasons || [];
+        // Mirror the study flow: prune newly recorded reasons from the live
+        // selection so a Sent chip is never counted or submitted again.
+        for (const code of reasons) st.selected.delete(code);
+        const tags =
+          `<span class="tag">${roundOutcome(r)}</span>` +
+          `<span class="tag" data-msg>${roundAudios.has(r.number) ? 'Recording retained' : 'No voice recording'}</span>` +
+          (reasons.length ? `<span class="tag reported">⚑ ${reasons.length}</span>` : '');
+        const trigger = st.open
+          ? ''
+          : `<span class="round-feedback" data-round-feedback="${r.number}">${feedbackTrigger(reasons.length)}</span>`;
+        const panel = st.open
+          ? feedbackPanel({
+              showGrading: Boolean(r.gradable),
+              hasAudio: roundAudios.has(r.number),
+              submitted: new Set(reasons),
+              selected: st.selected,
+              submitting: st.submitting
+            })
+          : '';
+        return (
+          `<details class="round-item"${st.open || st.expanded ? ' open' : ''} data-number="${r.number}">` +
+          `<summary><span class="round-label">${msg('Round {n}', { n: r.number })}</span>${tags}</summary>` +
+          (r.back
+            ? `${partialNote(r.status, r.opponent_status, r.point)}<p class="question">${blank(r.back.prompt)}</p>${back(r.back, r.units)}`
+            : '<p class="muted" data-msg>Round void · grading unavailable</p>') +
+          trigger +
+          panel +
+          '</details>'
+        );
+      });
+      body = `<p class="eyebrow" data-msg>Final score</p><h2>${d.winner === null ? msg('Match tied') : d.winner === state.user.id ? msg('You won a medal!') : msg('{name} wins', { name: d.winner === d.a.id ? d.a.name : d.b.name })}</h2><div class="actions"><a class="btn accent" href="#arena" data-msg>Back to arena</a><a class="btn secondary" href="#leaderboard" data-msg>Leaderboard</a></div><div class="round-list">${rounds.join('')}</div>`;
+    }
     else
       body = `<h2 data-msg>Match closed</h2><p>${msg(d.message)}</p><div class="actions"><a class="btn secondary" href="#arena" data-msg>Back to arena</a></div>`;
     render(
@@ -250,6 +570,56 @@ export async function room(root, id, signal) {
       heading('Match room', '<a class="btn outline" href="#arena" data-msg>Arena lobby</a>') +
         `<div class="narrow">${score}<article class="study-card">${body}</article></div>`
     );
+    if (d.state === 'reveal') {
+      if (root.querySelector('.ghost-feedback'))
+        action('.ghost-feedback', openRevealFeedback, root);
+      const panel = root.querySelector('.feedback-panel');
+      if (panel)
+        bindFeedbackPanel(panel, {
+          selected: fbState.selected,
+          isPending: () => fbState.submitting,
+          onSubmit: () => submitDuelFeedback(d.round_id, d.number, fbState.selected, fbState),
+          onCancel: cancelRevealFeedback
+        });
+    } else if (d.state === 'finished') {
+      root.querySelectorAll('.round-item').forEach((el) => {
+        const number = Number(el.dataset.number);
+        const round = (d.rounds || []).find((x) => x.number === number);
+        const st = finishedFeedback.get(number);
+        // Native expansion survives the post-submit re-render.
+        el.addEventListener('toggle', () => {
+          st.expanded = el.open;
+        });
+        if (el.querySelector('[data-round-feedback]'))
+          action(
+            '[data-round-feedback]',
+            () => {
+              // Starting the finished feedback flow replaces the latest
+              // feedback intent, so a retired reveal click's late refusal
+              // can never overwrite this flow's outcome.
+              latestIntent = {};
+              st.open = true;
+              st.attempt = ++fbAttempts;
+              st.selected = new Set();
+              st.submitting = false;
+              draw();
+            },
+            el
+          );
+        const panel = el.querySelector('.feedback-panel');
+        if (panel)
+          bindFeedbackPanel(panel, {
+            selected: st.selected,
+            isPending: () => st.submitting,
+            onSubmit: () => submitDuelFeedback(round.round_id, round.number, st.selected, st),
+            onCancel: () => {
+              st.open = false;
+              st.selected = new Set();
+              draw();
+            }
+          });
+      });
+    }
     for (const name of ['ready', 'accept', 'cancel'])
       action(
         '#' + name,
@@ -321,6 +691,10 @@ export async function room(root, id, signal) {
           data.set('submission', receipt.submission);
           data.set('audio', audio, 'answer.wav');
           await request('/audio', data);
+          // Retain the verified recording so this round's grading feedback
+          // can attach it (reveal drawer or finished accordion). A completion
+          // racing a page leave must not refill the cleared map.
+          if (!signal.aborted) roundAudios.set(number, audio);
         } finally {
           pending = false;
           if (attempt === recorder) release();
@@ -337,7 +711,40 @@ export async function room(root, id, signal) {
     const el = root.querySelector('#clock');
     const end = d.state === 'playing' && d.prompt ? d.deadline : d.clock;
     const remaining = remainingMs(end);
-    if (el) setMessage(el, '{n}s', { n: Math.ceil(remaining / 1000) });
+    if (d.state === 'reveal') {
+      // The timer bar updates in place on every tick so 700ms polling and
+      // pause changes never re-render the card (drawer state stays intact).
+      const bar = root.querySelector('.timer-bar');
+      if (bar) {
+        const p = d.pause || {};
+        const status = root.querySelector('#timer-status');
+        const note = root.querySelector('#timer-note');
+        if (p.me_paused || p.opponent_paused) {
+          bar.classList.add('paused');
+          bar.classList.remove('resuming');
+          setMessage(status, '⏸ Paused');
+          setMessage(
+            note,
+            p.me_paused && p.opponent_paused
+              ? 'Both are submitting feedback'
+              : p.me_paused
+                ? 'You are submitting feedback'
+                : 'Opponent is submitting feedback'
+          );
+          const left = p.cap_at ? remainingMs(p.cap_at) : 0;
+          if (el) setMessage(el, 'Feedback pause ends in {n}s', { n: Math.ceil(left / 1000) });
+        } else {
+          bar.classList.remove('paused');
+          bar.classList.toggle('resuming', Boolean(p.resuming));
+          setMessage(status, '');
+          setMessage(note, '');
+          if (el)
+            setMessage(el, p.resuming ? 'Resuming in {n}s' : 'Next question in {n}s', {
+              n: Math.ceil(remaining / 1000)
+            });
+        }
+      }
+    } else if (el) setMessage(el, '{n}s', { n: Math.ceil(remaining / 1000) });
     if (d.state === 'playing' && d.prompt && remaining === 0) {
       root.querySelectorAll('#speak,#finish,#cancel-recording').forEach((b) => (b.disabled = true));
       if (recorder.recording || heldNumber !== null) release();
@@ -352,6 +759,7 @@ export async function room(root, id, signal) {
     () => {
       clearInterval(poll);
       clearInterval(clock);
+      roundAudios.clear();
       release();
     },
     { once: true }
