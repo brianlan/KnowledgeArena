@@ -159,6 +159,9 @@ export async function room(root, id, signal) {
   // drawer or the checked chips (reveal uses one slot, finished one per round).
   const fbState = { open: false, selected: new Set(), submitting: false, roundNumber: null };
   const finishedFeedback = new Map();
+  // Reasons this view has already confirmed per round (round_id → set): a
+  // room response built before an acknowledgement must never erase it.
+  const acknowledged = new Map();
   let poll, clock;
   const release = () => {
     recorder.release();
@@ -180,8 +183,23 @@ export async function room(root, id, signal) {
   function resultText() {
     return roundOutcome(d);
   }
+  // Feedback only ever adds reasons for a round, so a response built before
+  // newer acknowledgements must union with what this view already confirmed
+  // (the same rule the study flow applies per card).
+  function mergeReported(incoming, known) {
+    const order = FEEDBACK_REASONS.map((r) => r.code);
+    return [...new Set([...(incoming ?? []), ...(known ?? [])])].sort(
+      (a, b) => order.indexOf(a) - order.indexOf(b)
+    );
+  }
   function apply(snapshot) {
     d = snapshot;
+    for (const r of d.rounds || []) {
+      const known = acknowledged.get(r.round_id);
+      if (known) r.reported_reasons = mergeReported(r.reported_reasons, known);
+    }
+    const mine = acknowledged.get(d.round_id);
+    if (mine) d.reported_reasons = mergeReported(d.reported_reasons, mine);
     offset = Date.parse(d.time) - Date.now();
     draw();
   }
@@ -197,17 +215,30 @@ export async function room(root, id, signal) {
   }
   async function openRevealFeedback() {
     if (fbState.open) return;
+    const pausedNumber = d.number;
     try {
-      const fresh = await act({ action: 'feedback_pause', number: d.number });
-      if (!fresh) return;
+      const fresh = await act({ action: 'feedback_pause', number: pausedNumber });
+      if (!fresh) {
+        // The pause was accepted but a poll applied first and this reply was
+        // discarded as stale. Honor the accepted click once current state
+        // confirms the same reveal is still paused by this player.
+        if (
+          signal.aborted ||
+          d.state !== 'reveal' ||
+          d.number !== pausedNumber ||
+          !d.pause?.me_paused
+        )
+          return;
+      }
     } catch (error) {
+      if (signal.aborted) return;
       notify(error.message);
       await refresh();
       return;
     }
     if (signal.aborted) return;
     fbState.open = true;
-    fbState.roundNumber = d.number;
+    fbState.roundNumber = pausedNumber;
     fbState.selected = new Set();
     fbState.submitting = false;
     draw();
@@ -220,6 +251,7 @@ export async function room(root, id, signal) {
       const fresh = await act({ action: 'feedback_resume', number: roundNumber });
       if (fresh === null) return;
     } catch (error) {
+      if (signal.aborted) return;
       notify(error.message);
       await refresh();
     }
@@ -235,26 +267,39 @@ export async function room(root, id, signal) {
         reasons,
         audio: reasons.some((r) => GRADING.has(r)) ? roundAudios.get(number) : null
       });
+      acknowledged.set(roundId, new Set(result.reported_reasons || []));
+      const round = (d.rounds || []).find((r) => r.round_id === roundId);
+      if (round) {
+        round.reported_reasons = mergeReported(
+          result.reported_reasons,
+          round.reported_reasons
+        );
+      } else if (d.round_id === roundId) {
+        d.reported_reasons = mergeReported(
+          result.reported_reasons,
+          d.reported_reasons
+        );
+      }
+      // The report belongs to this drawer instance only: a later drawer for
+      // another round keeps its own lock, selection and open state, and a
+      // reply for a room we already left stays silent.
+      if (signal.aborted || st.roundNumber !== number) return;
       st.submitting = false;
-      // Reconcile the selection with what the server actually recorded and
-      // refresh the round's reported set in place; a finished drawer must
-      // not wait for the next poll to update or close.
+      // Reconcile the selection with what the server actually recorded.
       const sent = new Set(result.reported_reasons || []);
       for (const code of [...selected]) if (sent.has(code)) selected.delete(code);
-      const round = (d.rounds || []).find((r) => r.round_id === roundId);
-      if (round) round.reported_reasons = result.reported_reasons;
-      else if (d.round_id === roundId) d.reported_reasons = result.reported_reasons;
       st.open = false;
-      if (!signal.aborted) {
-        notify('Feedback submitted');
-        await refresh();
-      }
+      notify('Feedback submitted');
+      // The acknowledgement carries every changed value: redraw locally
+      // instead of re-reading the whole room, whose older snapshot could
+      // erase another confirmed report.
+      draw();
+      if (d.state !== 'finished') await refresh();
     } catch (error) {
+      if (signal.aborted || st.roundNumber !== number) return;
       st.submitting = false;
-      if (!signal.aborted) {
-        notify(error.message);
-        draw();
-      }
+      notify(error.message);
+      draw();
     }
   }
   function partialNote(status, other, point) {
@@ -375,7 +420,13 @@ export async function room(root, id, signal) {
       const rounds = (d.rounds || []).map((r) => {
         let st = finishedFeedback.get(r.number);
         if (!st) {
-          st = { open: false, expanded: false, selected: new Set(), submitting: false };
+          st = {
+            open: false,
+            expanded: false,
+            selected: new Set(),
+            submitting: false,
+            roundNumber: r.number
+          };
           finishedFeedback.set(r.number, st);
         }
         const reasons = r.reported_reasons || [];
