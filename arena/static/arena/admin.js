@@ -262,14 +262,11 @@ export async function feedbackAdmin(root) {
   // query; it is only committed (and rendered) once the request succeeds, so
   // a failed load can neither lose filters nor skip a page on retry.
   const committed = { page: 1, scene: '', category: '', reason: '', status: '' };
-  // The latest query the user asked for (including one still in flight): a
-  // background refresh — a status write — re-requests this instead of a
-  // stale snapshot, so it can never discard a submitted filter or page.
-  let latest = { ...committed };
   let loads = 0;
   // The in-flight list request: a background refresh — a status write —
-  // waits for it to settle before re-requesting, so a failed refresh can
-  // never supersede and discard a successful user response.
+  // waits for it to settle (not succeed: a failed user read keeps its own
+  // error notice) and then re-requests the currently committed query, so a
+  // saved status is reconciled onto the view without discarding anything.
   let inflight = null;
   const filterBar = (q) =>
     '<form class="searchbar panel">' +
@@ -279,7 +276,6 @@ export async function feedbackAdmin(root) {
     field('Status', `<select name="status"><option value="" data-msg>All statuses</option><option value="open"${q.status === 'open' ? ' selected' : ''} data-msg>Open</option><option value="resolved"${q.status === 'resolved' ? ' selected' : ''} data-msg>Resolved</option></select>`) +
     '<button data-msg>Apply filters</button></form>';
   async function load(requested) {
-    latest = { ...requested };
     const mine = ++loads;
     const run = doLoad(requested, mine);
     inflight = run;
@@ -320,8 +316,8 @@ export async function feedbackAdmin(root) {
         async () => {
           const status = el.classList.contains('resolved') ? 'open' : 'resolved';
           await api(`admin/feedback/${el.dataset.id}/status`, { status });
-          while (inflight) await inflight;
-          await load({ ...latest });
+          while (inflight) await inflight.catch(() => {});
+          await load({ ...committed });
         },
         el
       );
