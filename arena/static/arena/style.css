@@ -955,6 +955,22 @@ button.full {
   }
 }
 
+.fb-card {
+  display: grid;
+  gap: 0.7rem;
+  /* Allow the card (and the snapshot box inside it) to shrink below their
+     content width, so a long frozen JSON line scrolls inside the pre instead
+     of stretching the whole page on a phone. */
+  min-width: 0;
+}
+.fb-card.resolved {
+  opacity: 0.55;
+}
+.fb-card .tags .status-tag {
+  border-color: #bfe0cd;
+  background: #f2f8f4;
+  color: var(--green);
+}
 /* Reveal countdown bar: grey while counting down, warm orange while a
    player is submitting feedback, soft green during the resume buffer. */
 .timer-bar {
@@ -1036,4 +1052,40 @@ button.full {
   border-color: #bfe0cd;
   background: #f2f8f4;
   color: var(--green);
+}
+.chip.reason {
+  cursor: default;
+}
+.cli-hint {
+  font: 0.78rem/1.5 var(--mono);
+  color: var(--muted);
+}
+.snapshot-box {
+  display: grid;
+  gap: 0.7rem;
+  min-width: 0;
+  padding: 0.8rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #f7f9f5;
+}
+.snapshot-box h3 {
+  margin: 0;
+}
+.snapshot-box details {
+  min-width: 0;
+}
+.snapshot-box pre {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0;
+  padding: 0.7rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: white;
+  font: 0.78rem/1.5 var(--mono);
+}
+.snapshot-box audio {
+  width: 100%;
 }

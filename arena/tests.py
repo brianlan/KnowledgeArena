@@ -20,6 +20,7 @@ from django.utils import timezone
 
 from . import ai, jobs
 from .duels import advance, grade_submission, maintain_rooms
+from .feedback import REASON_CATEGORY
 from .models import (
     Card,
     Collection,
@@ -3196,3 +3197,217 @@ class FeedbackTests(TestCase):
             },
         )
         self.assertEqual(r.status_code, 200)
+
+class AdminFeedbackTests(TestCase):
+    def setUp(self):
+        self.admin, self.a = [
+            User.objects.create_user(n, first_name=n, is_staff=n == "Admin")
+            for n in ("Admin", "Alice")
+        ]
+        self.staff, self.student, self.anon = Client(), Client(), Client()
+        self.staff.force_login(self.admin)
+        self.student.force_login(self.a)
+        collection = Collection.objects.create(name="Science", tags=[])
+        item = Item.objects.create(
+            collection=collection, kind="knowledge", text="Hydrogen and oxygen form water."
+        )
+        self.card = Card.objects.create(item=item, content=CONTENT)
+
+    def row(self, **kw):
+        reasons = kw.pop("reasons", ["trivial_point"])
+        categories = kw.pop("categories", sorted({REASON_CATEGORY[r] for r in reasons}))
+        return Feedback.objects.create(
+            user=kw.pop("user", self.a),
+            item=kw.pop("item", self.card.item),
+            scene=kw.pop("scene", "study"),
+            card=kw.pop("card", self.card),
+            reasons=reasons,
+            categories=categories,
+            categories_csv="," + ",".join(categories) + ",",
+            reasons_csv="," + ",".join(reasons) + ",",
+            snapshot=kw.pop(
+                "snapshot",
+                {
+                    "scene": "study",
+                    "item": {"text": "Hydrogen and oxygen form water."},
+                    "content": CONTENT,
+                },
+            ),
+            **kw,
+        )
+
+    def get(self, path):
+        return self.staff.get("/api/" + path)
+
+    def test_permission_matrix_blocks_anonymous_and_students(self):
+        fb = self.row()
+        audio = self.row(
+            reasons=["correct_marked_wrong"], audio_path="x.wav", audio_available=True
+        )
+        for client in (self.anon, self.student):
+            self.assertEqual(client.get("/api/admin/feedback").status_code, 403 if client is self.student else 401)
+            self.assertEqual(
+                post(client, f"admin/feedback/{fb.pk}/status", {"status": "resolved"}).status_code,
+                403 if client is self.student else 401,
+            )
+            self.assertEqual(
+                client.get(f"/api/admin/feedback/{audio.pk}/audio").status_code,
+                403 if client is self.student else 401,
+            )
+        self.assertEqual(self.get("admin/feedback").status_code, 200)
+        self.assertEqual(
+            post(self.staff, f"admin/feedback/{fb.pk}/status", {"status": "resolved"}).status_code,
+            200,
+        )
+        # The audio view also rejects wrong methods for staff.
+        self.assertEqual(
+            self.staff.post(f"/api/admin/feedback/{audio.pk}/audio").status_code, 405
+        )
+        # And a staff request for audio that is missing on disk stays a clean 404.
+        self.assertEqual(
+            self.staff.get(f"/api/admin/feedback/{fb.pk}/audio").status_code, 404
+        )
+
+    def test_admin_list_filters_and_row_shape(self):
+        self.row()
+        resolved = self.row(
+            reasons=["correct_marked_wrong"],
+            status="resolved",
+            resolved_by=self.admin,
+            resolved_at=timezone.now(),
+        )
+        duel = Duel.objects.create(
+            a=self.a, b=self.admin, scope=[1], size=1, mode="invite"
+        )
+        turn = Round.objects.create(duel=duel, number=1, item=self.card.item)
+        self.row(
+            scene="duel",
+            card=None,
+            round=turn,
+            duel=duel,
+            snapshot={"scene": "duel", "round": {"number": 1}},
+        )
+        r = self.get("admin/feedback")
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertEqual(data["total"], 3)
+        self.assertEqual(data["page"], 1)
+        self.assertEqual(data["page_size"], 25)
+        self.assertEqual([e["id"] for e in data["feedback"]], sorted(
+            [e["id"] for e in data["feedback"]], reverse=True))
+        shape = data["feedback"][0]
+        self.assertEqual(shape["user"]["name"], "Alice")
+        # The documented interface keeps scene_ref while the view renders
+        # localized labels from the numeric identifiers.
+        self.assertIn("scene_ref", shape)
+        self.assertIn("card_id", shape)
+        self.assertIn("review_id", shape)
+        self.assertIn("audio_url", shape)
+        self.assertIn("snapshot", shape)
+        self.assertIsNone(shape["audio_url"])
+        # Scene filter; rows carry numeric identifiers for localized labels.
+        data = self.get("admin/feedback?scene=duel").json()
+        self.assertEqual([e["scene"] for e in data["feedback"]], ["duel"])
+        self.assertEqual(data["feedback"][0]["duel_id"], duel.pk)
+        self.assertEqual(data["feedback"][0]["round_number"], 1)
+        self.assertIsNone(data["feedback"][0]["card_id"])
+        self.assertEqual(
+            data["feedback"][0]["scene_ref"], f"duel {duel.pk} · round 1"
+        )
+        study = self.get("admin/feedback?scene=study").json()["feedback"]
+        self.assertEqual(study[0]["card_id"], self.card.pk)
+        self.assertIsNone(study[0]["duel_id"])
+        self.assertEqual(study[0]["scene_ref"], f"card {self.card.pk}")
+        # Category filter (exact CSV column, SQLite-safe).
+        self.assertEqual(self.get("admin/feedback?category=grading").json()["total"], 1)
+        self.assertEqual(self.get("admin/feedback?category=question").json()["total"], 2)
+        # Reason filter.
+        data = self.get("admin/feedback?reason=correct_marked_wrong").json()
+        self.assertEqual([e["id"] for e in data["feedback"]], [resolved.pk])
+        # Status filter and combinations.
+        self.assertEqual(self.get("admin/feedback?status=resolved").json()["total"], 1)
+        self.assertEqual(
+            self.get("admin/feedback?scene=duel&reason=correct_marked_wrong").json()["total"], 0
+        )
+        self.assertEqual(
+            self.get("admin/feedback?scene=study&category=grading").json()["total"], 1
+        )
+        self.assertEqual(
+            self.get("admin/feedback?scene=duel&category=question").json()["total"], 1
+        )
+        # Invalid filter values are ignored, not errors, matching library().
+        self.assertEqual(self.get("admin/feedback?scene=nope").json()["total"], 3)
+
+    def test_admin_list_pagination_boundaries(self):
+        for _ in range(26):
+            self.row()
+        first = self.get("admin/feedback?page=1").json()
+        second = self.get("admin/feedback?page=2").json()
+        self.assertEqual(first["total"], 26)
+        self.assertEqual(len(first["feedback"]), 25)
+        self.assertEqual(len(second["feedback"]), 1)
+        self.assertEqual(
+            [e["id"] for e in first["feedback"] + second["feedback"]],
+            list(reversed([fb.pk for fb in Feedback.objects.order_by("id")])),
+        )
+        self.assertEqual(self.get("admin/feedback?page=3").json()["feedback"], [])
+
+    def test_admin_status_toggle_updates_resolved_fields(self):
+        fb = self.row()
+        r = post(self.staff, f"admin/feedback/{fb.pk}/status", {"status": "resolved"})
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["status"], "resolved")
+        self.assertEqual(body["resolved_by"], "Admin")
+        self.assertIsNotNone(body["resolved_at"])
+        fb.refresh_from_db()
+        self.assertEqual(fb.status, "resolved")
+        self.assertEqual(fb.resolved_by, self.admin)
+        self.assertIsNotNone(fb.resolved_at)
+        # Back to open clears both fields.
+        r = post(self.staff, f"admin/feedback/{fb.pk}/status", {"status": "open"})
+        self.assertEqual(r.json()["resolved_by"], None)
+        fb.refresh_from_db()
+        self.assertEqual(fb.status, "open")
+        self.assertIsNone(fb.resolved_by)
+        self.assertIsNone(fb.resolved_at)
+        # Invalid status and unknown ids are rejected.
+        self.assertEqual(
+            post(self.staff, f"admin/feedback/{fb.pk}/status", {"status": "closed"}).status_code,
+            400,
+        )
+        self.assertEqual(
+            post(self.staff, "admin/feedback/99999/status", {"status": "resolved"}).status_code,
+            404,
+        )
+
+    def test_admin_audio_streams_exact_wav_with_private_cache(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as f:
+                f.setparams((1, 2, 16000, 0, "NONE", ""))
+                f.writeframes(bytes(3200))
+            audio = buf.getvalue()
+            folder = Path(tmp) / "feedback_audio"
+            folder.mkdir()
+            (folder / "a.wav").write_bytes(audio)
+            (Path(tmp) / "escape.wav").write_bytes(b"secret outside feedback_audio")
+            kept = self.row(
+                reasons=["correct_marked_wrong"],
+                audio_path="a.wav",
+                audio_available=True,
+            )
+            missing = self.row(audio_path="ghost.wav", audio_available=True)
+            traversal = self.row(audio_path="../escape.wav", audio_available=True)
+            disabled = self.row(audio_available=False)
+
+            r = self.staff.get(f"/api/admin/feedback/{kept.pk}/audio")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.headers["Content-Type"], "audio/wav")
+            self.assertEqual(r.headers["Cache-Control"], "private, no-store")
+            self.assertEqual(b"".join(r.streaming_content), audio)
+            for fb in (missing, traversal, disabled):
+                r = self.staff.get(f"/api/admin/feedback/{fb.pk}/audio")
+                self.assertEqual(r.status_code, 404)
+                # No response may leak the file stored outside the folder.
+                self.assertNotIn(b"secret outside", r.content)

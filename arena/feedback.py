@@ -8,11 +8,11 @@ from pathlib import Path
 
 from django.conf import settings
 from django.db import transaction
-from django.http import QueryDict
+from django.http import FileResponse, JsonResponse, QueryDict
 from django.db.models import Q
 from django.utils import timezone
 
-from .common import Problem, audio_file, endpoint, integer
+from .common import Problem, audio_file, endpoint, integer, nickname
 from .models import Card, Duel, Feedback, Review, Round, Submission, Study
 
 REASON_CATEGORY = {
@@ -282,3 +282,112 @@ def submit(request):
         "id": feedback.pk,
         "reported_reasons": sorted(reported, key=order.__getitem__),
     }
+
+
+def _admin_row(fb):
+    duel = fb.scene == "duel"
+    ref = (
+        f"card {fb.card_id}"
+        if not duel
+        else f"duel {fb.duel_id} · round {fb.round.number}"
+    )
+    if not duel and fb.review_id:
+        ref += f" · review {fb.review_id}"
+    return {
+        "id": fb.pk,
+        "created_at": fb.created_at.isoformat(),
+        "user": {"id": fb.user_id, "name": nickname(fb.user)},
+        "scene": fb.scene,
+        # scene_ref stays on the documented list interface for callers; the
+        # view renders localizable labels from the numeric identifiers.
+        "scene_ref": ref,
+        "card_id": None if duel else fb.card_id,
+        "review_id": None if duel or not fb.review_id else fb.review_id,
+        "duel_id": fb.duel_id if duel else None,
+        "round_number": (fb.round.number if fb.round else None) if duel else None,
+        "categories": fb.categories,
+        "reasons": fb.reasons,
+        "status": fb.status,
+        "resolved_at": fb.resolved_at.isoformat() if fb.resolved_at else None,
+        "resolved_by": nickname(fb.resolved_by) if fb.resolved_by else None,
+        "audio_available": fb.audio_available,
+        "audio_url": (
+            f"/api/admin/feedback/{fb.pk}/audio" if fb.audio_available else None
+        ),
+        "snapshot": fb.snapshot,
+    }
+
+
+@endpoint(admin=True)
+def admin_list(request):
+    # Filter with the flat *_csv helper columns: SQLite-safe and accurate
+    # for pagination without JSON lookups.
+    qs = Feedback.objects.select_related("user", "resolved_by", "round").order_by(
+        "-created_at", "-id"
+    )
+    if (scene := request.GET.get("scene")) in ("study", "duel"):
+        qs = qs.filter(scene=scene)
+    if (status := request.GET.get("status")) in ("open", "resolved"):
+        qs = qs.filter(status=status)
+    if (category := request.GET.get("category")) in ("question", "grading"):
+        qs = qs.filter(categories_csv__contains=f",{category},")
+    if (reason := request.GET.get("reason")) in REASON_CATEGORY:
+        qs = qs.filter(reasons_csv__contains=f",{reason},")
+    page = integer(request.GET.get("page", "1"), "page")
+    total = qs.count()
+    rows = list(qs[(page - 1) * 25 : page * 25])
+    return {
+        "feedback": [_admin_row(fb) for fb in rows],
+        "total": total,
+        "page": page,
+        "page_size": 25,
+    }
+
+
+@endpoint("POST", admin=True)
+def admin_set_status(request, pk):
+    fb = Feedback.objects.filter(pk=pk).first()
+    if not fb:
+        raise Problem("Feedback not found.", 404)
+    status = request.payload.get("status")
+    if status not in ("open", "resolved"):
+        raise Problem("Status must be open or resolved.")
+    fb.status = status
+    if status == "resolved":
+        fb.resolved_at = timezone.now()
+        fb.resolved_by = request.user
+    else:
+        fb.resolved_at = None
+        fb.resolved_by = None
+    fb.save(update_fields=["status", "resolved_at", "resolved_by"])
+    return {
+        "id": fb.pk,
+        "status": fb.status,
+        "resolved_at": fb.resolved_at.isoformat() if fb.resolved_at else None,
+        "resolved_by": nickname(fb.resolved_by) if fb.resolved_by else None,
+    }
+
+
+def admin_audio(request, pk):
+    # Custom view: streams a file instead of JSON, and enforces its own
+    # authentication before touching the filesystem.
+    if request.method != "GET":
+        return JsonResponse({"error": "Method not allowed."}, status=405)
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Please sign in."}, status=401)
+    if not request.user.is_staff:
+        return JsonResponse({"error": "Administrator access required."}, status=403)
+    fb = Feedback.objects.filter(pk=pk, audio_available=True).first()
+    folder = (Path(settings.DATA) / "feedback_audio").resolve()
+    path = None
+    if fb and fb.audio_path:
+        try:
+            path = (folder / fb.audio_path).resolve()
+            path.relative_to(folder)
+        except (OSError, ValueError):
+            path = None
+    if path is None or not path.is_file():
+        return JsonResponse({"error": "Recording not found."}, status=404)
+    response = FileResponse(path.open("rb"), content_type="audio/wav")
+    response["Cache-Control"] = "private, no-store"
+    return response

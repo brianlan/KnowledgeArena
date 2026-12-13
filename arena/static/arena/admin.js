@@ -12,7 +12,10 @@ import {
   blank
 } from './core.js';
 
-import { render, msg, setMessage } from './i18n.js';
+import { render, msg, setMessage, dateLabel } from './i18n.js';
+import { FEEDBACK_REASONS } from './feedback.js';
+
+const REASON_LABELS = Object.fromEntries(FEEDBACK_REASONS.map((r) => [r.code, r.label]));
 
 function options(rows, id) {
   return rows
@@ -31,7 +34,7 @@ export async function library(root, manage = false, initial = '') {
       heading(
         manage ? 'Manage library' : 'Library',
         manage
-          ? '<a class="btn secondary" href="#admin" data-msg>Admin tools</a>'
+          ? '<a class="btn secondary" href="#admin" data-msg>Admin tools</a><a class="btn secondary" href="#feedback" data-msg>User feedback</a>'
           : filter
             ? '<a class="btn accent" href="#study/' +
               Number(filter) +
@@ -113,7 +116,7 @@ export async function admin(root) {
     root,
     heading(
       'Admin tools',
-      '<a href="#manage" class="btn secondary" data-msg>Manage items &amp; jobs</a>'
+      '<a href="#manage" class="btn secondary" data-msg>Manage items &amp; jobs</a><a href="#feedback" class="btn secondary" data-msg>User feedback</a>'
     ) +
       `<div class="columns"><section class="panel"><h2 data-msg>Import learning items</h2>
     <form id="import">${field('Collection', chooser)}${field('Input format', '<select name="format"><option value="knowledge" data-msg>Knowledge · one item per line</option><option value="passage" data-msg>Passage · preserve line breaks</option><option value="csv" data-msg>Mixed items · CSV file</option></select>')}
@@ -206,4 +209,125 @@ export async function admin(root) {
     },
     root
   );
+}
+
+function fbSnapshot(fb) {
+  const s = fb.snapshot;
+  const units =
+    s.review?.units ?? s.round?.submissions?.find((x) => x.user_id === fb.user.id)?.units ?? [];
+  const answers = s.content?.answers
+    ? `<div class="answers"><h3 data-msg>Answers</h3><ol>${s.content.answers
+        .map((a, i) => `<li>${esc(a)} ${units[i] ? `<small>${msg(units[i])}</small>` : ''}</li>`)
+        .join('')}</ol></div>`
+    : '';
+  return (
+    '<div class="snapshot-box">' +
+    (s.content?.prompt ? `<p class="source">${blank(s.content.prompt)}</p>` : '') +
+    answers +
+    (s.item?.text ? `<h3 data-msg>Source text</h3><p class="source">${esc(s.item.text)}</p>` : '') +
+    (fb.audio_available ? `<audio controls preload="none" src="${fb.audio_url}"></audio>` : '') +
+    `<details><summary data-msg>Debug snapshot</summary><pre>${esc(JSON.stringify(s, null, 2))}</pre></details>` +
+    '</div>'
+  );
+}
+
+function fbCard(fb) {
+  const resolved = fb.status === 'resolved';
+  const ref =
+    fb.scene === 'study'
+      ? msg('Card {n}', { n: fb.card_id }) +
+        (fb.review_id ? ' · ' + msg('Review {n}', { n: fb.review_id }) : '')
+      : msg('Duel {n}', { n: fb.duel_id }) + ' · ' + msg('Round {n}', { n: fb.round_number });
+  const tags =
+    `<span class="tag" data-msg>${esc(fb.scene === 'study' ? 'Study' : 'Duel')}</span>` +
+    fb.categories
+      .map((c) => `<span class="tag" data-msg>${esc(c === 'question' ? 'Question' : 'Grading')}</span>`)
+      .join('') +
+    `<span class="tag status-tag" data-msg>${esc(resolved ? 'Resolved' : 'Open')}</span>`;
+  const pills = fb.reasons
+    .map((r) => `<span class="chip reason">${msg(REASON_LABELS[r] || r)}</span>`)
+    .join('');
+  return (
+    `<article class="fb-card panel${resolved ? ' resolved' : ''}" data-id="${fb.id}">` +
+    `<div class="row-between"><div class="tags">${tags}</div><button class="outline" data-toggle data-msg>${resolved ? 'Reopen' : 'Mark resolved'}</button></div>` +
+    `<small class="meta">#${fb.id} · ${esc(fb.user.name)} · ${dateLabel(fb.created_at, 'datetime')} · ${ref}</small>` +
+    `<div class="chips">${pills}</div>` +
+    fbSnapshot(fb) +
+    '</article>'
+  );
+}
+
+export async function feedbackAdmin(root) {
+  // The query that produced the rows on screen. Requests carry a candidate
+  // query; it is only committed (and rendered) once the request succeeds, so
+  // a failed load can neither lose filters nor skip a page on retry.
+  const committed = { page: 1, scene: '', category: '', reason: '', status: '' };
+  let loads = 0;
+  // The seq of the last successfully rendered list response: a response may
+  // redraw only when it is newer, so a failed newer read (e.g. a failed
+  // Apply) cannot discard an older in-flight reconciliation for the still
+  // committed query, while a successful newer filter/page always wins.
+  let committedSeq = 0;
+  // The in-flight list request: a background refresh — a status write —
+  // waits for it to settle (not succeed: a failed user read keeps its own
+  // error notice) and then re-requests the currently committed query, so a
+  // saved status is reconciled onto the view without discarding anything.
+  let inflight = null;
+  const filterBar = (q) =>
+    '<form class="searchbar panel">' +
+    field('Scene', `<select name="scene"><option value="" data-msg>All scenes</option><option value="study"${q.scene === 'study' ? ' selected' : ''} data-msg>Study</option><option value="duel"${q.scene === 'duel' ? ' selected' : ''} data-msg>Duel</option></select>`) +
+    field('Category', `<select name="category"><option value="" data-msg>All categories</option><option value="question"${q.category === 'question' ? ' selected' : ''} data-msg>Question</option><option value="grading"${q.category === 'grading' ? ' selected' : ''} data-msg>Grading</option></select>`) +
+    field('Reason', '<select name="reason"><option value="" data-msg>All reasons</option>' + FEEDBACK_REASONS.map((r) => `<option value="${r.code}"${q.reason === r.code ? ' selected' : ''} data-msg>${esc(r.label)}</option>`).join('') + '</select>') +
+    field('Status', `<select name="status"><option value="" data-msg>All statuses</option><option value="open"${q.status === 'open' ? ' selected' : ''} data-msg>Open</option><option value="resolved"${q.status === 'resolved' ? ' selected' : ''} data-msg>Resolved</option></select>`) +
+    '<button data-msg>Apply filters</button></form>';
+  async function load(requested) {
+    const mine = ++loads;
+    const run = doLoad(requested, mine);
+    inflight = run;
+    try {
+      await run;
+    } finally {
+      if (inflight === run) inflight = null;
+    }
+  }
+  // The list request itself. The background refresh waits for the in-flight
+  // user request before starting, so the two can never interleave.
+  async function doLoad(requested, mine) {
+    const data = await api('admin/feedback?' + new URLSearchParams(requested));
+    if (mine <= committedSeq) return; // a newer load already rendered
+    Object.assign(committed, requested);
+    committedSeq = mine;
+    render(
+      root,
+      heading('User feedback', '<a class="btn secondary" href="#admin" data-msg>Admin tools</a>') +
+        `<p class="intro"><span class="meta">${msg('{count} / {total}', { count: data.feedback.length, total: data.total })}</span> <code class="cli-hint">python manage.py export_feedback --output ./feedback-dump</code></p>` +
+        filterBar(committed) +
+        '<div class="list">' +
+        (data.feedback.map(fbCard).join('') || empty('No feedback matches these filters.')) +
+        '</div>' +
+        `<div class="actions">${committed.page > 1 ? '<button id="prev" class="outline" data-msg>Previous page</button>' : ''}${committed.page * 25 < data.total ? '<button id="more" class="outline" data-msg>Next page</button>' : ''}</div>`
+    );
+    formAction(
+      '.searchbar',
+      async (e) => {
+        await load({ ...committed, ...Object.fromEntries(new FormData(e.target)), page: 1 });
+      },
+      root
+    );
+    action('#prev', async () => { await load({ ...committed, page: committed.page - 1 }); }, root);
+    action('#more', async () => { await load({ ...committed, page: committed.page + 1 }); }, root);
+    root.querySelectorAll('.fb-card').forEach((el) => {
+      action(
+        '[data-toggle]',
+        async () => {
+          const status = el.classList.contains('resolved') ? 'open' : 'resolved';
+          await api(`admin/feedback/${el.dataset.id}/status`, { status });
+          while (inflight) await inflight.catch(() => {});
+          await load({ ...committed });
+        },
+        el
+      );
+    });
+  }
+  await load({ ...committed });
 }

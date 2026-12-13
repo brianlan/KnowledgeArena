@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -64,7 +65,7 @@ class LanguageTests(TestCase):
         base = Path(__file__).parent / "static" / "arena"
         markup = set()
         prose = set()
-        for name in ("feedback.js", "study.js", "arena.js"):
+        for name in ("feedback.js", "study.js", "admin.js", "app.js", "arena.js"):
             source = (base / name).read_text()
             for pattern in (
                 r'data-msg="([^"]+)"',
@@ -83,12 +84,14 @@ class LanguageTests(TestCase):
                 r"\btext\('([^']+)'",
                 r"\bnotify\('([^']+)'",
                 r"setMessage\([^,]+,\s*'([^']+)'",
+                r"\bfield\('([^']+)'",
                 r"\? '([^']+)'\s*:\s*'([^']+)'",
             ):
                 for match in re.findall(pattern, source):
                     prose.update(match if isinstance(match, tuple) else [match])
             # Dynamic keys are prose-looking; bare identifiers such as the
-            # 'recording'/'accent' class names never need translations.
+            # 'recording'/'accent' class names never need translations, and
+            # HTML fragments captured from ternaries are not message keys.
             prose = {
                 key
                 for key in prose
@@ -105,10 +108,8 @@ class LanguageTests(TestCase):
             re.M,
         ):
             zh_keys.add(quoted or identifier)
-        import html as html_mod
-
         missing = sorted(
-            {u for u in (html_mod.unescape(k) for k in keys - zh_keys) if u not in zh_keys}
+            {u for u in (html.unescape(k) for k in keys - zh_keys) if u not in zh_keys}
         )
         self.assertEqual(missing, [])
 
@@ -1946,6 +1947,582 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         after = trigger.bounding_box()
         self.assertAlmostEqual(box["x"], after["x"], delta=1)
 
+    def test_admin_feedback_page_filters_audio_toggle_and_student_fallback(self):
+        self.open_browser()
+        page = self.page(self.live_server_url, 1280)
+        self.login(page, self.student)
+        self.switch(page, "en")
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+        # The student submits one question report and one grading report
+        # whose verified WAV recording is retained on the server.
+        page.locator(".ghost-feedback").click()
+        panel = page.locator(".feedback-panel")
+        self.expect(panel).to_be_visible()
+        panel.locator(".chip").nth(0).click()
+        panel.locator("[data-feedback-submit]").click()
+        self.expect(panel).to_have_count(0)
+        page.locator("#speak").click()
+        self.expect(page.locator("#cancel-recording")).to_be_visible()
+        with patch("arena.ai.judge", return_value=["complete"]):
+            page.locator("#speak").click()
+            self.expect(page.locator("#next")).to_be_visible()
+        page.locator(".ghost-feedback").click()
+        panel.locator(".chip").nth(3).click()
+        panel.locator("[data-feedback-submit]").click()
+        self.expect(panel).to_have_count(0)
+        # Students are routed safely away from #feedback and see no link.
+        self.expect(page.locator("nav [href='#feedback']")).to_have_count(0)
+        page.evaluate("location.hash = '#feedback'")
+        self.expect(page.locator(".metrics")).to_be_visible()
+
+        # The admin reaches the new page through the #admin header link.
+        admin_page = self.page(self.live_server_url, 1280)
+        self.login(admin_page, self.admin)
+        self.switch(admin_page, "en")
+        # Entry performs exactly one list request (no duplicate startup GET).
+        list_requests = []
+        admin_page.on(
+            "request",
+            lambda r: list_requests.append(r.url)
+            if "/api/admin/feedback" in r.url
+            else None,
+        )
+        admin_page.locator("nav [href='#admin']").click()
+        admin_page.locator(".page-head a[href='#feedback']").click()
+        self.expect(admin_page.locator("h1")).to_have_text("User feedback")
+        self.assertEqual(len(list_requests), 1)
+        self.expect(admin_page.locator(".cli-hint")).to_contain_text("export_feedback")
+        cards = admin_page.locator(".fb-card")
+        self.expect(cards).to_have_count(2)
+        self.expect(admin_page.locator(".intro .meta")).to_have_text("2 / 2")
+        # Newest first: the grading report with its protected audio player.
+        first = cards.nth(0)
+        audio = first.locator("audio")
+        self.expect(audio).to_have_count(1)
+        src = audio.get_attribute("src")
+        self.assertRegex(src, r"/api/admin/feedback/\d+/audio")
+        self.expect(first.locator(".chip")).to_have_text("Correct but marked wrong")
+        first.locator("details summary").click()
+        self.expect(first.locator("pre")).to_contain_text("Say ___ aloud.")
+        # The stream serves the exact retained WAV to this staff session.
+        resp = admin_page.request.get(self.live_server_url + src)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.headers["content-type"], "audio/wav")
+        self.assertTrue(resp.body().startswith(b"RIFF"))
+        # And Chromium actually plays that protected stream natively.
+        audio.evaluate("el => el.play()")
+        admin_page.wait_for_function(
+            "() => { const el = document.querySelector('.fb-card audio');"
+            " return el && (el.ended || el.currentTime > 0.1); }",
+            timeout=5000,
+        )
+        # Reason filter narrows to the grading report only, and the rebuilt
+        # controls keep the committed selection visible.
+        admin_page.locator(".searchbar select[name=reason]").select_option(
+            "correct_marked_wrong"
+        )
+        admin_page.locator(".searchbar button").click()
+        self.expect(cards).to_have_count(1)
+        self.assertEqual(
+            admin_page.locator(".searchbar select[name=reason]").input_value(),
+            "correct_marked_wrong",
+        )
+        # Mark it resolved, then filter by status.
+        admin_page.locator("[data-toggle]").click()
+        self.expect(admin_page.locator(".fb-card.resolved")).to_have_count(1)
+        admin_page.locator(".searchbar select[name=status]").select_option("resolved")
+        # The card count stays 1 across this render; wait for the committed
+        # query response so the next click cannot race the render.
+        with admin_page.expect_response(
+            lambda r: "status=resolved" in r.url and r.request.method == "GET"
+        ):
+            admin_page.locator(".searchbar button").click()
+        self.expect(cards).to_have_count(1)
+        # Applying a second filter preserves the first committed one.
+        self.assertEqual(
+            admin_page.locator(".searchbar select[name=reason]").input_value(),
+            "correct_marked_wrong",
+        )
+        self.assertEqual(
+            admin_page.locator(".searchbar select[name=status]").input_value(),
+            "resolved",
+        )
+        self.expect(admin_page.locator(".fb-card.resolved")).to_have_count(1)
+        # Reopening while filtered leaves the clean empty state.
+        admin_page.locator("[data-toggle]").click()
+        self.expect(admin_page.locator(".empty")).to_be_visible()
+        admin_page.locator(".searchbar select[name=status]").select_option("")
+        admin_page.locator(".searchbar button").click()
+        # The committed reason filter survives the status reset; only the
+        # grading report matches until the reason filter is cleared too.
+        self.expect(cards).to_have_count(1)
+        self.assertEqual(
+            admin_page.locator(".searchbar select[name=reason]").input_value(),
+            "correct_marked_wrong",
+        )
+        admin_page.locator(".searchbar select[name=reason]").select_option("")
+        admin_page.locator(".searchbar button").click()
+        self.expect(cards).to_have_count(2)
+        self.expect(admin_page.locator(".fb-card.resolved")).to_have_count(0)
+        # Every string localizes, including the toggle button.
+        self.switch(admin_page, "zh-CN")
+        self.expect(admin_page.locator("h1")).to_have_text("用户反馈")
+        self.expect(
+            admin_page.locator(".fb-card [data-toggle]").first
+        ).to_have_text("标记为已处理")
+        self.expect(
+            admin_page.locator(".searchbar select[name=status] option:checked")
+        ).to_have_text("全部状态")
+        # The scene reference is built from localized templates, not a
+        # pre-rendered English string from the server.
+        meta = admin_page.locator(".fb-card .meta").first
+        self.expect(meta).to_contain_text("评分")
+        self.assertNotIn("card ", meta.inner_text())
+
+    def test_admin_feedback_pagination_failed_next_retry_and_narrow_snapshot(self):
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+
+        def make_rows():
+            item = Item.objects.create(
+                collection=self.collection,
+                kind="knowledge",
+                title="Extra",
+                text="Ready extras",
+            )
+            card = Card.objects.create(item=item, content=self.content)
+            duel = Duel.objects.create(
+                a=self.admin, b=self.student, scope=[1], size=1, mode="invite"
+            )
+            turn = Round.objects.create(duel=duel, number=1, item=item)
+            for _ in range(26):
+                Feedback.objects.create(
+                    user=self.student,
+                    item=item,
+                    scene="study",
+                    card=card,
+                    categories=["question"],
+                    categories_csv=",question,",
+                    reasons=["trivial_point"],
+                    reasons_csv=",trivial_point,",
+                    snapshot={"scene": "study", "item": {"text": "X" * 340}},
+                    status="open",
+                )
+            Feedback.objects.create(
+                user=self.student,
+                item=item,
+                scene="duel",
+                duel=duel,
+                round=turn,
+                categories=["question"],
+                categories_csv=",question,",
+                reasons=["trivial_point"],
+                reasons_csv=",trivial_point,",
+                snapshot={"scene": "duel", "round": {"number": 1}},
+                status="open",
+            )
+            return duel
+
+        duel = writer.submit(make_rows).result()
+        self.open_browser()
+        admin_page = self.page(self.live_server_url, 1280)
+        self.login(admin_page, self.admin)
+        self.switch(admin_page, "en")
+        admin_page.locator("nav [href='#admin']").click()
+        admin_page.locator(".page-head a[href='#feedback']").click()
+        self.expect(admin_page.locator("h1")).to_have_text("User feedback")
+        self.expect(admin_page.locator(".intro .meta")).to_have_text("25 / 27")
+        cards = admin_page.locator(".fb-card")
+        self.expect(cards).to_have_count(25)
+        # The duel row carries localized numeric identifiers, not English text.
+        self.expect(cards.first.locator(".meta")).to_contain_text(
+            f"Duel {duel.pk} · Round 1"
+        )
+        # A failed Next must neither paint new rows nor skip a page: the
+        # committed query stays page 1 and the retry repeats the same request.
+        blocked = {"hit": False}
+
+        def fail_first_page_two(route):
+            if "page=2" in route.request.url and not blocked["hit"]:
+                blocked["hit"] = True
+                route.abort()
+            else:
+                route.continue_()
+
+        admin_page.route("**/api/admin/feedback*", fail_first_page_two)
+        admin_page.locator("#more").click()
+        self.expect(admin_page.locator("#notice")).not_to_have_text("")
+        self.expect(cards).to_have_count(25)
+        self.expect(admin_page.locator("#more")).to_be_visible()
+        with admin_page.expect_response(
+            lambda r: "page=2" in r.url and r.request.method == "GET"
+        ):
+            admin_page.locator("#more").click()
+        self.expect(cards).to_have_count(2)
+        self.expect(admin_page.locator(".intro .meta")).to_have_text("2 / 27")
+        admin_page.unroute("**/api/admin/feedback*")
+        # Back to page 1 via the committed pager.
+        with admin_page.expect_response(
+            lambda r: "page=1" in r.url and r.request.method == "GET"
+        ):
+            admin_page.locator("#prev").click()
+        self.expect(cards).to_have_count(25)
+        # At phone width a long frozen snapshot must not widen the page, with
+        # the debug disclosure open.
+        narrow = self.page(self.live_server_url, 390)
+        self.login(narrow, self.admin)
+        self.switch(narrow, "en")
+        narrow.locator("nav [href='#admin']").click()
+        narrow.locator(".page-head a[href='#feedback']").click()
+        self.expect(narrow.locator("h1")).to_have_text("User feedback")
+        self.assertLessEqual(
+            narrow.evaluate("document.documentElement.scrollWidth"), 391
+        )
+        narrow.locator(".fb-card").nth(1).locator("details summary").click()
+        self.expect(narrow.locator(".fb-card").nth(1).locator("pre")).to_be_visible()
+        self.assertLessEqual(
+            narrow.evaluate("document.documentElement.scrollWidth"), 391
+        )
+
+    def test_admin_status_refresh_keeps_submitted_filter(self):
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+
+        def make_rows():
+            item = Item.objects.create(
+                collection=self.collection,
+                kind="knowledge",
+                title="Overlap",
+                text="Ready overlap",
+            )
+            card = Card.objects.create(item=item, content=self.content)
+            Feedback.objects.create(
+                user=self.student,
+                item=item,
+                scene="study",
+                card=card,
+                categories=["question"],
+                categories_csv=",question,",
+                reasons=["trivial_point"],
+                reasons_csv=",trivial_point,",
+                snapshot={"scene": "study", "item": {"text": "Ready overlap"}},
+                status="open",
+            )
+            Feedback.objects.create(
+                user=self.student,
+                item=item,
+                scene="study",
+                card=card,
+                categories=["grading"],
+                categories_csv=",grading,",
+                reasons=["correct_marked_wrong"],
+                reasons_csv=",correct_marked_wrong,",
+                snapshot={"scene": "study", "item": {"text": "Ready overlap"}},
+                status="open",
+            )
+
+        writer.submit(make_rows).result()
+        self.open_browser()
+        admin_page = self.page(self.live_server_url, 1280)
+        self.login(admin_page, self.admin)
+        self.switch(admin_page, "en")
+        admin_page.locator("nav [href='#admin']").click()
+        admin_page.locator(".page-head a[href='#feedback']").click()
+        self.expect(admin_page.locator("h1")).to_have_text("User feedback")
+        self.expect(admin_page.locator(".fb-card")).to_have_count(2)
+        from . import feedback as feedback_mod
+
+        real_nickname = feedback_mod.nickname
+
+        def slow_resolved_by(user):
+            # Only the status response names the admin (resolved_by), so the
+            # reply is delayed while everything else stays fast.
+            if user.pk == self.admin.pk:
+                time.sleep(1.5)
+            return real_nickname(user)
+
+        with patch("arena.feedback.nickname", slow_resolved_by):
+            admin_page.locator("[data-toggle]").first.click()
+            # While the status reply is in flight, apply the Grading filter.
+            admin_page.locator(".searchbar select[name=category]").select_option(
+                "grading"
+            )
+            with admin_page.expect_response(
+                lambda r: "category=grading" in r.url and r.request.method == "GET"
+            ):
+                admin_page.locator(".searchbar button").click()
+            self.assertEqual(
+                admin_page.locator(".searchbar select[name=category]").input_value(),
+                "grading",
+            )
+            self.expect(admin_page.locator(".intro .meta")).to_have_text("1 / 1")
+        # The delayed status reply must refresh the latest user query (the
+        # grading filter), never the older unfiltered one.
+        self.expect(admin_page.locator(".intro .meta")).to_have_text(
+            "1 / 1", timeout=6000
+        )
+        self.assertEqual(
+            admin_page.locator(".searchbar select[name=category]").input_value(),
+            "grading",
+        )
+        self.expect(admin_page.locator(".fb-card")).to_have_count(1)
+        self.expect(admin_page.locator(".fb-card.resolved")).to_have_count(1)
+
+    def test_admin_failed_refresh_keeps_successful_apply(self):
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+
+        def make_rows():
+            item = Item.objects.create(
+                collection=self.collection,
+                kind="knowledge",
+                title="Overlap",
+                text="Ready overlap",
+            )
+            card = Card.objects.create(item=item, content=self.content)
+            Feedback.objects.create(
+                user=self.student,
+                item=item,
+                scene="study",
+                card=card,
+                categories=["question"],
+                categories_csv=",question,",
+                reasons=["trivial_point"],
+                reasons_csv=",trivial_point,",
+                snapshot={"scene": "study", "item": {"text": "Ready overlap"}},
+                status="open",
+            )
+            Feedback.objects.create(
+                user=self.student,
+                item=item,
+                scene="study",
+                card=card,
+                categories=["grading"],
+                categories_csv=",grading,",
+                reasons=["correct_marked_wrong"],
+                reasons_csv=",correct_marked_wrong,",
+                snapshot={"scene": "study", "item": {"text": "Ready overlap"}},
+                status="open",
+            )
+
+        writer.submit(make_rows).result()
+        self.open_browser()
+        admin_page = self.page(self.live_server_url, 1280)
+        self.login(admin_page, self.admin)
+        self.switch(admin_page, "en")
+        admin_page.locator("nav [href='#admin']").click()
+        admin_page.locator(".page-head a[href='#feedback']").click()
+        self.expect(admin_page.locator("h1")).to_have_text("User feedback")
+        self.expect(admin_page.locator(".fb-card")).to_have_count(2)
+        # Park the successful status write and the successful Apply reply.
+        parked_status = []
+        parked_list = []
+
+        def park_status(route):
+            parked_status.append((route, route.fetch()))
+
+        def park_list(route):
+            if parked_list:
+                route.continue_()
+                return
+            parked_list.append((route, route.fetch()))
+
+        admin_page.route("**/api/admin/feedback/*/status", park_status)
+        admin_page.route("**/api/admin/feedback*", park_list)
+        self.addCleanup(lambda: admin_page.unroute("**/api/admin/feedback/*/status"))
+        self.addCleanup(lambda: admin_page.unroute("**/api/admin/feedback*"))
+        admin_page.locator("[data-toggle]").first.click()
+        deadline = time.time() + 5
+        while not parked_status and time.time() < deadline:
+            admin_page.wait_for_timeout(50)
+        self.assertTrue(parked_status, "the status reply was never captured")
+        admin_page.locator(".searchbar select[name=category]").select_option("grading")
+        admin_page.locator(".searchbar button").click()
+        deadline = time.time() + 5
+        while not parked_list and time.time() < deadline:
+            admin_page.wait_for_timeout(50)
+        self.assertTrue(parked_list, "the apply reply was never captured")
+
+        def fail_refresh(route):
+            route.abort()
+
+        admin_page.route("**/api/admin/feedback*", fail_refresh)
+        self.addCleanup(lambda: admin_page.unroute("**/api/admin/feedback*"))
+        # Deliver the status reply: the refresh it triggers must wait for the
+        # in-flight Apply to settle, then fail without discarding anything.
+        parked_status[0][0].fulfill(response=parked_status[0][1])
+        # Deliver the successful Apply reply: it must commit without another
+        # click even though the refresh failed in between.
+        parked_list[0][0].fulfill(response=parked_list[0][1])
+        self.expect(admin_page.locator(".intro .meta")).to_have_text("1 / 1")
+        self.assertEqual(
+            admin_page.locator(".searchbar select[name=category]").input_value(),
+            "grading",
+        )
+        self.expect(admin_page.locator(".fb-card")).to_have_count(1)
+        self.expect(admin_page.locator(".fb-card.resolved")).to_have_count(1)
+        # The failed refresh surfaced its error without touching the list.
+        self.expect(admin_page.locator("#notice")).to_be_visible()
+
+    def test_admin_failed_user_read_keeps_saved_status(self):
+        card = self.item.cards.first()
+        Feedback.objects.create(
+            user=self.student,
+            item=self.item,
+            scene="study",
+            card=card,
+            categories=["question"],
+            categories_csv=",question,",
+            reasons=["trivial_point"],
+            reasons_csv=",trivial_point,",
+            snapshot={"scene": "study", "item": {"text": self.item.text}},
+            status="open",
+        )
+        Feedback.objects.create(
+            user=self.student,
+            item=self.item,
+            scene="study",
+            card=card,
+            categories=["grading"],
+            categories_csv=",grading,",
+            reasons=["correct_marked_wrong"],
+            reasons_csv=",correct_marked_wrong,",
+            snapshot={"scene": "study", "item": {"text": self.item.text}},
+            status="open",
+        )
+        self.open_browser()
+        admin_page = self.page(self.live_server_url, 1280)
+        self.login(admin_page, self.admin)
+        self.switch(admin_page, "en")
+        admin_page.locator("nav [href='#admin']").click()
+        admin_page.locator(".page-head a[href='#feedback']").click()
+        self.expect(admin_page.locator("h1")).to_have_text("User feedback")
+        self.expect(admin_page.locator(".fb-card")).to_have_count(2)
+        # Park the successful status write and the pending user Apply read.
+        parked_status = []
+        parked_list = []
+
+        def park_status(route):
+            parked_status.append((route, route.fetch()))
+
+        def park_list(route):
+            if parked_list:
+                route.continue_()
+                return
+            parked_list.append((route, route.fetch()))
+
+        admin_page.route("**/api/admin/feedback/*/status", park_status)
+        admin_page.route("**/api/admin/feedback*", park_list)
+        self.addCleanup(lambda: admin_page.unroute("**/api/admin/feedback/*/status"))
+        self.addCleanup(lambda: admin_page.unroute("**/api/admin/feedback*"))
+        admin_page.locator("[data-toggle]").first.click()
+        deadline = time.time() + 5
+        while not parked_status and time.time() < deadline:
+            admin_page.wait_for_timeout(50)
+        self.assertTrue(parked_status, "the status reply was never captured")
+        admin_page.locator(".searchbar select[name=category]").select_option("grading")
+        admin_page.locator(".searchbar button").click()
+        deadline = time.time() + 5
+        while not parked_list and time.time() < deadline:
+            admin_page.wait_for_timeout(50)
+        self.assertTrue(parked_list, "the apply read was never captured")
+        # Deliver the saved write, then fail only the pending user read: the
+        # status handler must settle it without inheriting the error and
+        # reconcile the saved status on the committed page — no extra click.
+        parked_status[0][0].fulfill(response=parked_status[0][1])
+        parked_list[0][0].abort()
+        # The refresh render is the sync point: the entry render shows no
+        # resolved card, so this expect waits for the reconciled view.
+        self.expect(admin_page.locator(".fb-card.resolved")).to_have_count(1)
+        self.expect(admin_page.locator(".intro .meta")).to_have_text("2 / 2")
+        self.assertEqual(
+            admin_page.locator(".searchbar select[name=category]").input_value(),
+            "",
+        )
+        self.expect(admin_page.locator(".fb-card")).to_have_count(2)
+        # The failed user read owns its error notice; its query is not applied.
+        self.expect(admin_page.locator("#notice")).to_be_visible()
+
+    def test_admin_failed_apply_keeps_successful_refresh(self):
+        card = self.item.cards.first()
+        Feedback.objects.create(
+            user=self.student,
+            item=self.item,
+            scene="study",
+            card=card,
+            categories=["question"],
+            categories_csv=",question,",
+            reasons=["trivial_point"],
+            reasons_csv=",trivial_point,",
+            snapshot={"scene": "study", "item": {"text": self.item.text}},
+            status="open",
+        )
+        Feedback.objects.create(
+            user=self.student,
+            item=self.item,
+            scene="study",
+            card=card,
+            categories=["grading"],
+            categories_csv=",grading,",
+            reasons=["correct_marked_wrong"],
+            reasons_csv=",correct_marked_wrong,",
+            snapshot={"scene": "study", "item": {"text": self.item.text}},
+            status="open",
+        )
+        self.open_browser()
+        admin_page = self.page(self.live_server_url, 1280)
+        self.login(admin_page, self.admin)
+        self.switch(admin_page, "en")
+        admin_page.locator("nav [href='#admin']").click()
+        admin_page.locator(".page-head a[href='#feedback']").click()
+        self.expect(admin_page.locator("h1")).to_have_text("User feedback")
+        self.expect(admin_page.locator(".fb-card")).to_have_count(2)
+        # Commit the Open filter so the saved status changes membership.
+        admin_page.locator(".searchbar select[name=status]").select_option("open")
+        admin_page.locator(".searchbar button").click()
+        self.expect(admin_page.locator(".intro .meta")).to_have_text("2 / 2")
+        # The real status write finishes; its reconciliation GET is parked.
+        parked_list = []
+
+        def park_list(route):
+            if parked_list:
+                route.continue_()
+                return
+            parked_list.append((route, route.fetch()))
+
+        admin_page.route("**/api/admin/feedback*", park_list)
+        self.addCleanup(lambda: admin_page.unroute("**/api/admin/feedback*"))
+        admin_page.locator("[data-toggle]").first.click()
+        deadline = time.time() + 5
+        while not parked_list and time.time() < deadline:
+            admin_page.wait_for_timeout(50)
+        self.assertTrue(parked_list, "the refresh reply was never captured")
+
+        def fail_apply(route):
+            fail_armed["on"] = False
+            route.abort()
+
+        fail_armed = {"on": True}
+        admin_page.route("**/api/admin/feedback*", fail_apply)
+        self.addCleanup(lambda: admin_page.unroute("**/api/admin/feedback*"))
+        # Start Apply Grading while the refresh is outstanding and fail only
+        # its GET.
+        admin_page.locator(".searchbar select[name=category]").select_option("grading")
+        admin_page.locator(".searchbar button").click()
+        # Release the successful refresh: the newer read failed without
+        # rendering, so the reconciliation for the still committed Open query
+        # must win — the saved row leaves the list with the correct total.
+        parked_list[0][0].fulfill(response=parked_list[0][1])
+        self.expect(admin_page.locator(".intro .meta")).to_have_text("1 / 1")
+        self.expect(admin_page.locator(".fb-card")).to_have_count(1)
+        self.expect(admin_page.locator(".fb-card.resolved")).to_have_count(0)
+        # The failed Apply is not silently applied and keeps its error.
+        self.assertEqual(
+            admin_page.locator(".searchbar select[name=category]").input_value(),
+            "",
+        )
+        self.expect(admin_page.locator("#notice")).to_be_visible()
     def test_duel_reveal_pause_polling_safe_drawer_and_finished_review(self):
         duel = Duel.objects.create(
             a=self.admin,
