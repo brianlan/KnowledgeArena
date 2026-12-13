@@ -15,12 +15,14 @@ export const FEEDBACK_REASONS = [
 
 // Stateless render helpers: the host view owns {open, selected, submitted,
 // submitting} state so re-renders (e.g. duel polling) never lose drawer state.
-export function feedbackTrigger(count = 0) {
+export function feedbackTrigger(count = 0, disabled = false) {
   const label = count ? msg('⚑ Reported ({n})', { n: count }) : msg('⚑ Feedback');
   return (
     '<button type="button" class="ghost-feedback' +
     (count ? ' reported' : '') +
-    '" aria-haspopup="true" aria-expanded="false">' +
+    '" aria-haspopup="true" aria-expanded="false"' +
+    (disabled ? ' disabled' : '') +
+    '>' +
     label +
     '</button>'
   );

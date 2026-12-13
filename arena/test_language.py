@@ -3085,7 +3085,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(round_item.locator(".tag.reported")).to_have_text("⚑ 2")
         self.assertEqual(room_gets, [])
 
-    def test_duel_late_pause_reply_keeps_open_drawer_selection(self):
+    def test_duel_reopen_pause_posts_once_and_cancel_stays_closed(self):
         # A settled reveal fixture keeps the focus on reply ordering.
         duel = Duel.objects.create(
             a=self.admin,
@@ -3140,9 +3140,12 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         second.locator("[data-feedback-cancel]").click()
         self.expect(second.locator(".feedback-panel")).to_have_count(0)
         held_pause = []
+        pause_posts = []
         pause_held = {"on": True}
 
         def hold_pause(route):
+            if "feedback_pause" in (route.request.post_data or ""):
+                pause_posts.append(route.request.post_data)
             if (
                 not pause_held["on"]
                 or "feedback_pause" not in (route.request.post_data or "")
@@ -3159,26 +3162,46 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         while not held_pause and time.time() < deadline:
             second.wait_for_timeout(50)
         self.assertTrue(held_pause, "the reopen pause was never captured")
-        # Deliver the older report: its badge redraw re-enables the trigger.
+        # Deliver the older report: the badge redraw must render the trigger
+        # unavailable while the opening is in flight, so one opening can
+        # never send a second pause POST that could later defeat a Cancel.
         parked_report[0][0].fulfill(response=parked_report[0][1])
         self.expect(second.locator(".ghost-feedback")).to_have_text("⚑ Reported (1)")
-        # A further click opens the drawer while the first pause is pending.
-        second.locator(".ghost-feedback").click()
-        self.expect(second.locator(".feedback-panel")).to_be_visible()
-        self.press_chip(second, "too_many_blanks")
-        # Deliver the older pause reply: it is stale now and must not
-        # re-initialize the open drawer or replace its selection.
+        self.expect(second.locator(".ghost-feedback")).to_be_disabled()
+        # Confirm the held pause: the confirming snapshot opens the drawer.
         held_pause[0].fulfill(response=held_pause[0].fetch())
         self.expect(second.locator(".feedback-panel")).to_be_visible()
-        self.expect(
-            second.locator('.feedback-panel .chip[data-code="too_many_blanks"]')
-        ).to_have_attribute("aria-pressed", "true")
-        # Submitting sends exactly the fresh selection, never an emptied one.
+        # The fresh selection still saves with its own payload.
+        self.press_chip(second, "too_many_blanks")
         second.locator("[data-feedback-submit]").click()
         self.expect(second.locator(".feedback-panel")).to_have_count(0)
         self.expect(second.locator(".ghost-feedback")).to_have_text("⚑ Reported (2)")
         self.assertIn("too_many_blanks", posted[-1])
         self.assertNotIn("trivial_point", posted[-1])
+        self.assertEqual(len(pause_posts), 1, "the opening sent two pause POSTs")
+        # Reopen once and cancel: with no outstanding pause request the
+        # drawer must stay closed and the server must stay unpaused.
+        second.locator(".ghost-feedback").click()
+        self.expect(second.locator(".feedback-panel")).to_be_visible()
+        second.locator("[data-feedback-cancel]").click()
+        self.expect(second.locator(".feedback-panel")).to_have_count(0)
+        held_polls = []
+
+        def hold_room(route):
+            held_polls.append((route, route.fetch()))
+
+        second.route("**/api/arena/*", hold_room)
+        self.addCleanup(lambda: second.unroute("**/api/arena/*"))
+        deadline = time.time() + 5
+        while not held_polls and time.time() < deadline:
+            second.wait_for_timeout(50)
+        self.assertTrue(held_polls, "the post-cancel poll was never captured")
+        payload = json.loads(held_polls[0][1].text())
+        self.assertFalse(payload["pause"]["me_paused"], "the server reinstated the pause")
+        held_polls[0][0].fulfill(response=held_polls[0][1])
+        self.expect(second.locator(".feedback-panel")).to_have_count(0)
+        second.wait_for_timeout(1000)
+        self.expect(second.locator(".feedback-panel")).to_have_count(0)
 
     def test_duel_finished_failure_keeps_retry_enabled_after_redraw(self):
         duel = Duel.objects.create(
