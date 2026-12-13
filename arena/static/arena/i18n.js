@@ -57,7 +57,7 @@ export function setMessage(el, key, args) {
 export function dateLabel(value, format) {
   return '<time datetime="' + esc(value) + '" data-format="' + format + '"></time>';
 }
-function localize(root) {
+export function localize(root) {
   for (const el of root.querySelectorAll('[data-msg], [data-msg-aria], time[data-format]')) {
     const args = el.dataset.args ? JSON.parse(el.dataset.args) : {};
     if (el.hasAttribute('data-msg')) {

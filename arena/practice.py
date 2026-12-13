@@ -12,7 +12,8 @@ from fsrs import Rating, Scheduler
 
 from . import ai
 from .common import Problem, audio_file, endpoint, integer, scope
-from .models import Card, Progress, Review, Study
+from .feedback import REASON_ORDER
+from .models import Card, Feedback, Progress, Review, Study
 
 scheduler = Scheduler()
 LABELS = {
@@ -41,6 +42,15 @@ def eligible(user, collections, count=20):
     return picked
 
 
+def reported_reasons(user, card):
+    order = {reason: index for index, reason in enumerate(REASON_ORDER)}
+    codes = set()
+    rows = Feedback.objects.filter(user=user, scene="study", card=card).only("reasons")
+    for row in rows:
+        codes.update(row.reasons)
+    return sorted(codes, key=order.__getitem__)
+
+
 def snapshot(study):
     while study.position < len(study.cards):
         card = Card.objects.select_related("item__collection").get(
@@ -56,9 +66,13 @@ def snapshot(study):
                 "type": card.item.kind,
                 "collection": card.item.collection.name,
                 "back": study.result,
+                "card_id": card.pk,
+                "reported_reasons": reported_reasons(study.user, card),
             }
             if study.result:
                 data["title"] = card.item.title
+                data["review_id"] = study.result["review_id"]
+                data["can_grade_feedback"] = study.result["grade"] != "A"
             return data
         study.position += 1
         study.save(update_fields=["position"])
@@ -113,7 +127,7 @@ def record(study, card, letter, units, elapsed, digest="", meta=None):
     memory, _ = scheduler.review_card(memory, rating, review_datetime=now)
     progress.memory, progress.due = memory.to_dict(), memory.due
     progress.save()
-    Review.objects.create(
+    review = Review.objects.create(
         user=study.user,
         card=card,
         grade=letter,
@@ -129,6 +143,7 @@ def record(study, card, letter, units, elapsed, digest="", meta=None):
         "label": LABELS[letter],
         "units": units,
         "due": memory.due.isoformat(),
+        "review_id": review.pk,
     }
     study.claim = ""
     study.save()

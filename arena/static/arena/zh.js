@@ -320,5 +320,22 @@ export const zh = {
   'Use at most {n} characters.': '最多可输入 {n} 个字符。',
   'Enter a number of at least {n}.': '请输入不小于 {n} 的数。',
   'Enter a number no greater than {n}.': '请输入不大于 {n} 的数。',
-  'Enter a valid value.': '请输入有效的值。'
+  'Enter a valid value.': '请输入有效的值。',
+  '⚑ Feedback': '⚑ 反馈',
+  '⚑ Reported ({n})': '⚑ 已反馈 ({n})',
+  'Question issues': '题目问题',
+  'Grading issues': '判题问题',
+  'Key point not important': '考点不关键不重要',
+  'Too many blanks': '空数太多',
+  'Too much content in one blank': '一个空里需要填的内容过多',
+  'Correct but marked wrong': '答对但判我错',
+  'Half right should count as correct': '答对一半也应该算我对',
+  '✓ Sent': '✓ 已提交',
+  Cancel: '取消',
+  'Submit feedback ({n})': '提交反馈 ({n})',
+  'Feedback submitted': '反馈已提交',
+  'Your voice recording for this answer will be attached to help debug grading.':
+    '提交判题反馈时，将附带本次语音录音供事后排查。',
+  'Local recording unavailable (e.g. after page reload). Text & grading snapshot will still be saved.':
+    '未检测到本地录音缓存（如刷新过页面），将仅保存文字与判题快照。',
 };

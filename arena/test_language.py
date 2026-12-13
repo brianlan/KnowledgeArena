@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from unittest import skipUnless
@@ -16,6 +17,7 @@ from .models import (
     Card,
     Collection,
     Duel,
+    Feedback,
     Item,
     LanguagePreference,
     Round,
@@ -56,6 +58,46 @@ class LanguageTests(TestCase):
         result = post(self.client, "language", {"user": second.id, "language": "en"})
         self.assertEqual(result.json(), {"language": "en"})
         self.assertFalse(LanguagePreference.objects.filter(user=second).exists())
+
+    def test_feedback_drawer_strings_have_chinese_translations(self):
+        base = Path(__file__).parent / "static" / "arena"
+        markup = set()
+        prose = set()
+        for name in ("feedback.js", "study.js"):
+            source = (base / name).read_text()
+            for pattern in (
+                r'data-msg="([^"]+)"',
+                r"data-msg>([^<]+)<",
+                r"label: '([^']+)'",
+            ):
+                markup.update(re.findall(pattern, source))
+            for pattern in (
+                r"\bmsg\('([^']+)'",
+                r"\btext\('([^']+)'",
+                r"\bnotify\('([^']+)'",
+                r"setMessage\([^,]+,\s*'([^']+)'",
+                r"\? '([^']+)'\s*:\s*'([^']+)'",
+            ):
+                for match in re.findall(pattern, source):
+                    prose.update(match if isinstance(match, tuple) else [match])
+            # Dynamic keys are prose-looking; bare identifiers such as the
+            # 'recording'/'accent' class names never need translations.
+            prose = {
+                key
+                for key in prose
+                if re.search(r"\w", key) and (" " in key or not key.isascii())
+            }
+        keys = markup | prose
+        zh_keys = set()
+        for quoted, identifier in re.findall(
+            r"^\s*(?:'((?:[^'\\]|\\.)*)'|([A-Za-z_$][\w$]*))\s*:",
+            (base / "zh.js").read_text(),
+            re.M,
+        ):
+            zh_keys.add(quoted or identifier)
+        missing = sorted(keys - zh_keys)
+        self.assertEqual(missing, [])
+
 
 
 @skipUnless(
@@ -212,7 +254,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         page.locator("nav [href='#study']").click()
         page.locator("#setup button.accent").click()
         self.expect(page.locator("#main .row-between strong")).to_have_text("Library")
-        self.expect(page.locator(".study-card .eyebrow")).to_have_text("知识点")
+        self.expect(page.locator(".study-card .eyebrow")).to_contain_text("知识点")
         self.expect(page.locator(".study-card")).not_to_contain_text("Sign in")
         self.expect(page.locator("#cancel-recording")).to_be_hidden()
         page.locator("#speak").click()
@@ -223,7 +265,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(page.locator("#skip")).to_be_hidden()
         self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
         self.switch(page, "en")
-        self.expect(page.locator(".study-card .eyebrow")).to_have_text("Knowledge")
+        self.expect(page.locator(".study-card .eyebrow")).to_contain_text("Knowledge")
         self.expect(page.locator(".study-card")).not_to_contain_text("Sign in")
         self.expect(page.locator("#speak")).to_have_text("Stop & submit")
         self.expect(page.locator("#cancel-recording")).to_have_text("Cancel recording")
@@ -248,7 +290,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             self.assertEqual(study_requests, [])
             judge.assert_not_called()
             self.switch(page, "zh-CN")
-            self.expect(page.locator(".study-card .eyebrow")).to_have_text("知识点")
+            self.expect(page.locator(".study-card .eyebrow")).to_contain_text("知识点")
             self.expect(page.locator(".study-card")).not_to_contain_text("Sign in")
             self.expect(page.locator("#speak")).to_have_text("语音作答")
             self.switch(page, "en")
@@ -262,7 +304,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             self.assertEqual(len(study_requests), 1)
             judge.assert_called_once()
         self.switch(page, "zh-CN")
-        self.expect(page.locator(".study-card .eyebrow")).to_have_text(
+        self.expect(page.locator(".study-card .eyebrow")).to_contain_text(
             "知识点 · Sign in"
         )
         self.expect(page.locator(".study-card .badge")).to_contain_text("回忆")
@@ -270,7 +312,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(page.locator(".answers li")).to_contain_text("Ready")
         self.expect(page.locator(".answers .source")).to_have_text("Sign in")
         self.switch(page, "en")
-        self.expect(page.locator(".study-card .eyebrow")).to_have_text(
+        self.expect(page.locator(".study-card .eyebrow")).to_contain_text(
             "Knowledge · Sign in"
         )
 
@@ -327,7 +369,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         _, zh_kind, _, title = cases_by_snippet[
             next(k for k in cases_by_snippet if k in skipped_q)
         ]
-        self.expect(page.locator(".study-card .eyebrow")).to_have_text(zh_kind)
+        self.expect(page.locator(".study-card .eyebrow")).to_contain_text(zh_kind)
         if title:
             self.expect(page.locator(".study-card")).not_to_contain_text(title)
 
@@ -345,15 +387,15 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             self.expect(page.locator("#main .row-between strong")).to_have_text(
                 collection
             )
-            self.expect(page.locator(".study-card .eyebrow")).to_have_text(zh_kind)
+            self.expect(page.locator(".study-card .eyebrow")).to_contain_text(zh_kind)
             self.expect(page.locator(".study-card")).not_to_contain_text(
                 "Unique Knowledge Title"
             )
             self.expect(page.locator(".study-card")).not_to_contain_text("早发白帝城")
             self.switch(page, "en")
-            self.expect(page.locator(".study-card .eyebrow")).to_have_text(en_kind)
+            self.expect(page.locator(".study-card .eyebrow")).to_contain_text(en_kind)
             page.reload()
-            self.expect(page.locator(".study-card .eyebrow")).to_have_text(en_kind)
+            self.expect(page.locator(".study-card .eyebrow")).to_contain_text(en_kind)
             if title:
                 self.expect(page.locator(".study-card")).not_to_contain_text(title)
 
@@ -361,15 +403,15 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             self.expect(page.locator(".answers")).to_be_visible()
             expected_en_back = f"{en_kind} · {title}" if title else en_kind
             expected_zh_back = f"{zh_kind} · {title}" if title else zh_kind
-            self.expect(page.locator(".study-card .eyebrow")).to_have_text(
+            self.expect(page.locator(".study-card .eyebrow")).to_contain_text(
                 expected_en_back
             )
             page.reload()
-            self.expect(page.locator(".study-card .eyebrow")).to_have_text(
+            self.expect(page.locator(".study-card .eyebrow")).to_contain_text(
                 expected_en_back
             )
             self.switch(page, "zh-CN")
-            self.expect(page.locator(".study-card .eyebrow")).to_have_text(
+            self.expect(page.locator(".study-card .eyebrow")).to_contain_text(
                 expected_zh_back
             )
 
@@ -767,7 +809,6 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         page.locator("#skip").click()
         deadline = 0
         while not held_skips and deadline < 50:
-            page.wait_for_timeout(20)
             deadline += 1
         self.assertEqual(len(held_skips), 1)
         self.expect(page.locator("#speak")).to_be_disabled()
@@ -1335,3 +1376,100 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(second.locator(".study-card")).to_contain_text("对手回答为半对（+3 秒罚时）。")
         self.expect(second.locator(".study-card")).not_to_contain_text("拿下")
         self.assertLessEqual(second.evaluate("document.documentElement.scrollWidth"), 320)
+
+    def test_study_feedback_drawer_front_speak_and_forgot(self):
+        second = Item.objects.create(
+            collection=self.collection, kind="knowledge", text="Second ready item"
+        )
+        Card.objects.create(
+            item=second,
+            content={
+                "prompt": "Say the ___ aloud.",
+                "answers": ["Second"],
+                "explanation": "Second",
+            },
+        )
+        self.open_browser()
+        page = self.page(self.live_server_url, 390)
+        self.login(page, self.student)
+        self.switch(page, "en")
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+        trigger = page.locator(".ghost-feedback")
+        self.expect(trigger).to_be_visible()
+        # Front: question chips only, no audio notice, submit starts disabled.
+        trigger.click()
+        panel = page.locator(".feedback-panel")
+        self.expect(panel).to_be_visible()
+        self.expect(panel.locator(".chip")).to_have_count(3)
+        self.expect(panel.locator(".audio-note")).to_have_count(0)
+        submit = panel.locator("[data-feedback-submit]")
+        self.expect(submit).to_be_disabled()
+        panel.locator(".chip").nth(0).click()
+        panel.locator(".chip").nth(1).click()
+        self.expect(submit).to_have_text("Submit feedback (2)")
+        submit.click()
+        self.expect(page.locator("#notice")).to_have_text("Feedback submitted")
+        self.expect(trigger).to_have_text("⚑ Reported (2)")
+        self.expect(panel).to_have_count(0)
+        # Reopen: submitted chips are disabled and marked as sent.
+        trigger.click()
+        self.expect(panel.locator(".chip.sent")).to_have_count(2)
+        self.expect(panel.locator(".chip.sent").nth(0)).to_be_disabled()
+        # Switching language translates the open drawer in place.
+        self.switch(page, "zh-CN")
+        self.expect(panel.locator(".feedback-group-label")).to_have_text("题目问题")
+        self.expect(panel.locator(".chip.sent").nth(0)).to_contain_text("✓ 已提交")
+        self.expect(trigger).to_have_text("⚑ 已反馈 (2)")
+        # Speak back: grading chips and the audio-attached notice appear.
+        page.locator("#speak").click()
+        self.expect(page.locator("#cancel-recording")).to_be_visible()
+        with patch("arena.ai.judge", return_value=["complete"]):
+            page.locator("#speak").click()
+            self.expect(page.locator("#next")).to_be_visible()
+        self.expect(trigger).to_have_text("⚑ 已反馈 (2)")
+        page.locator(".ghost-feedback").click()
+        self.expect(panel.locator(".chip")).to_have_count(5)
+        self.expect(panel.locator(".audio-note")).to_contain_text("将附带本次语音录音")
+        grading = panel.locator(".chip").nth(3)
+        self.expect(grading).to_have_attribute("aria-pressed", "false")
+        grading.click()
+        panel.locator("[data-feedback-submit]").click()
+        # The drawer closes synchronously once the POST succeeds.
+        self.expect(panel).to_have_count(0)
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+        self.assertTrue(
+            writer.submit(
+                lambda: Feedback.objects.filter(
+                    scene="study", audio_available=True
+                ).exists()
+            ).result()
+        )
+        # Reload degrades to the no-local-audio notice; reasons persist.
+        page.reload()
+        self.switch(page, "zh-CN")
+        trigger = page.locator(".ghost-feedback")
+        self.expect(trigger).to_have_text("⚑ 已反馈 (3)")
+        trigger.click()
+        self.expect(panel.locator(".audio-note")).to_contain_text("未检测到本地录音缓存")
+        # A supplemental grading reason still succeeds without local audio.
+        panel.locator(".chip").nth(4).click()
+        panel.locator("[data-feedback-submit]").click()
+        self.expect(panel).to_have_count(0)
+        self.expect(trigger).to_have_text("⚑ 已反馈 (4)")
+        counts = writer.submit(
+            lambda: list(Feedback.objects.values_list("audio_available", flat=True))
+        ).result()
+        # Session shuffling decides which item leads, but every row belongs
+        # to the card that was reported: one audio row, one degraded row.
+        self.assertEqual(sorted(counts, reverse=True), [True, False, False])
+        # Forgot back: the grading group is hidden entirely.
+        page.locator("#next").click()
+        page.locator("#forgot").click()
+        page.locator(".ghost-feedback").click()
+        self.expect(panel.locator(".chip")).to_have_count(3)
+        self.expect(panel.locator(".audio-note")).to_have_count(0)
+        self.assertEqual(
+            writer.submit(lambda: Feedback.objects.count()).result(), 3
+        )
