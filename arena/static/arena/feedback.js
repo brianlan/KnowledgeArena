@@ -15,12 +15,14 @@ export const FEEDBACK_REASONS = [
 
 // Stateless render helpers: the host view owns {open, selected, submitted,
 // submitting} state so re-renders (e.g. duel polling) never lose drawer state.
-export function feedbackTrigger(count = 0) {
+export function feedbackTrigger(count = 0, disabled = false) {
   const label = count ? msg('⚑ Reported ({n})', { n: count }) : msg('⚑ Feedback');
   return (
     '<button type="button" class="ghost-feedback' +
     (count ? ' reported' : '') +
-    '" aria-haspopup="true" aria-expanded="false">' +
+    '" aria-haspopup="true" aria-expanded="false"' +
+    (disabled ? ' disabled' : '') +
+    '>' +
     label +
     '</button>'
   );
@@ -108,21 +110,37 @@ export function bindFeedbackPanel(panel, { selected, isPending = () => false, on
       onCancel();
       return;
     }
-    if (event.target.closest('[data-feedback-submit]')) onSubmit();
+    if (event.target.closest('[data-feedback-submit]')) {
+      // Live lock: check the host's pending state at request start, disable
+      // immediately, and re-derive the lock when the attempt settles so a
+      // failure re-enables Submit without waiting for a re-render.
+      if (isPending() || !selected.size) return;
+      submitBtn.disabled = true;
+      Promise.resolve(onSubmit()).finally(() => refresh());
+      return;
+    }
   });
 }
 
-export function submitFeedback({ scene, cardId, reviewId, reasons, audio }) {
+export function submitFeedback({ scene, cardId, reviewId, duelId, roundId, reasons, audio }) {
+  const duel = scene === 'duel';
   if (audio) {
     const body = new FormData();
     body.set('scene', scene);
-    body.set('card_id', cardId);
-    if (reviewId) body.set('review_id', reviewId);
+    if (duel) {
+      body.set('duel_id', duelId);
+      body.set('round_id', roundId);
+    } else {
+      body.set('card_id', cardId);
+      if (reviewId) body.set('review_id', reviewId);
+    }
     body.set('reasons', reasons.join(','));
     body.set('audio', audio, 'answer.wav');
     return api('feedback', body);
   }
-  const body = { scene, card_id: cardId, reasons };
-  if (reviewId) body.review_id = reviewId;
+  const body = duel
+    ? { scene, duel_id: duelId, round_id: roundId, reasons }
+    : { scene, card_id: cardId, reasons };
+  if (!duel && reviewId) body.review_id = reviewId;
   return api('feedback', body);
 }

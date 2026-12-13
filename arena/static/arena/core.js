@@ -70,7 +70,7 @@ export const blank = (text) =>
     )
     .join('');
 export function back(content, units = []) {
-  return `<div class="answers"><h3 data-msg>Answers</h3><ol>${content.answers.map((a, i) => `<li>${esc(a)} ${units[i] ? `<small>${msg(units[i])}</small>` : ''}</li>`).join('')}</ol><h3 data-msg>Explanation</h3><p class="source">${esc(content.explanation)}</p></div>`;
+  return `<div class="answers"><h3 data-msg>Answers</h3><ol>${content.answers.map((a, i) => `<li>${esc(a)} ${units[i] ? `<small class="unit-pill">${msg(units[i])}</small>` : ''}</li>`).join('')}</ol><h3 data-msg>Explanation</h3><p class="source">${esc(content.explanation)}</p></div>`;
 }
 export function listen(element, event, fn, available = () => true) {
   element?.addEventListener(event, async (e) => {

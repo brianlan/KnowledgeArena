@@ -10,6 +10,7 @@ from django.conf import settings
 from django.db import transaction
 from django.http import QueryDict
 from django.db.models import Q
+from django.utils import timezone
 
 from .common import Problem, audio_file, endpoint, integer
 from .models import Card, Duel, Feedback, Review, Round, Submission, Study
@@ -257,6 +258,20 @@ def submit(request):
                 audio_available=keep_audio,
                 status="open",
             )
+            if scene == "duel":
+                # Re-read the duel inside this write transaction: the release
+                # is the same atomic current-round transition the resume
+                # action uses, so two concurrent submits cannot double-count
+                # a pause budget or skip the shared resume buffer, and a
+                # report for an earlier round never unpauses the current
+                # reveal.
+                from . import duels
+
+                room_duel = Duel.objects.get(pk=duel.pk)
+                duels.advance(room_duel, timezone.now())
+                duels.release_pause(
+                    room_duel, request.user, round_number=turn.number
+                )
     except Exception:
         if wrote:
             (Path(settings.DATA) / "feedback_audio" / audio_name).unlink(missing_ok=True)

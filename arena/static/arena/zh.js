@@ -352,4 +352,16 @@ export const zh = {
     '提交判题反馈时，将附带本次语音录音供事后排查。',
   'Local recording unavailable (e.g. after page reload). Text & grading snapshot will still be saved.':
     '未检测到本地录音缓存（如刷新过页面），将仅保存文字与判题快照。',
+  'Next question in {n}s': '即将进入下一题 {n} 秒',
+  '⏸ Paused': '⏸ 暂停中',
+  'You are submitting feedback': '你正在提交反馈',
+  'Opponent is submitting feedback': '对方正在提交反馈',
+  'Both are submitting feedback': '双方正在提交反馈',
+  'Feedback pause ends in {n}s': '反馈暂停剩余 {n} 秒',
+  'Resuming in {n}s': '{n} 秒后继续',
+  'Feedback is available after the match ends.': '比赛结束后仍可在回顾页提交反馈。',
+  'Your pause budget for this round is used up.': '本轮的反馈暂停时长已用完。',
+  'Recording retained': '已保留录音',
+  'No voice recording': '无录音',
+  'Round {n}': '第 {n} 题',
 };
