@@ -92,7 +92,28 @@ docker compose exec web python manage.py refresh_cards --all
 | 自学与 PK 出题 | MiniMax-M3.1-Flash | MINIMAX_API_KEY | CARD_MODEL_URL、CARD_MODEL、CARD_MODEL_KEY、CARD_REASONING_EFFORT |
 | 语音判题 | stepaudio-3-chat-preview | STEPFUN_API_KEY | VOICE_MODEL_URL、VOICE_MODEL、VOICE_MODEL_KEY |
 
-模型配置使用上述提供商兼容的 Chat Completions 接口。未显式设置 `CARD_REASONING_EFFORT` 时，使用 MiniMax 出题模型会默认发送 `reasoning_effort=max`，切换为其他提供商或将其设为空字符串时会省略该字段。语音适配器发送单声道 PCM WAV，只在内存中处理录音，保存逐空结果和评级。配置 `MODEL_PROXY` 可为模型请求指定 HTTP 代理；容器内的代理地址须能从容器访问。另有 `QUICK_SECONDS`（默认 10 秒）、`EXTRA_BLANK_SECONDS`（默认 5 秒）和 `ARENA_TIME_ZONE`（默认 `Asia/Shanghai`）可在 `.env` 中配置。
+模型配置使用上述提供商兼容的 Chat Completions 接口。未显式设置 `CARD_REASONING_EFFORT` 时，使用 MiniMax 出题模型会默认发送 `reasoning_effort=max`，切换为其他提供商或将其设为空字符串时会省略该字段。语音适配器发送单声道 PCM WAV，只在内存中处理录音，保存逐空结果和评级；录音判完即弃，唯一例外是学生显式提交判题类反馈并附带录音时，SHA-256 校验一致后存入数据卷 `feedback_audio/` 供管理员调试（详见[首版规则](docs/v1-rules.md#用户反馈)）。配置 `MODEL_PROXY` 可为模型请求指定 HTTP 代理；容器内的代理地址须能从容器访问。另有 `QUICK_SECONDS`（默认 10 秒）、`EXTRA_BLANK_SECONDS`（默认 5 秒）和 `ARENA_TIME_ZONE`（默认 `Asia/Shanghai`）可在 `.env` 中配置。
+
+### 导出用户反馈
+
+`manage.py export_feedback` 把用户反馈快照导出为 UTF-8 JSONL，并把判题录音一并复制到独立目录，供离线迭代判题与出题提示词：
+
+```sh
+PY=/home/rlan/anaconda3/envs/mykik_py311/bin/python
+# 导出全部反馈（feedback.jsonl）与可用录音（audio/）
+"$PY" manage.py export_feedback --output .data/feedback-export
+
+# 组合筛选：对战场景、待处理、判题类、2026-12-01 起（含）；--no-audio 只导 JSONL 不复制录音
+"$PY" manage.py export_feedback --output /tmp/feedback-export --scene duel \
+  --status open --category grading --reason correct_marked_wrong --since 2026-12-01 --no-audio
+
+# 生产容器内导出（写入数据卷，可用 docker compose cp 取回）
+docker compose exec web python manage.py export_feedback --output /data/feedback-export
+```
+
+命令在 stdout 打印导出条数、复制的录音数和按原因统计；某条记录引用的录音在磁盘上缺失时会在 stderr 警告，并以 `audio_missing_on_disk: true` 继续导出其余记录。
+
+导出内容包含学生标识与判题快照，属私密数据：请把 `--output` 指向全新的空目录，放在非共享、非 Web 服务的位置。命令以仅所有者可访问的权限（目录 `0700`、文件 `0600`）创建输出；目标目录已存在时必须为空且仅所有者可访问，否则拒绝写入，也不会删除或替换旧导出。对同一目录的并发导出只会成功一次（`feedback.jsonl` 独占创建），其余导出会被拒绝且不影响已成功的导出。
 
 PK 的 Stop & submit 会结束采样，将录音的 SHA-256 摘要发送给服务器登记停录时刻，再上传录音。服务器校验内容与摘要一致，并按计入知识点半对 `+3 秒` 罚时后的等效时刻结算（详见[首版规则](docs/v1-rules.md#对战)）。每题最多一分。先手判题尚未返回或处于半对反超窗口时，本轮会等待。刷新比赛页可重连到当前回合；后台 worker 也会推进已超时的对局。
 
@@ -114,7 +135,7 @@ PY=/home/rlan/anaconda3/envs/mykik_py311/bin/python
 
 ## 数据迁移
 
-迁移前暂停写入，然后归档卷。备份包含账号、哈希后的密码、复习进度、卡片版本、待处理任务、比赛记录和 Django 会话密钥。
+迁移前暂停写入，然后归档卷。备份包含账号、哈希后的密码、复习进度、卡片版本、待处理任务、比赛记录、用户反馈快照与判题录音，以及 Django 会话密钥。
 
 ```sh
 docker compose stop web worker

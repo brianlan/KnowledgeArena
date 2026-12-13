@@ -318,21 +318,36 @@ def _admin_row(fb):
     }
 
 
+def apply_feedback_filters(qs, scene="", status="", category="", reasons=()):
+    """Apply the documented admin/CLI feedback filters with the flat *_csv
+    helper columns (SQLite-safe and accurate without JSON lookups).
+
+    Unknown values are ignored, matching the admin API's lenient GET
+    semantics; the CLI validates before calling so it can reject them.
+    """
+    if scene in ("study", "duel"):
+        qs = qs.filter(scene=scene)
+    if status in ("open", "resolved"):
+        qs = qs.filter(status=status)
+    if category in ("question", "grading"):
+        qs = qs.filter(categories_csv__contains=f",{category},")
+    for reason in reasons:
+        if reason in REASON_CATEGORY:
+            qs = qs.filter(reasons_csv__contains=f",{reason},")
+    return qs
+
+
 @endpoint(admin=True)
 def admin_list(request):
-    # Filter with the flat *_csv helper columns: SQLite-safe and accurate
-    # for pagination without JSON lookups.
-    qs = Feedback.objects.select_related("user", "resolved_by", "round").order_by(
-        "-created_at", "-id"
+    qs = apply_feedback_filters(
+        Feedback.objects.select_related("user", "resolved_by", "round").order_by(
+            "-created_at", "-id"
+        ),
+        scene=request.GET.get("scene") or "",
+        status=request.GET.get("status") or "",
+        category=request.GET.get("category") or "",
+        reasons=(request.GET.get("reason") or "",),
     )
-    if (scene := request.GET.get("scene")) in ("study", "duel"):
-        qs = qs.filter(scene=scene)
-    if (status := request.GET.get("status")) in ("open", "resolved"):
-        qs = qs.filter(status=status)
-    if (category := request.GET.get("category")) in ("question", "grading"):
-        qs = qs.filter(categories_csv__contains=f",{category},")
-    if (reason := request.GET.get("reason")) in REASON_CATEGORY:
-        qs = qs.filter(reasons_csv__contains=f",{reason},")
     page = integer(request.GET.get("page", "1"), "page")
     total = qs.count()
     rows = list(qs[(page - 1) * 25 : page * 25])
