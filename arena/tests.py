@@ -2232,6 +2232,21 @@ class FeedbackTests(TestCase):
         self.assertFalse(fb.audio_available)
         self.assertEqual(fb.audio_path, "")
         self.assertEqual(fb.audio_sha256, "")
+        # Implicit grading feedback links the review it was verified against
+        # and freezes its full grading context.
+        self.assertEqual(fb.review, review)
+        self.assertEqual(
+            fb.snapshot["review"],
+            {
+                "id": review.pk,
+                "grade": review.grade,
+                "units": review.units,
+                "elapsed_ms": review.elapsed_ms,
+                "at": review.at.isoformat(),
+                "audio_digest": review.audio_digest,
+                "meta": review.meta,
+            },
+        )
 
     def test_grading_feedback_requires_voice_graded_target(self):
         s = post(self.ca, "study/start", self.scope).json()
@@ -2302,6 +2317,9 @@ class FeedbackTests(TestCase):
             {"scene": "study", "card_id": self.card.pk, "reasons": ["unknown"]},
             {"scene": "study", "card_id": self.card.pk, "reasons": None},
             {"scene": "study", "card_id": self.card.pk, "reasons": "not-a-reason"},
+            {"scene": "study", "card_id": self.card.pk, "reasons": ["trivial_point", None]},
+            {"scene": "study", "card_id": self.card.pk, "reasons": ["trivial_point", ""]},
+            {"scene": "study", "card_id": self.card.pk, "reasons": ["trivial_point", 3]},
             {"scene": "bogus", "card_id": self.card.pk, "reasons": ["trivial_point"]},
             {"card_id": self.card.pk, "reasons": ["trivial_point"]},
         ):
@@ -2314,7 +2332,7 @@ class FeedbackTests(TestCase):
             {
                 "scene": "study",
                 "card_id": self.card.pk,
-                "reasons": ["trivial_point"],
+                "reasons": "trivial_point",
                 "audio": wav_file(),
             },
         )
@@ -2374,7 +2392,7 @@ class FeedbackTests(TestCase):
                 {
                     "scene": "study",
                     "card_id": review.card_id,
-                    "reasons": ["correct_marked_wrong"],
+                    "reasons": "correct_marked_wrong",
                     "audio": SimpleUploadedFile("x.wav", buf.getvalue(), "audio/wav"),
                 },
             )
@@ -2385,7 +2403,7 @@ class FeedbackTests(TestCase):
                 {
                     "scene": "study",
                     "card_id": review.card_id,
-                    "reasons": ["correct_marked_wrong"],
+                    "reasons": "correct_marked_wrong",
                     "audio": SimpleUploadedFile("x.wav", b"not a wav", "audio/wav"),
                 },
             )
@@ -2496,6 +2514,79 @@ class FeedbackTests(TestCase):
                 404,
             )
 
+
+    def test_storage_failure_leaves_no_temp_or_published_files(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            s = post(self.ca, "study/start", self.scope).json()
+            self.speak(s)
+            review = Review.objects.get()
+            folder = Path(tmp) / "feedback_audio"
+            with patch(
+                "arena.feedback.os.replace", side_effect=OSError("disk full")
+            ):
+                with self.assertRaises(OSError):
+                    self.ca.post(
+                        "/api/feedback",
+                        {
+                            "scene": "study",
+                            "card_id": review.card_id,
+                            "reasons": "correct_marked_wrong",
+                            "audio": wav_file(),
+                        },
+                    )
+            # Rollback plus temp cleanup: no row and no file, published or not.
+            self.assertEqual(Feedback.objects.count(), 0)
+            self.assertEqual(list(folder.glob("*")) if folder.exists() else [], [])
+            # A later attempt succeeds cleanly.
+            r = self.ca.post(
+                "/api/feedback",
+                {
+                    "scene": "study",
+                    "card_id": review.card_id,
+                    "reasons": "correct_marked_wrong",
+                    "audio": wav_file(),
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(len(list(folder.iterdir())), 1)
+
+    def test_audio_not_retained_when_only_question_reasons_survive(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            s = post(self.ca, "study/start", self.scope).json()
+            self.speak(s)
+            review = Review.objects.get()
+            folder = Path(tmp) / "feedback_audio"
+            r = self.feedback(
+                self.ca,
+                {
+                    "scene": "study",
+                    "card_id": review.card_id,
+                    "reasons": ["correct_marked_wrong"],
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            # The grading reason is a duplicate now, so the verified recording
+            # must not be written or linked to the question-only row.
+            r = self.ca.post(
+                "/api/feedback",
+                {
+                    "scene": "study",
+                    "card_id": review.card_id,
+                    "reasons": "correct_marked_wrong,blank_too_long",
+                    "audio": wav_file(),
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(
+                r.json()["reported_reasons"], ["blank_too_long", "correct_marked_wrong"]
+            )
+            fb = Feedback.objects.exclude(reasons=["correct_marked_wrong"]).get()
+            self.assertEqual(fb.reasons, ["blank_too_long"])
+            self.assertFalse(fb.audio_available)
+            self.assertEqual(fb.audio_path, "")
+            self.assertEqual(fb.audio_sha256, "")
+            self.assertEqual(list(folder.glob("*")) if folder.exists() else [], [])
+
     def test_snapshot_is_immutable_after_item_edit(self):
         post(self.ca, "study/start", self.scope)
         r = self.feedback(
@@ -2540,7 +2631,7 @@ class FeedbackTests(TestCase):
             {
                 "scene": "study",
                 "card_id": self.card.pk,
-                "reasons": ["correct_marked_wrong"],
+                "reasons": "correct_marked_wrong",
                 "audio": wav_file(),
             },
         )

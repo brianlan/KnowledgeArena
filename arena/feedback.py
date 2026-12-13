@@ -2,14 +2,16 @@
 
 import hashlib
 import os
+import tempfile
 import uuid
 from pathlib import Path
 
 from django.conf import settings
 from django.db import transaction
+from django.http import QueryDict
 from django.db.models import Q
 
-from .common import Problem, audio_file, endpoint, integer, nickname
+from .common import Problem, audio_file, endpoint, integer
 from .models import Card, Duel, Feedback, Review, Round, Submission, Study
 
 REASON_CATEGORY = {
@@ -33,15 +35,19 @@ GRADING_REASONS = frozenset(
 GRADED_STATUSES = ("correct", "partial", "incorrect")
 
 
-def _reasons(value):
-    if isinstance(value, str):
-        value = [r.strip() for r in value.split(",")]
-    if not isinstance(value, list):
+def _reasons(value, form):
+    if form:
+        if not isinstance(value, str):
+            raise Problem("Choose at least one valid feedback reason.")
+        raw = value.split(",")
+    elif isinstance(value, list) and value:
+        raw = value
+    else:
         raise Problem("Choose at least one valid feedback reason.")
-    fresh = list(dict.fromkeys(r.strip() for r in value if isinstance(r, str) and r.strip()))
-    if not fresh or any(r not in REASON_CATEGORY for r in fresh):
-        raise Problem("Choose at least one valid feedback reason.")
-    return fresh
+    for r in raw:
+        if not isinstance(r, str) or r.strip() not in REASON_CATEGORY:
+            raise Problem("Choose at least one valid feedback reason.")
+    return list(dict.fromkeys(r.strip() for r in raw))
 
 
 def _categories(reasons):
@@ -53,6 +59,7 @@ def _csv(values):
 
 
 def _study_target(user, d):
+    """Resolve the card plus the one effective review used for evidence."""
     card_id = integer(d.get("card_id"), "card")
     review = None
     if d.get("review_id") not in (None, ""):
@@ -66,15 +73,14 @@ def _study_target(user, d):
     own_review = Review.objects.filter(user=user, card_id=card_id).exists()
     if not card or not (review or own_review or (study and card_id in study.cards)):
         raise Problem("Card not found.", 404)
-    graded = review
-    if graded is None:
-        graded = (
+    if review is None:
+        review = (
             Review.objects.filter(user=user, card=card)
             .exclude(grade="A")
             .order_by("-id")
             .first()
         )
-    return card, review, graded
+    return card, review
 
 
 def _duel_target(user, d):
@@ -104,7 +110,7 @@ def _item_snapshot(item):
     }
 
 
-def _study_snapshot(card, review, graded):
+def _study_snapshot(card, review):
     return {
         "scene": "study",
         "item": _item_snapshot(card.item),
@@ -123,9 +129,6 @@ def _study_snapshot(card, review, graded):
             }
             if review
             else None
-        ),
-        "graded_review": (
-            None if graded is None else {"id": graded.pk, "grade": graded.grade}
         ),
     }
 
@@ -146,7 +149,6 @@ def _duel_snapshot(duel, turn):
             "submissions": [
                 {
                     "user_id": s.user_id,
-                    "user": nickname(s.user),
                     "status": s.status,
                     "units": s.units,
                     "stopped": s.stopped.isoformat(),
@@ -154,7 +156,7 @@ def _duel_snapshot(duel, turn):
                     "digest": s.digest,
                     "meta": s.meta,
                 }
-                for s in turn.submissions.select_related("user").order_by("user_id")
+                for s in turn.submissions.order_by("user_id")
             ],
         },
     }
@@ -170,30 +172,36 @@ def _store_audio(user, target, digest, audio):
         return saved.audio_path, False
     folder.mkdir(parents=True, exist_ok=True)
     name = f"{uuid.uuid4()}.wav"
-    tmp = folder / f"{name}.tmp"
-    tmp.write_bytes(audio)
-    os.replace(tmp, folder / name)
+    fd, tmp_name = tempfile.mkstemp(dir=folder, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(audio)
+        os.replace(tmp_name, folder / name)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
     return name, True
 
 
 @endpoint("POST")
 def submit(request):
     d = request.payload
+    form = isinstance(d, QueryDict)
     scene = d.get("scene")
     if scene not in ("study", "duel"):
         raise Problem("Choose study or duel feedback.")
-    reasons = _reasons(d.get("reasons"))
+    reasons = _reasons(d.get("reasons"), form)
     has_grading = any(r in GRADING_REASONS for r in reasons)
     audio = audio_file(request) if request.FILES.get("audio") else None
     if audio and not has_grading:
         raise Problem("Audio is only accepted with grading feedback.")
 
     if scene == "study":
-        card, review, graded = _study_target(request.user, d)
-        if has_grading and (graded is None or graded.grade == "A"):
+        card, review = _study_target(request.user, d)
+        if has_grading and (review is None or review.grade == "A"):
             raise Problem("Grading feedback needs a voice-graded review.", 409)
-        digest = graded.audio_digest if (graded and has_grading) else ""
-        snapshot = _study_snapshot(card, review, graded)
+        digest = review.audio_digest if (review and has_grading) else ""
+        snapshot = _study_snapshot(card, review)
         target = {"card": card}
     else:
         duel, turn = _duel_target(request.user, d)
@@ -221,8 +229,10 @@ def submit(request):
             fresh = [r for r in reasons if r not in reported]
             if not fresh:
                 raise Problem("These reasons were already reported.", 409)
+            # Recordings are retained only on rows that still report a grading reason.
+            keep_audio = bool(audio) and any(r in GRADING_REASONS for r in fresh)
             categories = _categories(fresh)
-            if audio:
+            if keep_audio:
                 audio_name, wrote = _store_audio(request.user, target, digest, audio)
             feedback = Feedback.objects.create(
                 user=request.user,
@@ -239,8 +249,8 @@ def submit(request):
                 reasons_csv=_csv(fresh),
                 snapshot=snapshot,
                 audio_path=audio_name,
-                audio_sha256=digest if audio else "",
-                audio_available=bool(audio),
+                audio_sha256=digest if keep_audio else "",
+                audio_available=keep_audio,
                 status="open",
             )
     except Exception:
