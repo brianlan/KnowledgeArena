@@ -12,7 +12,8 @@ from fsrs import Rating, Scheduler
 
 from . import ai
 from .common import Problem, audio_file, endpoint, integer, scope
-from .models import Card, Progress, Review, Study
+from .feedback import REASON_ORDER
+from .models import Card, Feedback, Progress, Review, Study
 
 scheduler = Scheduler()
 LABELS = {
@@ -41,6 +42,33 @@ def eligible(user, collections, count=20):
     return picked
 
 
+def reported_reasons(user, card):
+    order = {reason: index for index, reason in enumerate(REASON_ORDER)}
+    codes = set()
+    rows = Feedback.objects.filter(user=user, scene="study", card=card).only("reasons")
+    for row in rows:
+        codes.update(row.reasons)
+    return sorted(codes, key=order.__getitem__)
+
+
+def result_review(study, card):
+    """The review that produced study.result, tolerating results saved before
+    review_id existed: the back was produced by the most recent same-grade
+    review for this user/card (a study card is graded at most once per session)."""
+    result = study.result or {}
+    if result.get("review_id"):
+        review = Review.objects.filter(
+            pk=result["review_id"], user=study.user, card=card
+        ).first()
+        if review:
+            return review
+    return (
+        Review.objects.filter(user=study.user, card=card, grade=result.get("grade"))
+        .order_by("-at", "-pk")
+        .first()
+    )
+
+
 def snapshot(study):
     while study.position < len(study.cards):
         card = Card.objects.select_related("item__collection").get(
@@ -56,9 +84,15 @@ def snapshot(study):
                 "type": card.item.kind,
                 "collection": card.item.collection.name,
                 "back": study.result,
+                "card_id": card.pk,
+                "reported_reasons": reported_reasons(study.user, card),
             }
             if study.result:
                 data["title"] = card.item.title
+                review = result_review(study, card)
+                if review:
+                    data["review_id"] = review.pk
+                data["can_grade_feedback"] = bool(review) and study.result["grade"] != "A"
             return data
         study.position += 1
         study.save(update_fields=["position"])
@@ -113,7 +147,7 @@ def record(study, card, letter, units, elapsed, digest="", meta=None):
     memory, _ = scheduler.review_card(memory, rating, review_datetime=now)
     progress.memory, progress.due = memory.to_dict(), memory.due
     progress.save()
-    Review.objects.create(
+    review = Review.objects.create(
         user=study.user,
         card=card,
         grade=letter,
@@ -129,6 +163,7 @@ def record(study, card, letter, units, elapsed, digest="", meta=None):
         "label": LABELS[letter],
         "units": units,
         "due": memory.due.isoformat(),
+        "review_id": review.pk,
     }
     study.claim = ""
     study.save()
@@ -162,7 +197,11 @@ def act(request):
             study.save()
             return snapshot(study)
         if study.result:
-            return snapshot(study)
+            data = snapshot(study)
+            if action == "speak":
+                # A late Speak upload did not produce the displayed review.
+                data["audio_accepted"] = False
+            return data
         if study.claim and study.claimed_at > timezone.now() - timedelta(minutes=2):
             raise Problem("Your answer is being graded.", 409)
         if action == "forgot":
@@ -192,4 +231,6 @@ def act(request):
             digest=digest,
             meta=meta,
         )
-        return snapshot(study)
+        data = snapshot(study)
+        data["audio_accepted"] = True
+        return data

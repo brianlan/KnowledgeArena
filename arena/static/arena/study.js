@@ -13,8 +13,15 @@ import {
   kind,
   notify
 } from './core.js';
-import { render, msg, dateLabel, setMessage } from './i18n.js';
+import { render, msg, dateLabel, localize, setMessage } from './i18n.js';
 import { Recorder } from './recorder.js';
+import {
+  FEEDBACK_REASONS,
+  bindFeedbackPanel,
+  feedbackPanel,
+  feedbackTrigger,
+  submitFeedback
+} from './feedback.js';
 
 export async function studySetup(root, preselect) {
   const [lib, current] = await Promise.all([api('home'), api('study/current')]);
@@ -46,6 +53,10 @@ export async function practice(root, signal) {
     started,
     timer,
     retryAudio,
+    lastAudio,
+    fbOpen = false,
+    fbSelected = new Set(),
+    fbSubmitting = false,
     sending = false;
   if (signal.aborted) return;
   function release() {
@@ -69,8 +80,123 @@ export async function practice(root, signal) {
     skipBtn.hidden = active;
     skipBtn.disabled = active;
     setMessage(status, active ? 'Recording your answer…' : '');
+    const feedbackBtn = root.querySelector('.ghost-feedback');
+    if (feedbackBtn) {
+      feedbackBtn.disabled = active;
+      if (active) {
+        fbOpen = false;
+        root.querySelector('.feedback-panel')?.remove();
+        feedbackBtn.setAttribute('aria-expanded', 'false');
+      }
+    }
   }
-  signal.addEventListener('abort', release, { once: true });
+  signal.addEventListener('abort', () => {
+    release();
+    lastAudio = null;
+    retryAudio = null;
+    fbOpen = false;
+    fbSelected.clear();
+  }, { once: true });
+
+  function showGrading() {
+    return Boolean(card.back && card.can_grade_feedback);
+  }
+  function hasLocalAudio() {
+    return Boolean(
+      lastAudio &&
+        lastAudio.id === card.id &&
+        lastAudio.position === card.position &&
+        lastAudio.reviewId === card.review_id
+    );
+  }
+  function syncFeedback() {
+    const cardBox = root.querySelector('.study-card');
+    if (!cardBox) return;
+    // The selection holds only fresh reasons: drop anything the current
+    // snapshot already marked as sent (e.g. saved while its reply was lost),
+    // so the count, the Submit rule and the payload all use the same set.
+    for (const code of card.reported_reasons ?? []) fbSelected.delete(code);
+    cardBox.querySelector('.feedback-panel')?.remove();
+    const feedbackBtn = cardBox.querySelector('.ghost-feedback');
+    if (!feedbackBtn) return;
+    feedbackBtn.classList.toggle('reported', (card.reported_reasons?.length ?? 0) > 0);
+    feedbackBtn.setAttribute('aria-expanded', String(fbOpen));
+    const eyebrow = cardBox.querySelector('.eyebrow');
+    if (!fbOpen || !eyebrow) return;
+    // The panel sits below the header row so the trigger keeps its corner.
+    eyebrow.insertAdjacentHTML(
+      'afterend',
+      feedbackPanel({
+        showGrading: showGrading(),
+        hasAudio: hasLocalAudio(),
+        submitted: new Set(card.reported_reasons ?? []),
+        selected: fbSelected,
+        submitting: fbSubmitting
+      })
+    );
+    localize(cardBox.querySelector('.feedback-panel'));
+    bindFeedbackPanel(cardBox.querySelector('.feedback-panel'), {
+      selected: fbSelected,
+      isPending: () => fbSubmitting,
+      onSubmit: submitDrawer,
+      onCancel: () => {
+        fbOpen = false;
+        fbSelected.clear();
+        syncFeedback();
+      }
+    });
+  }
+  // Feedback only ever adds reasons for a target, so a response built before
+  // newer acknowledgements must union with what this view already knows.
+  function mergeReported(incoming, known) {
+    const order = FEEDBACK_REASONS.map((r) => r.code);
+    return [...new Set([...(incoming ?? []), ...(known ?? [])])].sort(
+      (a, b) => order.indexOf(a) - order.indexOf(b)
+    );
+  }
+  async function submitDrawer() {
+    if (fbSubmitting || !fbSelected.size) return;
+    const target = { id: card.id, position: card.position };
+    const current = () =>
+      card.id === target.id &&
+      card.position === target.position &&
+      !signal.aborted &&
+      root.isConnected;
+    const reasons = [...fbSelected];
+    const gradingSelected = reasons.some(
+      (code) => FEEDBACK_REASONS.find((r) => r.code === code)?.group === 'grading'
+    );
+    fbSubmitting = true;
+    const submitBtn = root.querySelector('[data-feedback-submit]');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const result = await submitFeedback({
+        scene: 'study',
+        cardId: card.card_id,
+        reviewId: card.review_id,
+        reasons,
+        audio: showGrading() && gradingSelected && hasLocalAudio() ? lastAudio.audio : null
+      });
+      // A response for a card/route we already left is inert: the advance
+      // reset owns the pending flag, and the current card keeps its own.
+      if (!current()) return;
+      fbSubmitting = false;
+      card.reported_reasons = mergeReported(result.reported_reasons, card.reported_reasons);
+      fbOpen = false;
+      fbSelected.clear();
+      syncFeedback();
+      const triggerLabel = root.querySelector('.ghost-feedback [data-msg]');
+      if (triggerLabel) {
+        setMessage(triggerLabel, '⚑ Reported ({n})', { n: card.reported_reasons.length });
+      }
+      notify('Feedback submitted');
+    } catch (error) {
+      if (!current()) return;
+      fbSubmitting = false;
+      syncFeedback();
+      notify(error.message);
+    }
+  }
   function draw() {
     if (!root.isConnected) return;
     if (card.done) {
@@ -84,7 +210,7 @@ export async function practice(root, signal) {
     render(
       root,
       heading('Solo practice', '<a href="#study" class="btn outline" data-msg>Leave session</a>') +
-        `<div class="narrow"><div class="row-between"><strong>${esc(card.collection)}</strong><span class="meta">${msg('Card {n} / {total}', { n: card.position + 1, total: card.total })}</span></div><div class="progress-track"><i style="width:${((card.position + 1) / card.total) * 100}%"></i></div><article class="study-card"><div class="eyebrow">${kind(card.type)}${card.back && card.title ? ' · ' + esc(card.title) : ''}</div><p class="question">${blank(card.prompt)}</p>${card.back ? `<div class="badge">${card.back.grade} · ${msg(card.back.label)}</div>${back(card.back, card.back.units)}<p class="muted">${msg('Next review')} · ${dateLabel(card.back.due, 'datetime')}</p><div class="actions"><button id="next" class="accent" data-msg>Next card</button></div>` : `<div class="actions"><button id="speak" class="accent" data-msg>Speak</button><button id="cancel-recording" class="outline" data-msg hidden>Cancel recording</button><button id="forgot" class="secondary" data-msg>Forgot</button><button id="skip" class="outline" data-msg>Skip</button></div><p class="muted" id="record-state" aria-live="polite"></p>`}</article></div>`
+        `<div class="narrow"><div class="row-between"><strong>${esc(card.collection)}</strong><span class="meta">${msg('Card {n} / {total}', { n: card.position + 1, total: card.total })}</span></div><div class="progress-track"><i style="width:${((card.position + 1) / card.total) * 100}%"></i></div><article class="study-card"><div class="eyebrow row-between"><span>${kind(card.type)}${card.back && card.title ? ' · ' + esc(card.title) : ''}</span>${feedbackTrigger(card.reported_reasons?.length ?? 0)}</div><p class="question">${blank(card.prompt)}</p>${card.back ? `<div class="badge">${card.back.grade} · ${msg(card.back.label)}</div>${back(card.back, card.back.units)}<p class="muted">${msg('Next review')} · ${dateLabel(card.back.due, 'datetime')}</p><div class="actions"><button id="next" class="accent" data-msg>Next card</button></div>` : `<div class="actions"><button id="speak" class="accent" data-msg>Speak</button><button id="cancel-recording" class="outline" data-msg hidden>Cancel recording</button><button id="forgot" class="secondary" data-msg>Forgot</button><button id="skip" class="outline" data-msg>Skip</button></div><p class="muted" id="record-state" aria-live="polite"></p>`}</article></div>`
     );
     for (const name of ['next', 'skip', 'forgot']) action('#' + name, () => send(name), root);
     action(
@@ -137,6 +263,13 @@ export async function practice(root, signal) {
       root,
       () => Boolean(recorder?.recording) && !sending
     );
+    root.querySelector('.ghost-feedback')?.addEventListener('click', () => {
+      if (sending || recorder?.recording) return;
+      fbOpen = !fbOpen;
+      if (!fbOpen) fbSelected.clear();
+      syncFeedback();
+    });
+    syncFeedback();
   }
   async function finish() {
     if (!recorder?.recording || sending) return;
@@ -181,17 +314,42 @@ export async function practice(root, signal) {
     }
     try {
       const previous = card.position;
+      const previousCard = card;
       card = await api('study/act', body);
       retryAudio = null;
       release();
       sending = false;
+      // The view is gone: finish cleanup without writing any state back.
+      if (signal.aborted || !root.isConnected) return;
+      // Retain the WAV only when this upload actually produced the returned review.
+      if (name === 'speak' && voice && card.audio_accepted && card.review_id) {
+        lastAudio = {
+          id: voice.id,
+          position: voice.position,
+          reviewId: card.review_id,
+          audio: voice.audio
+        };
+      }
+      if (card.position !== previous) {
+        lastAudio = null;
+        fbOpen = false;
+        fbSelected.clear();
+        fbSubmitting = false;
+      } else if (previousCard.reported_reasons?.length) {
+        // Same card: the act response was built before a concurrent feedback
+        // POST landed, and the server only ever adds reasons — keep what this
+        // view already acknowledged (read at response time, submitDrawer may
+        // have confirmed reasons while the act was in flight).
+        card.reported_reasons = mergeReported(card.reported_reasons, previousCard.reported_reasons);
+      }
       draw();
       if (card.position !== previous) started = performance.now();
     } catch (e) {
       sending = false;
       buttons.forEach((b) => {
-        if (!b.dataset.busy) b.disabled = false;
+        if (!b.dataset.busy && !b.closest('.feedback-panel')) b.disabled = false;
       });
+      syncFeedback();
       if (voice) {
         setMessage(
           root.querySelector('#record-state'),

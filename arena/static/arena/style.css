@@ -836,3 +836,121 @@ button.full {
     display: none;
   }
 }
+
+.ghost-feedback {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-height: 44px;
+  padding: 0.3rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: transparent;
+  color: var(--rust);
+  font: 600 0.75rem/1.4 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+.ghost-feedback.reported {
+  border-color: #bfe0cd;
+  background: #f2f8f4;
+  color: var(--green);
+}
+/* The study header is a two-column row: the title wraps in its own column
+   while the trigger stays anchored at the top right, even on mobile backs. */
+.study-card .eyebrow {
+  flex-wrap: nowrap;
+}
+.study-card .eyebrow > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.study-card .eyebrow .ghost-feedback {
+  flex: none;
+}
+.ghost-feedback:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.feedback-panel {
+  margin-top: 1rem;
+  padding: 1rem;
+  background: #fffaf7;
+  border: 1px solid #e6c6b8;
+  border-radius: 9px;
+  display: grid;
+  gap: 0.9rem;
+}
+.feedback-group {
+  display: grid;
+  gap: 0.5rem;
+}
+.feedback-group-label {
+  font: 600 0.75rem/1.4 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 44px;
+  padding: 0.45rem 0.95rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: white;
+  color: var(--ink);
+  font: inherit;
+  letter-spacing: normal;
+  text-transform: none;
+  cursor: pointer;
+}
+.chip[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: #fff1e9;
+  font-weight: 600;
+}
+.chip.sent {
+  border-color: #bfe0cd;
+  background: #f1f8f3;
+  color: var(--green);
+  cursor: default;
+}
+.audio-note {
+  margin: 0;
+  padding: 0.55rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #f4f6f2;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.audio-note.warn {
+  background: #fff2eb;
+  border-color: #e6c6b8;
+  color: var(--rust);
+}
+.feedback-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.6rem;
+}
+.feedback-actions button {
+  min-height: 44px;
+}
+@media (max-width: 690px) {
+  .feedback-actions {
+    flex-direction: column;
+  }
+  .feedback-actions button {
+    width: 100%;
+  }
+}

@@ -2615,6 +2615,150 @@ class FeedbackTests(TestCase):
         self.assertIsNone(fb.review)
         self.assertIsNone(fb.snapshot["review"])
 
+    def test_snapshot_exposes_card_review_and_reported_reasons(self):
+        s = post(self.ca, "study/start", self.scope).json()
+        card_pk = s["card_id"]
+        self.assertEqual(s["reported_reasons"], [])
+        self.assertNotIn("review_id", s)
+        self.assertNotIn("can_grade_feedback", s)
+        # Question feedback on the front shows up on reload.
+        r = self.feedback(
+            self.ca, {"scene": "study", "card_id": card_pk, "reasons": ["blank_too_long"]}
+        )
+        self.assertEqual(r.status_code, 200)
+        current = self.ca.get("/api/study/current").json()
+        self.assertEqual(current["card_id"], card_pk)
+        self.assertEqual(current["reported_reasons"], ["blank_too_long"])
+        # A Speak back exposes its review and grading eligibility.
+        self.speak(s)
+        review = Review.objects.get()
+        back = self.ca.get("/api/study/current").json()
+        self.assertEqual(back["review_id"], review.pk)
+        self.assertTrue(back["can_grade_feedback"])
+        # Supplemental reasons merge and stay in the preset reason order.
+        r = self.feedback(
+            self.ca,
+            {
+                "scene": "study",
+                "card_id": card_pk,
+                "review_id": review.pk,
+                "reasons": ["correct_marked_wrong", "trivial_point"],
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        back = self.ca.get("/api/study/current").json()
+        self.assertEqual(
+            back["reported_reasons"],
+            ["trivial_point", "blank_too_long", "correct_marked_wrong"],
+        )
+        # A Forgot back keeps review_id but hides grading eligibility.
+        r = post(
+            self.ca,
+            "study/act",
+            {"id": s["id"], "position": s["position"], "action": "next"},
+        )
+        forgot = post(
+            self.ca,
+            "study/act",
+            {"id": s["id"], "position": r.json()["position"], "action": "forgot"},
+        ).json()
+        self.assertEqual(forgot["review_id"], Review.objects.latest("pk").pk)
+        self.assertFalse(forgot["can_grade_feedback"])
+        self.assertEqual(forgot["reported_reasons"], [])
+
+    def test_current_resolves_legacy_result_saved_without_review_id(self):
+        s = post(self.ca, "study/start", self.scope).json()
+        self.speak(s)
+        review = Review.objects.get()
+        # Rows saved before the drawer existed carry no review_id key.
+        legacy = dict(Study.objects.get(user=self.a).result)
+        legacy.pop("review_id")
+        Study.objects.filter(user=self.a).update(result=legacy)
+        back = self.ca.get("/api/study/current").json()
+        self.assertEqual(back["review_id"], review.pk)
+        self.assertTrue(back["can_grade_feedback"])
+        # Advancing still works from a legacy back.
+        r = post(
+            self.ca, "study/act", {"id": s["id"], "position": s["position"], "action": "next"}
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNone(r.json()["back"])
+        # A legacy Forgot back resolves its A-grade review but stays question-only.
+        post(
+            self.ca,
+            "study/act",
+            {"id": s["id"], "position": r.json()["position"], "action": "forgot"},
+        )
+        legacy_forgot = dict(Study.objects.get(user=self.a).result)
+        legacy_forgot.pop("review_id")
+        Study.objects.filter(user=self.a).update(result=legacy_forgot)
+        back = self.ca.get("/api/study/current").json()
+        self.assertEqual(back["review_id"], Review.objects.latest("pk").pk)
+        self.assertFalse(back["can_grade_feedback"])
+        # With no resolvable review at all, the back still loads for Next and
+        # question feedback.
+        Review.objects.all().delete()
+        Study.objects.filter(user=self.a).update(result=legacy)
+        back = self.ca.get("/api/study/current").json()
+        self.assertIsNotNone(back["back"])
+        self.assertNotIn("review_id", back)
+        self.assertFalse(back["can_grade_feedback"])
+        r = post(
+            self.ca,
+            "study/act",
+            {
+                "id": s["id"],
+                "position": Study.objects.get(user=self.a).position,
+                "action": "next",
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+
+    def test_late_speak_does_not_claim_audio_for_existing_review(self):
+        s = post(self.ca, "study/start", self.scope).json()
+        self.speak(s)
+        review = Review.objects.get()
+        digest = review.audio_digest
+        # A second view already graded this session: the late Speak upload did
+        # not produce the returned review, so it must not promise its audio.
+        r = self.speak(s)
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertFalse(data["audio_accepted"])
+        self.assertEqual(data["review_id"], review.pk)
+        self.assertEqual(Review.objects.count(), 1)
+        self.assertEqual(Review.objects.get().audio_digest, digest)
+        # A fresh grading run still confirms its own upload.
+        nxt = post(
+            self.ca, "study/act", {"id": s["id"], "position": data["position"], "action": "next"}
+        ).json()
+        fresh = self.speak(nxt).json()
+        self.assertTrue(fresh["audio_accepted"])
+        self.assertEqual(fresh["review_id"], Review.objects.latest("pk").pk)
+
+    def test_feedback_submission_preserves_progress_and_grades(self):
+        s = post(self.ca, "study/start", self.scope).json()
+        self.speak(s)
+        review = Review.objects.get()
+        progress = Progress.objects.get(user=self.a, item=review.card.item)
+        memory, due, grade = progress.memory, progress.due, review.grade
+        r = self.feedback(
+            self.ca,
+            {
+                "scene": "study",
+                "card_id": review.card_id,
+                "review_id": review.pk,
+                "reasons": "correct_marked_wrong,blank_too_long",
+                "audio": wav_file(),
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        progress.refresh_from_db()
+        self.assertEqual(progress.memory, memory)
+        self.assertEqual(progress.due, due)
+        review.refresh_from_db()
+        self.assertEqual(review.grade, grade)
+
     def test_snapshot_is_immutable_after_item_edit(self):
         post(self.ca, "study/start", self.scope)
         r = self.feedback(
