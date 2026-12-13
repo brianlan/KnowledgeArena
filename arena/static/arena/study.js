@@ -133,7 +133,7 @@ export async function practice(root, signal) {
     localize(cardBox.querySelector('.feedback-panel'));
     bindFeedbackPanel(cardBox.querySelector('.feedback-panel'), {
       selected: fbSelected,
-      submitting: fbSubmitting,
+      isPending: () => fbSubmitting,
       onSubmit: submitDrawer,
       onCancel: () => {
         fbOpen = false;
@@ -141,6 +141,14 @@ export async function practice(root, signal) {
         syncFeedback();
       }
     });
+  }
+  // Feedback only ever adds reasons for a target, so a response built before
+  // newer acknowledgements must union with what this view already knows.
+  function mergeReported(incoming, known) {
+    const order = FEEDBACK_REASONS.map((r) => r.code);
+    return [...new Set([...(incoming ?? []), ...(known ?? [])])].sort(
+      (a, b) => order.indexOf(a) - order.indexOf(b)
+    );
   }
   async function submitDrawer() {
     if (fbSubmitting || !fbSelected.size) return;
@@ -165,13 +173,11 @@ export async function practice(root, signal) {
         reasons,
         audio: showGrading() && gradingSelected && hasLocalAudio() ? lastAudio.audio : null
       });
+      // A response for a card/route we already left is inert: the advance
+      // reset owns the pending flag, and the current card keeps its own.
+      if (!current()) return;
       fbSubmitting = false;
-      // A response for a card/route we already left must not touch its state.
-      if (!current()) {
-        syncFeedback();
-        return;
-      }
-      card.reported_reasons = result.reported_reasons;
+      card.reported_reasons = mergeReported(result.reported_reasons, card.reported_reasons);
       fbOpen = false;
       fbSelected.clear();
       syncFeedback();
@@ -181,11 +187,8 @@ export async function practice(root, signal) {
       }
       notify('Feedback submitted');
     } catch (error) {
+      if (!current()) return;
       fbSubmitting = false;
-      if (!current()) {
-        syncFeedback();
-        return;
-      }
       syncFeedback();
       notify(error.message);
     }
@@ -333,10 +336,7 @@ export async function practice(root, signal) {
         // POST landed, and the server only ever adds reasons — keep what this
         // view already acknowledged (read at response time, submitDrawer may
         // have confirmed reasons while the act was in flight).
-        const order = FEEDBACK_REASONS.map((r) => r.code);
-        card.reported_reasons = [
-          ...new Set([...(card.reported_reasons ?? []), ...previousCard.reported_reasons])
-        ].sort((a, b) => order.indexOf(a) - order.indexOf(b));
+        card.reported_reasons = mergeReported(card.reported_reasons, previousCard.reported_reasons);
       }
       draw();
       if (card.position !== previous) started = performance.now();

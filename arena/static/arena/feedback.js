@@ -86,12 +86,14 @@ export function feedbackPanel({ showGrading, hasAudio, submitted, selected, subm
 
 // Wire the current panel to host callbacks. The binder owns the DOM details:
 // chip pressed state, the localized count label and the submit-enabled rule
-// are all derived here from the host-owned `selected` Set.
-export function bindFeedbackPanel(panel, { selected, submitting = false, onSubmit, onCancel }) {
+// are all derived here from the host-owned `selected` Set. `isPending` is read
+// live on every chip change so a request started after binding keeps Submit
+// locked.
+export function bindFeedbackPanel(panel, { selected, isPending = () => false, onSubmit, onCancel }) {
   const submitBtn = panel.querySelector('[data-feedback-submit]');
   const refresh = () => {
     setMessage(submitBtn, 'Submit feedback ({n})', { n: selected.size });
-    submitBtn.disabled = !selected.size || submitting;
+    submitBtn.disabled = !selected.size || isPending();
   };
   panel.addEventListener('click', (event) => {
     const chip = event.target.closest('.chip:not(.sent)');

@@ -1524,6 +1524,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             panel.locator("[data-feedback-submit]").click()
         page.wait_for_timeout(100)
         self.assertEqual(len(held), 1)
+        # A chip change must not unlock Submit while the report is pending.
+        panel.locator(".chip").nth(1).click()
+        self.expect(panel.locator(".chip").nth(1)).to_have_attribute("aria-pressed", "true")
+        self.expect(panel.locator("[data-feedback-submit]")).to_be_disabled()
         # Advance while the report is still in flight.
         page.locator("#skip").click()
         self.expect(page.locator(".study-card .question")).to_be_visible()
@@ -1536,8 +1540,15 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         panel.locator(".chip").nth(0).click()
         self.expect(panel.locator(".chip").nth(0)).to_have_attribute("aria-pressed", "true")
         self.expect(panel.locator("[data-feedback-submit]")).to_be_enabled()
-        # Release the stale response: it must not touch the new card's
-        # selection, controls or trigger.
+        # Start card 2's own report before releasing card 1's response.
+        with page.expect_request("**/api/feedback"):
+            panel.locator("[data-feedback-submit]").click()
+        page.wait_for_timeout(100)
+        self.assertEqual(len(held), 2)
+        self.expect(panel.locator("[data-feedback-submit]")).to_be_disabled()
+        # Release the stale success: it must stay inert — card 2's Submit
+        # stays locked, its selection and trigger are untouched, and a normal
+        # click cannot resend an identical report.
         held[0].fulfill(
             status=200,
             content_type="application/json",
@@ -1546,8 +1557,18 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         page.wait_for_timeout(300)
         self.expect(page.locator(".ghost-feedback")).to_have_text("⚑ Feedback")
         self.expect(panel.locator(".chip").nth(0)).to_have_attribute("aria-pressed", "true")
-        self.expect(panel.locator("[data-feedback-submit]")).to_be_enabled()
+        self.expect(panel.locator("[data-feedback-submit]")).to_be_disabled()
+        self.assertEqual(len(held), 2)
         self.assertFalse(page.locator("#notice").is_visible())
+        # Card 2's own report still completes normally.
+        held[1].fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"id": 2, "reported_reasons": ["too_many_blanks"]}),
+        )
+        page.wait_for_timeout(300)
+        self.expect(page.locator(".feedback-panel")).to_have_count(0)
+        self.expect(page.locator(".ghost-feedback")).to_have_text("⚑ Reported (1)")
 
     def test_study_speak_without_audio_acceptance_offers_no_recording(self):
         second = Item.objects.create(
@@ -1744,6 +1765,72 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         page.locator(".ghost-feedback").click()
         self.expect(page.locator(".feedback-panel .chip.sent")).to_have_count(1)
         self.expect(page.locator(".feedback-panel .chip.sent").nth(0)).to_be_disabled()
+
+    def test_study_delayed_report_reply_keeps_newer_reasons(self):
+        self.open_browser()
+        page = self.page(self.live_server_url, 390)
+        self.login(page, self.student)
+        self.switch(page, "en")
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+        held = []
+
+        def hold_feedback(route):
+            held.append(route)
+
+        def cleanup_routes():
+            for route in held:
+                try:
+                    route.abort()
+                except Exception:
+                    pass
+
+        self.addCleanup(cleanup_routes)
+        page.route("**/api/feedback", hold_feedback)
+        # Hold the first report (trivial_point) while it is in flight...
+        page.locator(".ghost-feedback").click()
+        panel = page.locator(".feedback-panel")
+        self.expect(panel).to_be_visible()
+        panel.locator(".chip").nth(0).click()
+        with page.expect_request("**/api/feedback"):
+            panel.locator("[data-feedback-submit]").click()
+        page.wait_for_timeout(100)
+        self.assertEqual(len(held), 1)
+        # ...then save a newer reason for the same user/card server-side, so
+        # the next snapshot knows more than the still-pending reply will.
+        writer = ThreadPoolExecutor(max_workers=1)
+
+        def save_newer_reason():
+            Feedback.objects.create(
+                user=self.student,
+                item=self.item,
+                scene="study",
+                card=Card.objects.get(item=self.item),
+                reasons=["too_many_blanks"],
+                snapshot={"scene": "study"},
+            )
+
+        writer.submit(save_newer_reason).result()
+        writer.shutdown()
+        # The Forgot act applies the newer snapshot first: it shows one sent
+        # reason (the pending trivial_point is not saved yet).
+        page.locator("#forgot").click()
+        self.expect(page.locator("#next")).to_be_visible()
+        self.expect(page.locator(".ghost-feedback")).to_have_text("⚑ Reported (1)")
+        # Delivering the older report reply must union, not replace: the back
+        # keeps both reasons and both chips stay sent.
+        held[0].fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"id": 1, "reported_reasons": ["trivial_point"]}),
+        )
+        page.wait_for_timeout(300)
+        self.expect(page.locator(".ghost-feedback")).to_have_text("⚑ Reported (2)")
+        page.locator(".ghost-feedback").click()
+        self.expect(page.locator(".feedback-panel .chip.sent")).to_have_count(2)
+        self.expect(page.locator(".feedback-panel .chip.sent").nth(0)).to_be_disabled()
+        self.expect(page.locator(".feedback-panel .chip.sent").nth(1)).to_be_disabled()
+        self.expect(page.locator(".feedback-panel .chip:not(.sent)")).to_have_count(1)
 
     def test_study_mobile_back_trigger_stays_top_right_with_long_title(self):
         long_collection = Collection.objects.create(name="Long titles", tags=["T"])
