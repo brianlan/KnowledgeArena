@@ -2631,197 +2631,11 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(second.locator(".ghost-feedback")).to_have_text("⚑ Reported (1)")
         self.expect(second.locator(".feedback-panel")).to_have_count(0)
 
-    def test_duel_pause_refusal_after_advance_still_notifies(self):
-        # A poll may advance the duel while a click's pause POST is still in
-        # flight: the drawer intent retires with its reveal, but the latest
-        # click's real refusal must still reach the player.
-        duel = Duel.objects.create(
-            a=self.admin,
-            b=self.student,
-            scope=[self.collection.pk],
-            size=2,
-            mode="invite",
-            state="reveal",
-            ready_a=True,
-            ready_b=True,
-            number=1,
-            clock=timezone.now() + timedelta(seconds=30),
-        )
-        Round.objects.create(
-            duel=duel,
-            number=1,
-            item=self.item,
-            content=self.content,
-            outcome="no_point",
-        )
-        next_item = Item.objects.create(
-            collection=self.collection, kind="knowledge", title="Greeting", text="Hi"
-        )
-        next_content = {
-            "prompt": "Say ___ aloud.",
-            "answers": ["Hi"],
-            "explanation": "Greeting",
-        }
-        Round.objects.create(
-            duel=duel, number=2, item=next_item, content=next_content
-        )
-        self.open_browser()
-        second = self.page(self.live_server_url, 1280)
-        self.login(second, self.student)
-        self.switch(second, "en")
-        second.evaluate("id => location.hash = 'room/' + id", duel.pk)
-        self.expect(second.locator(".ghost-feedback")).to_be_visible()
-        held_pause = []
-        pause_held = {"on": True}
-
-        def hold_pause(route):
-            if "feedback_pause" not in (route.request.post_data or ""):
-                route.continue_()
-                return
-            if pause_held["on"]:
-                pause_held["on"] = False
-                held_pause.append(route)
-                return
-            route.continue_()
-
-        second.route("**/api/arena/*/act", hold_pause)
-        self.addCleanup(lambda: second.unroute("**/api/arena/*/act"))
-        second.locator(".ghost-feedback").click()
-        deadline = time.time() + 5
-        while not held_pause and time.time() < deadline:
-            second.wait_for_timeout(50)
-        self.assertTrue(held_pause, "the pause POST was never captured")
-        self.expect(second.locator("#notice")).to_be_hidden()
-        # Park the next poll unforwarded so the DB flip cannot race a live
-        # GET, then flip the clock and deliver: the read runs the real
-        # advance and paints round 2.
-        parked_polls = []
-        park_armed = {"on": True}
-
-        def park_room(route):
-            if not park_armed["on"] or route.request.method != "GET":
-                route.continue_()
-                return
-            park_armed["on"] = False
-            parked_polls.append(route)
-
-        second.route("**/api/arena/*", park_room)
-        self.addCleanup(lambda: second.unroute("**/api/arena/*"))
-        deadline = time.time() + 5
-        while not parked_polls and time.time() < deadline:
-            second.wait_for_timeout(50)
-        self.assertTrue(parked_polls, "no poll was captured")
-        writer = ThreadPoolExecutor(max_workers=1)
-        self.addCleanup(writer.shutdown)
-        writer.submit(
-            lambda: Duel.objects.filter(pk=duel.pk).update(
-                clock=timezone.now() - timedelta(seconds=1)
-            )
-        ).result()
-        parked_polls[0].fulfill(response=parked_polls[0].fetch())
-        self.expect(second.locator(".eyebrow")).to_have_text("Round 2 / 2")
-        self.assertEqual(second.locator(".feedback-panel").count(), 0)
-        # Deliver the held POST: the real 409 must still notify the player.
-        held_pause[0].fulfill(response=held_pause[0].fetch())
-        self.expect(second.locator("#notice")).to_have_text(
-            "Feedback is available after the match ends."
-        )
-        self.assertEqual(second.locator(".feedback-panel").count(), 0)
-
-    def test_duel_pause_refusal_stays_silent_after_navigation(self):
-        # Navigation away detaches the click: its real refusal must stay
-        # silent even when it is delivered after the room is gone.
-        duel = Duel.objects.create(
-            a=self.admin,
-            b=self.student,
-            scope=[self.collection.pk],
-            size=2,
-            mode="invite",
-            state="reveal",
-            ready_a=True,
-            ready_b=True,
-            number=1,
-            clock=timezone.now() + timedelta(seconds=30),
-        )
-        Round.objects.create(
-            duel=duel,
-            number=1,
-            item=self.item,
-            content=self.content,
-            outcome="no_point",
-        )
-        next_item = Item.objects.create(
-            collection=self.collection, kind="knowledge", title="Greeting", text="Hi"
-        )
-        next_content = {
-            "prompt": "Say ___ aloud.",
-            "answers": ["Hi"],
-            "explanation": "Greeting",
-        }
-        Round.objects.create(duel=duel, number=2, item=next_item, content=next_content)
-        self.open_browser()
-        second = self.page(self.live_server_url, 1280)
-        self.login(second, self.student)
-        self.switch(second, "en")
-        second.evaluate("id => location.hash = 'room/' + id", duel.pk)
-        self.expect(second.locator(".ghost-feedback")).to_be_visible()
-        held_pause = []
-        pause_held = {"on": True}
-
-        def hold_pause(route):
-            if "feedback_pause" not in (route.request.post_data or ""):
-                route.continue_()
-                return
-            if pause_held["on"]:
-                pause_held["on"] = False
-                held_pause.append(route)
-                return
-            route.continue_()
-
-        second.route("**/api/arena/*/act", hold_pause)
-        self.addCleanup(lambda: second.unroute("**/api/arena/*/act"))
-        second.locator(".ghost-feedback").click()
-        deadline = time.time() + 5
-        while not held_pause and time.time() < deadline:
-            second.wait_for_timeout(50)
-        self.assertTrue(held_pause, "the pause POST was never captured")
-        # Advance for real so the forwarded POST gets a real 409, then leave
-        # the room before delivering it.
-        parked_polls = []
-        park_armed = {"on": True}
-
-        def park_room(route):
-            if not park_armed["on"] or route.request.method != "GET":
-                route.continue_()
-                return
-            park_armed["on"] = False
-            parked_polls.append(route)
-
-        second.route("**/api/arena/*", park_room)
-        self.addCleanup(lambda: second.unroute("**/api/arena/*"))
-        deadline = time.time() + 5
-        while not parked_polls and time.time() < deadline:
-            second.wait_for_timeout(50)
-        self.assertTrue(parked_polls, "no poll was captured")
-        writer = ThreadPoolExecutor(max_workers=1)
-        self.addCleanup(writer.shutdown)
-        writer.submit(
-            lambda: Duel.objects.filter(pk=duel.pk).update(
-                clock=timezone.now() - timedelta(seconds=1)
-            )
-        ).result()
-        parked_polls[0].fulfill(response=parked_polls[0].fetch())
-        self.expect(second.locator(".eyebrow")).to_have_text("Round 2 / 2")
-        second.evaluate("location.hash = ''")
-        second.wait_for_timeout(300)
-        held_pause[0].fulfill(response=held_pause[0].fetch())
-        second.wait_for_timeout(500)
-        self.assertFalse(second.locator("#notice").is_visible())
-
-    def test_duel_stale_refusal_cannot_replace_newer_round_success(self):
-        # A superseded catch must neither notify nor refresh: an old reveal
-        # click's refusal cannot replace the success notice of a newer
-        # round's report.
+    def settled_two_round_pause_held(self):
+        # Shared setup for the expiry-notice tests: a settled two-round duel
+        # parked in round 1's reveal, viewed by side b, with the first pause
+        # POST held in transit at the route. Each test owns its advance and
+        # delivery assertions.
         duel = Duel.objects.create(
             a=self.admin,
             b=self.student,
@@ -2876,6 +2690,99 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         while not held_pause and time.time() < deadline:
             second.wait_for_timeout(50)
         self.assertTrue(held_pause, "the round-1 pause POST was never captured")
+        return second, duel, held_pause[0]
+
+    def deliver_held_pause_refusal(self, route):
+        # The forwarded pause must really be refused before it is delivered:
+        # the round has advanced or finished, so Django answers 409.
+        response = route.fetch()
+        self.assertEqual(response.status, 409)
+        route.fulfill(response=response)
+
+    def test_duel_pause_refusal_after_advance_still_notifies(self):
+        # A poll may advance the duel while a click's pause POST is still in
+        # flight: the drawer intent retires with its reveal, but the latest
+        # click's real refusal must still reach the player.
+        second, duel, held = self.settled_two_round_pause_held()
+        self.expect(second.locator("#notice")).to_be_hidden()
+        # Park the next poll unforwarded so the DB flip cannot race a live
+        # GET, then flip the clock and deliver: the read runs the real
+        # advance and paints round 2.
+        parked_polls = []
+        park_armed = {"on": True}
+
+        def park_room(route):
+            if not park_armed["on"] or route.request.method != "GET":
+                route.continue_()
+                return
+            park_armed["on"] = False
+            parked_polls.append(route)
+
+        second.route("**/api/arena/*", park_room)
+        self.addCleanup(lambda: second.unroute("**/api/arena/*"))
+        deadline = time.time() + 5
+        while not parked_polls and time.time() < deadline:
+            second.wait_for_timeout(50)
+        self.assertTrue(parked_polls, "no poll was captured")
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+        writer.submit(
+            lambda: Duel.objects.filter(pk=duel.pk).update(
+                clock=timezone.now() - timedelta(seconds=1)
+            )
+        ).result()
+        parked_polls[0].fulfill(response=parked_polls[0].fetch())
+        self.expect(second.locator(".eyebrow")).to_have_text("Round 2 / 2")
+        self.assertEqual(second.locator(".feedback-panel").count(), 0)
+        # Deliver the held POST: the real 409 must still notify the player.
+        self.deliver_held_pause_refusal(held)
+        self.expect(second.locator("#notice")).to_have_text(
+            "Feedback is available after the match ends."
+        )
+        self.assertEqual(second.locator(".feedback-panel").count(), 0)
+
+    def test_duel_pause_refusal_stays_silent_after_navigation(self):
+        # Navigation away detaches the click: its real refusal must stay
+        # silent even when it is delivered after the room is gone.
+        second, duel, held = self.settled_two_round_pause_held()
+        # Advance for real so the forwarded POST gets a real 409, then leave
+        # the room before delivering it.
+        parked_polls = []
+        park_armed = {"on": True}
+
+        def park_room(route):
+            if not park_armed["on"] or route.request.method != "GET":
+                route.continue_()
+                return
+            park_armed["on"] = False
+            parked_polls.append(route)
+
+        second.route("**/api/arena/*", park_room)
+        self.addCleanup(lambda: second.unroute("**/api/arena/*"))
+        deadline = time.time() + 5
+        while not parked_polls and time.time() < deadline:
+            second.wait_for_timeout(50)
+        self.assertTrue(parked_polls, "no poll was captured")
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+        writer.submit(
+            lambda: Duel.objects.filter(pk=duel.pk).update(
+                clock=timezone.now() - timedelta(seconds=1)
+            )
+        ).result()
+        parked_polls[0].fulfill(response=parked_polls[0].fetch())
+        self.expect(second.locator(".eyebrow")).to_have_text("Round 2 / 2")
+        second.evaluate("location.hash = ''")
+        second.wait_for_timeout(300)
+        self.deliver_held_pause_refusal(held)
+        second.wait_for_timeout(500)
+        self.assertFalse(second.locator("#notice").is_visible())
+
+    def test_duel_stale_refusal_cannot_replace_newer_round_success(self):
+        # A superseded catch must neither notify nor refresh: an old reveal
+        # click's refusal cannot replace the success notice of a newer
+        # round's report.
+        second, duel, held = self.settled_two_round_pause_held()
         # Advance for real, twice: into round 2's playing state, then into
         # its reveal.
         writer = ThreadPoolExecutor(max_workers=1)
@@ -2927,7 +2834,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(second.locator(".ghost-feedback")).to_have_text("⚑ Reported (1)")
         self.expect(second.locator("#notice")).to_have_text("Feedback submitted")
         # Deliver the old round-1 refusal: the newer success must survive.
-        held_pause[0].fulfill(response=held_pause[0].fetch())
+        self.deliver_held_pause_refusal(held)
         self.expect(second.locator("#notice")).to_have_text("Feedback submitted")
         self.expect(second.locator(".ghost-feedback")).to_have_text("⚑ Reported (1)")
         self.assertEqual(second.locator(".feedback-panel").count(), 0)
@@ -2936,60 +2843,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         # The same guard on the finished path: the old refusal must not
         # replace the finished report's success, and the superseded catch
         # must not fire the room GET the finished flow avoids.
-        duel = Duel.objects.create(
-            a=self.admin,
-            b=self.student,
-            scope=[self.collection.pk],
-            size=2,
-            mode="invite",
-            state="reveal",
-            ready_a=True,
-            ready_b=True,
-            number=1,
-            clock=timezone.now() + timedelta(seconds=30),
-        )
-        Round.objects.create(
-            duel=duel,
-            number=1,
-            item=self.item,
-            content=self.content,
-            outcome="no_point",
-        )
-        next_item = Item.objects.create(
-            collection=self.collection, kind="knowledge", title="Greeting", text="Hi"
-        )
-        next_content = {
-            "prompt": "Say ___ aloud.",
-            "answers": ["Hi"],
-            "explanation": "Greeting",
-        }
-        Round.objects.create(duel=duel, number=2, item=next_item, content=next_content)
-        self.open_browser()
-        second = self.page(self.live_server_url, 1280)
-        self.login(second, self.student)
-        self.switch(second, "en")
-        second.evaluate("id => location.hash = 'room/' + id", duel.pk)
-        self.expect(second.locator(".ghost-feedback")).to_be_visible()
-        held_pause = []
-        pause_held = {"on": True}
-
-        def hold_pause(route):
-            if "feedback_pause" not in (route.request.post_data or ""):
-                route.continue_()
-                return
-            if pause_held["on"]:
-                pause_held["on"] = False
-                held_pause.append(route)
-                return
-            route.continue_()
-
-        second.route("**/api/arena/*/act", hold_pause)
-        self.addCleanup(lambda: second.unroute("**/api/arena/*/act"))
-        second.locator(".ghost-feedback").click()
-        deadline = time.time() + 5
-        while not held_pause and time.time() < deadline:
-            second.wait_for_timeout(50)
-        self.assertTrue(held_pause, "the round-1 pause POST was never captured")
+        second, duel, held = self.settled_two_round_pause_held()
         # One real advance past both rounds lands the duel on the finished
         # screen.
         writer = ThreadPoolExecutor(max_workers=1)
@@ -3037,7 +2891,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
 
         second.route("**/api/arena/*", count_room)
         self.addCleanup(lambda: second.unroute("**/api/arena/*"))
-        held_pause[0].fulfill(response=held_pause[0].fetch())
+        self.deliver_held_pause_refusal(held)
         self.expect(second.locator("#notice")).to_have_text("Feedback submitted")
         self.expect(round_item.locator(".ghost-feedback")).to_have_text("⚑ Reported (1)")
         self.assertEqual(second.locator(".feedback-panel").count(), 0)
