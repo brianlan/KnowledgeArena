@@ -208,14 +208,20 @@ export async function room(root, id, signal) {
     offset = Date.parse(d.time) - Date.now();
     if (pendingPause !== null) {
       const wanted = pendingPause;
-      pendingPause = null;
       if (
         !fbState.open &&
         d.state === 'reveal' &&
         d.number === wanted &&
         d.pause?.me_paused
-      )
+      ) {
+        pendingPause = null;
         openDrawer(wanted);
+      } else if (d.state !== 'reveal' || d.number !== wanted) {
+        // Advance or leaving reveal retires the click. An unpaused read of
+        // the same reveal does not: a request that started later may still
+        // have read before the pause commit.
+        pendingPause = null;
+      }
     }
     draw();
   }
@@ -244,12 +250,17 @@ export async function room(root, id, signal) {
       const fresh = await act({ action: 'feedback_pause', number: pausedNumber });
       if (!fresh) {
         // The pause was accepted but a newer request started and this reply
-        // was discarded as stale. Keep the accepted click even when the
-        // displayed snapshot cannot confirm the pause yet (a poll may still
-        // be outstanding): apply() opens the drawer once an applicable
-        // snapshot confirms, and drops it on advance or leaving reveal.
+        // was discarded as stale. Reconcile with the displayed snapshot: if
+        // it already confirms the same paused reveal, open now; otherwise
+        // keep the click for apply() to open on the next confirming
+        // snapshot. An older unpaused read must not consume the click;
+        // advance or leaving reveal still retires it.
         if (signal.aborted) return;
         pendingPause = pausedNumber;
+        if (d.state === 'reveal' && d.number === pausedNumber && d.pause?.me_paused) {
+          pendingPause = null;
+          openDrawer(pausedNumber);
+        }
         return;
       }
     } catch (error) {
@@ -302,19 +313,17 @@ export async function room(root, id, signal) {
           d.reported_reasons
         );
       }
-      // The report belongs to this drawer opening only: a Cancel/reopen of
-      // the same round supersedes the attempt, so an older reply may record
-      // its reasons but must not touch the replacement drawer's lock,
-      // selection, close state or error notice.
+      // The acknowledgement carries every changed value: redraw locally so
+      // saved reasons (badge, Sent chips) update even when this reply is
+      // superseded, while the drawer's input, lock and visibility only move
+      // for the attempt that started the submission.
+      draw();
       if (signal.aborted || attempt !== st.attempt) return;
       st.submitting = false;
       // Reconcile the selection with what the server actually recorded.
       for (const code of [...selected]) if (sent.has(code)) selected.delete(code);
       st.open = false;
       notify('Feedback submitted');
-      // The acknowledgement carries every changed value: redraw locally
-      // instead of re-reading the whole room, whose older snapshot could
-      // erase another confirmed report.
       draw();
       if (d.state !== 'finished') await refresh();
     } catch (error) {
@@ -515,6 +524,7 @@ export async function room(root, id, signal) {
               st.open = true;
               st.attempt = ++fbAttempts;
               st.selected = new Set();
+              st.submitting = false;
               draw();
             },
             el

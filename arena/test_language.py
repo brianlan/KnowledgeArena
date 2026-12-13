@@ -2315,6 +2315,15 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(second.locator("#timer-note")).to_have_text(
             "You are submitting feedback"
         )
+        # Hold every further read so the drawer can only open from the reply
+        # itself reconciling with the already-confirming snapshot.
+        held_reads = []
+
+        def hold_reads(route):
+            held_reads.append((route, route.fetch()))
+
+        second.route("**/api/arena/*", hold_reads)
+        self.addCleanup(lambda: second.unroute("**/api/arena/*"))
         parked_pause[0][0].fulfill(response=parked_pause[0][1])
         # The confirmed, still-current pause opens the drawer anyway.
         self.expect(second.locator(".feedback-panel")).to_be_visible()
@@ -2852,25 +2861,33 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         while not parked_report and time.time() < deadline:
             second.wait_for_timeout(50)
         self.assertTrue(parked_report, "the first report reply was never captured")
-        # Cancel, then hold one poll whose read happens after the first commit
-        # but before the second.
+        self.assertEqual(
+            parked_report[0][1].status, 200, "the first report commit failed"
+        )
+        # Cancel, reopen on the same reveal, and only then hold one poll: the
+        # reopen's pause act starts later than any poll parked before it, so
+        # parking earlier would let the act discard this reply before the
+        # merge can be exercised.
         second.locator("[data-feedback-cancel]").click()
         self.expect(second.locator(".feedback-panel")).to_have_count(0)
+        report_armed["on"] = True
+        second.locator(".ghost-feedback").click()
+        self.expect(second.locator(".feedback-panel")).to_be_visible()
         room_armed["on"] = True
         deadline = time.time() + 5
         while not parked_room and time.time() < deadline:
             second.wait_for_timeout(50)
         self.assertTrue(parked_room, "the between-commits poll was never captured")
-        # Reopen on the same reveal and report another chip.
-        report_armed["on"] = True
-        second.locator(".ghost-feedback").click()
-        self.expect(second.locator(".feedback-panel")).to_be_visible()
+        self.assertEqual(parked_room[0][1].status, 200, "the poll read failed")
         self.press_chip(second, "too_many_blanks")
         second.locator("[data-feedback-submit]").click()
         deadline = time.time() + 5
         while len(parked_report) < 2 and time.time() < deadline:
             second.wait_for_timeout(50)
         self.assertEqual(len(parked_report), 2, "the second report reply was never captured")
+        self.assertEqual(
+            parked_report[1][1].status, 200, "the second report commit failed"
+        )
         # Deliver the second report first: the drawer closes and both reasons
         # show on the trigger.
         parked_report[1][0].fulfill(response=parked_report[1][1])
@@ -2886,3 +2903,187 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             second.wait_for_timeout(50)
         self.assertEqual(len(parked_room), 2, "the recovery poll was never captured")
         self.expect(second.locator(".ghost-feedback")).to_have_text("⚑ Reported (2)")
+
+    def test_duel_older_unpaused_read_keeps_accepted_pause(self):
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=1,
+            mode="invite",
+            state="ready",
+        )
+        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        self.open_browser()
+        first = self.page(self.live_server_url, 1280)
+        self.login(first, self.admin)
+        self.switch(first, "en")
+        second = self.page(self.live_server_url, 1280)
+        self.login(second, self.student)
+        self.switch(second, "en")
+        for page in (first, second):
+            page.evaluate("id => location.hash = 'room/' + id", duel.pk)
+            page.locator("#ready").click()
+        with patch("arena.ai.judge", return_value=["complete"]):
+            self.expect(first.locator("#speak")).to_be_visible()
+            first.locator("#speak").click()
+            self.expect(first.locator("#finish")).to_be_visible()
+            first.wait_for_timeout(400)
+            first.locator("#finish").click()
+            self.expect(first.locator(".timer-bar")).to_be_visible()
+        self.expect(second.locator(".timer-bar")).to_be_visible()
+        # Hold the pause request unforwarded so the next poll starts later
+        # but reads the old reveal before the pause commits.
+        held_pause = []
+        pause_held = {"on": True}
+
+        def hold_pause(route):
+            if (
+                not pause_held["on"]
+                or "feedback_pause" not in (route.request.post_data or "")
+            ):
+                route.continue_()
+                return
+            pause_held["on"] = False
+            held_pause.append(route)
+
+        second.route("**/api/arena/*/act", hold_pause)
+        self.addCleanup(lambda: second.unroute("**/api/arena/*/act"))
+        parked_poll = []
+        poll_armed = {"on": False}
+        room_hold = {"on": False}
+        held_polls = []
+
+        def park_room(route):
+            if room_hold["on"]:
+                held_polls.append((route, route.fetch()))
+                return
+            if not poll_armed["on"]:
+                route.continue_()
+                return
+            poll_armed["on"] = False
+            parked_poll.append((route, route.fetch()))
+
+        second.route("**/api/arena/*", park_room)
+        self.addCleanup(lambda: second.unroute("**/api/arena/*"))
+        second.locator(".ghost-feedback").click()
+        deadline = time.time() + 5
+        while not held_pause and time.time() < deadline:
+            second.wait_for_timeout(50)
+        self.assertTrue(held_pause, "the pause request was never captured")
+        poll_armed["on"] = True
+        deadline = time.time() + 5
+        while not parked_poll and time.time() < deadline:
+            second.wait_for_timeout(50)
+        self.assertTrue(parked_poll, "the pre-commit poll was never captured")
+        # From here every read is held, so the drawer can only open from an
+        # explicitly delivered confirming snapshot.
+        room_hold["on"] = True
+        # Forward the pause and deliver its reply first, then the older
+        # unpaused read: the accepted click must survive that snapshot.
+        held_pause[0].fulfill(response=held_pause[0].fetch())
+        parked_poll[0][0].fulfill(response=parked_poll[0][1])
+        # The next confirming snapshot opens the drawer with Cancel.
+        deadline = time.time() + 5
+        while not held_polls and time.time() < deadline:
+            second.wait_for_timeout(50)
+        self.assertTrue(held_polls, "the confirming poll was never captured")
+        held_polls[0][0].fulfill(response=held_polls[0][1])
+        self.expect(second.locator(".feedback-panel")).to_be_visible()
+        self.expect(second.locator("#timer-note")).to_have_text(
+            "You are submitting feedback"
+        )
+        self.expect(second.locator("[data-feedback-cancel]")).to_be_visible()
+        # Ending the pause via Cancel closes the drawer cleanly.
+        second.locator("[data-feedback-cancel]").click()
+        self.expect(second.locator(".feedback-panel")).to_have_count(0)
+
+    def test_duel_finished_reopen_unlocks_submit_and_updates_badge(self):
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=1,
+            mode="invite",
+            state="ready",
+        )
+        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        self.open_browser()
+        first = self.page(self.live_server_url, 1280)
+        self.login(first, self.admin)
+        self.switch(first, "en")
+        second = self.page(self.live_server_url, 1280)
+        self.login(second, self.student)
+        self.switch(second, "en")
+        for page in (first, second):
+            page.evaluate("id => location.hash = 'room/' + id", duel.pk)
+            page.locator("#ready").click()
+        with patch("arena.ai.judge", return_value=["complete"]):
+            self.expect(first.locator("#speak")).to_be_visible()
+            first.locator("#speak").click()
+            self.expect(first.locator("#finish")).to_be_visible()
+            first.wait_for_timeout(400)
+            first.locator("#finish").click()
+            self.expect(first.locator(".timer-bar")).to_be_visible()
+        # No reveal report: the short reveal expires into the finished review.
+        self.expect(second.locator(".round-item")).to_have_count(1, timeout=30000)
+        # From here a finished acknowledgement must never re-read the room.
+        room_gets = []
+        second.on(
+            "request",
+            lambda r: room_gets.append(r.url)
+            if r.method == "GET" and r.url.endswith(f"/api/arena/{duel.pk}")
+            else None,
+        )
+        # Park the first finished report's reply after the commit.
+        parked_report = []
+        report_armed = {"on": True}
+
+        def park_report(route):
+            if not report_armed["on"]:
+                route.continue_()
+                return
+            report_armed["on"] = False
+            parked_report.append((route, route.fetch()))
+
+        second.route("**/api/feedback", park_report)
+        self.addCleanup(lambda: second.unroute("**/api/feedback"))
+        round_item = second.locator(".round-item").nth(0)
+        round_item.locator("summary").click()
+        round_item.locator(".ghost-feedback").click()
+        panel = second.locator(".feedback-panel")
+        self.expect(panel).to_be_visible()
+        self.press_chip(second, "trivial_point")
+        second.locator("[data-feedback-submit]").click()
+        deadline = time.time() + 5
+        while not parked_report and time.time() < deadline:
+            second.wait_for_timeout(50)
+        self.assertTrue(parked_report, "the report reply was never captured")
+        # Cancel and reopen the same finished round: the new opening must
+        # start unlocked with a fresh selection.
+        second.locator("[data-feedback-cancel]").click()
+        self.expect(panel).to_have_count(0)
+        round_item.locator(".ghost-feedback").click()
+        self.expect(panel).to_be_visible()
+        submit = second.locator("[data-feedback-submit]")
+        self.press_chip(second, "too_many_blanks")
+        # The new opening starts unlocked: Submit is enabled once a chip is
+        # selected (the inherited lock would keep it disabled even then).
+        self.expect(submit).to_be_enabled()
+        # The older reply is superseded: it records its reason and refreshes
+        # the badge and Sent chips without touching the replacement drawer.
+        parked_report[0][0].fulfill(response=parked_report[0][1])
+        self.expect(round_item.locator(".tag.reported")).to_have_text("⚑ 1")
+        self.expect(panel).to_be_visible()
+        self.expect(
+            second.locator('.feedback-panel .chip[data-code="too_many_blanks"]')
+        ).to_have_attribute("aria-pressed", "true")
+        self.expect(submit).to_be_enabled()
+        # The fresh selection still saves, with zero additional room reads.
+        with second.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/feedback")
+        ):
+            submit.click()
+        self.expect(panel).to_have_count(0)
+        self.expect(round_item.locator(".tag.reported")).to_have_text("⚑ 2")
+        self.assertEqual(room_gets, [])
