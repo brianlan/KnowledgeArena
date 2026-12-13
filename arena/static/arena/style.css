@@ -857,6 +857,19 @@ button.full {
   background: #f2f8f4;
   color: var(--green);
 }
+/* The study header is a two-column row: the title wraps in its own column
+   while the trigger stays anchored at the top right, even on mobile backs. */
+.study-card .eyebrow {
+  flex-wrap: nowrap;
+}
+.study-card .eyebrow > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.study-card .eyebrow .ghost-feedback {
+  flex: none;
+}
 .ghost-feedback:disabled {
   opacity: 0.5;
   cursor: default;

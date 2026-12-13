@@ -93,6 +93,7 @@ export async function practice(root, signal) {
   signal.addEventListener('abort', () => {
     release();
     lastAudio = null;
+    retryAudio = null;
     fbOpen = false;
     fbSelected.clear();
   }, { once: true });
@@ -144,11 +145,18 @@ export async function practice(root, signal) {
   async function submitDrawer() {
     if (fbSubmitting || !fbSelected.size) return;
     const target = { id: card.id, position: card.position };
+    const current = () =>
+      card.id === target.id &&
+      card.position === target.position &&
+      !signal.aborted &&
+      root.isConnected;
     const reasons = [...fbSelected];
     const gradingSelected = reasons.some(
       (code) => FEEDBACK_REASONS.find((r) => r.code === code)?.group === 'grading'
     );
     fbSubmitting = true;
+    const submitBtn = root.querySelector('[data-feedback-submit]');
+    if (submitBtn) submitBtn.disabled = true;
     try {
       const result = await submitFeedback({
         scene: 'study',
@@ -158,8 +166,9 @@ export async function practice(root, signal) {
         audio: showGrading() && gradingSelected && hasLocalAudio() ? lastAudio.audio : null
       });
       fbSubmitting = false;
-      // Ignore a response for a card we already advanced past.
-      if (card.id !== target.id || card.position !== target.position || signal.aborted || !root.isConnected) {
+      // A response for a card/route we already left must not touch its state.
+      if (!current()) {
+        syncFeedback();
         return;
       }
       card.reported_reasons = result.reported_reasons;
@@ -173,10 +182,12 @@ export async function practice(root, signal) {
       notify('Feedback submitted');
     } catch (error) {
       fbSubmitting = false;
-      syncFeedback();
-      if (card.id === target.id && card.position === target.position && !signal.aborted) {
-        notify(error.message);
+      if (!current()) {
+        syncFeedback();
+        return;
       }
+      syncFeedback();
+      notify(error.message);
     }
   }
   function draw() {
@@ -296,10 +307,13 @@ export async function practice(root, signal) {
     }
     try {
       const previous = card.position;
+      const previousCard = card;
       card = await api('study/act', body);
       retryAudio = null;
       release();
       sending = false;
+      // The view is gone: finish cleanup without writing any state back.
+      if (signal.aborted || !root.isConnected) return;
       // Retain the WAV only when this upload actually produced the returned review.
       if (name === 'speak' && voice && card.audio_accepted && card.review_id) {
         lastAudio = {
@@ -313,6 +327,16 @@ export async function practice(root, signal) {
         lastAudio = null;
         fbOpen = false;
         fbSelected.clear();
+        fbSubmitting = false;
+      } else if (previousCard.reported_reasons?.length) {
+        // Same card: the act response was built before a concurrent feedback
+        // POST landed, and the server only ever adds reasons — keep what this
+        // view already acknowledged (read at response time, submitDrawer may
+        // have confirmed reasons while the act was in flight).
+        const order = FEEDBACK_REASONS.map((r) => r.code);
+        card.reported_reasons = [
+          ...new Set([...(card.reported_reasons ?? []), ...previousCard.reported_reasons])
+        ].sort((a, b) => order.indexOf(a) - order.indexOf(b));
       }
       draw();
       if (card.position !== previous) started = performance.now();
