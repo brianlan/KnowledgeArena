@@ -108,7 +108,15 @@ export function bindFeedbackPanel(panel, { selected, isPending = () => false, on
       onCancel();
       return;
     }
-    if (event.target.closest('[data-feedback-submit]')) onSubmit();
+    if (event.target.closest('[data-feedback-submit]')) {
+      // Live lock: check the host's pending state at request start, disable
+      // immediately, and re-derive the lock when the attempt settles so a
+      // failure re-enables Submit without waiting for a re-render.
+      if (isPending() || !selected.size) return;
+      submitBtn.disabled = true;
+      Promise.resolve(onSubmit()).finally(() => refresh());
+      return;
+    }
   });
 }
 

@@ -150,7 +150,8 @@ export async function room(root, id, signal) {
     starting = false,
     signature = '',
     offset = 0,
-    heldNumber = null;
+    heldNumber = null,
+    syncs = 0;
   // In-memory per-round recordings: grading feedback for a round attaches the
   // round's WAV while the match room stays open. Cleared on leaving the room.
   const roundAudios = new Map();
@@ -179,15 +180,26 @@ export async function room(root, id, signal) {
   function resultText() {
     return roundOutcome(d);
   }
-  async function syncRoom(response) {
-    d = response;
+  function apply(snapshot) {
+    d = snapshot;
     offset = Date.parse(d.time) - Date.now();
     draw();
+  }
+  // One guarded apply point: a response may only redraw the room when no
+  // newer request was started, so a delayed reply (e.g. a resume landing
+  // after the match finished) can never replace the current room state.
+  async function act(payload) {
+    const seq = ++syncs;
+    const response = await request('/act', payload);
+    if (seq !== syncs || signal.aborted) return null;
+    apply(response);
+    return response;
   }
   async function openRevealFeedback() {
     if (fbState.open) return;
     try {
-      await syncRoom(await request('/act', { action: 'feedback_pause', number: d.number }));
+      const fresh = await act({ action: 'feedback_pause', number: d.number });
+      if (!fresh) return;
     } catch (error) {
       notify(error.message);
       await refresh();
@@ -201,10 +213,12 @@ export async function room(root, id, signal) {
     draw();
   }
   async function cancelRevealFeedback() {
+    const roundNumber = fbState.roundNumber;
     fbState.open = false;
     fbState.selected = new Set();
     try {
-      await syncRoom(await request('/act', { action: 'feedback_resume', number: fbState.roundNumber }));
+      const fresh = await act({ action: 'feedback_resume', number: roundNumber });
+      if (fresh === null) return;
     } catch (error) {
       notify(error.message);
       await refresh();
@@ -214,21 +228,33 @@ export async function room(root, id, signal) {
     const reasons = [...selected];
     st.submitting = true;
     try {
-      await submitFeedback({
+      const result = await submitFeedback({
         scene: 'duel',
         duelId: d.id,
         roundId,
         reasons,
         audio: reasons.some((r) => GRADING.has(r)) ? roundAudios.get(number) : null
       });
+      st.submitting = false;
+      // Reconcile the selection with what the server actually recorded and
+      // refresh the round's reported set in place; a finished drawer must
+      // not wait for the next poll to update or close.
+      const sent = new Set(result.reported_reasons || []);
+      for (const code of [...selected]) if (sent.has(code)) selected.delete(code);
+      const round = (d.rounds || []).find((r) => r.round_id === roundId);
+      if (round) round.reported_reasons = result.reported_reasons;
+      else if (d.round_id === roundId) d.reported_reasons = result.reported_reasons;
       st.open = false;
-      st.selected = new Set();
-      notify('Feedback submitted');
-      await refresh();
+      if (!signal.aborted) {
+        notify('Feedback submitted');
+        await refresh();
+      }
     } catch (error) {
       st.submitting = false;
-      notify(error.message);
-      if (!signal.aborted) draw();
+      if (!signal.aborted) {
+        notify(error.message);
+        draw();
+      }
     }
   }
   function partialNote(status, other, point) {
@@ -263,12 +289,11 @@ export async function room(root, id, signal) {
   async function refresh() {
     if (reading || signal.aborted) return;
     reading = true;
+    const seq = ++syncs;
     try {
       const fresh = await request('');
-      if (signal.aborted) return;
-      d = fresh;
-      offset = Date.parse(d.time) - Date.now();
-      draw();
+      if (signal.aborted || seq !== syncs) return;
+      apply(fresh);
     } finally {
       reading = false;
     }
@@ -335,7 +360,7 @@ export async function room(root, id, signal) {
       const trigger = fbState.open ? '' : feedbackTrigger(reasons.length);
       const panel = fbState.open
         ? feedbackPanel({
-            showGrading: Boolean(d.submission_id),
+            showGrading: Boolean(d.gradable),
             hasAudio: roundAudios.has(d.number),
             submitted: new Set(reasons),
             selected: fbState.selected,
@@ -363,7 +388,7 @@ export async function room(root, id, signal) {
           : `<span class="round-feedback" data-round-feedback="${r.number}">${feedbackTrigger(reasons.length)}</span>`;
         const panel = st.open
           ? feedbackPanel({
-              showGrading: Boolean(r.submission_id),
+              showGrading: Boolean(r.gradable),
               hasAudio: roundAudios.has(r.number),
               submitted: new Set(reasons),
               selected: st.selected,
@@ -506,8 +531,9 @@ export async function room(root, id, signal) {
           data.set('audio', audio, 'answer.wav');
           await request('/audio', data);
           // Retain the verified recording so this round's grading feedback
-          // can attach it (reveal drawer or finished accordion).
-          roundAudios.set(number, audio);
+          // can attach it (reveal drawer or finished accordion). A completion
+          // racing a page leave must not refill the cleared map.
+          if (!signal.aborted) roundAudios.set(number, audio);
         } finally {
           pending = false;
           if (attempt === recorder) release();

@@ -959,6 +959,7 @@ button.full {
    player is submitting feedback, soft green during the resume buffer. */
 .timer-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.6rem;
   margin-top: 1.1rem;

@@ -10,6 +10,7 @@ from django.utils import timezone
 
 from . import ai
 from .common import Problem, audio_file, endpoint, integer, nickname, scope
+from .feedback import GRADED_STATUSES, REASON_ORDER
 from .jobs import material
 from .models import Duel, Feedback, Item, Job, Round, Submission, Ticket
 
@@ -124,31 +125,49 @@ def _cap_at(since, used_ms):
     return since + timedelta(milliseconds=max(0, PAUSE_MS - used_ms))
 
 
-def release_pause(duel, user):
+def release_pause(duel, user, round_number=None):
     """Release the user's active reveal pause (shared by resume and submit).
 
-    Adds the elapsed pause to the per-round budget and, when nobody remains
-    paused, schedules the 3-second resume buffer. No-op when nothing is paused.
+    The transition is a conditional (compare-and-set) update guarded by the
+    reported round: two concurrent releases can never double-count a budget
+    or skip the shared resume buffer, and a late report for an earlier round
+    cannot unpause the current reveal.
     """
     if duel.state != "reveal":
+        return
+    if round_number is not None and round_number != duel.number:
         return
     side = _pause_side(duel, user)
     since = getattr(duel, f"pause_{side}_since")
     if since is None:
         return
     now = timezone.now()
-    updates = [f"pause_{side}_used_ms", f"pause_{side}_since"]
-    setattr(
-        duel,
-        f"pause_{side}_used_ms",
-        min(PAUSE_MS, getattr(duel, f"pause_{side}_used_ms") + int((now - since).total_seconds() * 1000)),
+    used = min(
+        PAUSE_MS,
+        getattr(duel, f"pause_{side}_used_ms")
+        + int((now - since).total_seconds() * 1000),
     )
-    setattr(duel, f"pause_{side}_since", None)
-    if duel.pause_a_since is None and duel.pause_b_since is None:
-        duel.clock = now + timedelta(seconds=FEEDBACK_RESUME_SECONDS)
-        duel.reveal_resuming = True
-        updates += ["clock", "reveal_resuming"]
-    duel.save(update_fields=updates)
+    settled = Duel.objects.filter(
+        pk=duel.pk,
+        state="reveal",
+        number=duel.number,
+        **{f"pause_{side}_since": since},
+    ).update(**{f"pause_{side}_used_ms": used, f"pause_{side}_since": None})
+    if not settled:
+        return  # a concurrent request released this pause first
+    # Schedule the shared 3s buffer only when neither side remains paused;
+    # the WHERE clause keeps this exact under concurrent releases.
+    Duel.objects.filter(
+        pk=duel.pk,
+        state="reveal",
+        number=duel.number,
+        pause_a_since=None,
+        pause_b_since=None,
+    ).update(
+        clock=now + timedelta(seconds=FEEDBACK_RESUME_SECONDS),
+        reveal_resuming=True,
+    )
+    duel.refresh_from_db()
 
 
 def advance(duel, now):
@@ -379,13 +398,22 @@ def own_room(user, pk):
 
 
 def _reported(user, turn):
-    from .feedback import REASON_ORDER
-
     reasons = set()
     for fb in Feedback.objects.filter(user=user, scene="duel", round=turn):
         reasons.update(fb.reasons)
     order = {r: i for i, r in enumerate(REASON_ORDER)}
     return sorted(reasons, key=order.__getitem__)
+
+
+def _reported_map(user, duel):
+    """Reported reasons per round for one participant, in a single query."""
+    grouped = {}
+    for round_id, reasons in Feedback.objects.filter(
+        user=user, scene="duel", round__duel=duel
+    ).values_list("round_id", "reasons"):
+        grouped.setdefault(round_id, set()).update(reasons)
+    order = {r: i for i, r in enumerate(REASON_ORDER)}
+    return {rid: sorted(rs, key=order.__getitem__) for rid, rs in grouped.items()}
 
 
 def room_data(duel, user):
@@ -431,22 +459,31 @@ def room_data(duel, user):
             data["winner_status"] = winner_sub.status if winner_sub else None
         if duel.state == "reveal":
             side = _pause_side(duel, user)
+            other = "b" if side == "a" else "a"
             since = getattr(duel, f"pause_{side}_since")
             used = getattr(duel, f"pause_{side}_used_ms")
-            cap = _cap_at(since, used) if since is not None else None
+            other_since = getattr(duel, f"pause_{other}_since")
+            other_used = getattr(duel, f"pause_{other}_used_ms")
+            my_cap = _cap_at(since, used) if since is not None else None
+            other_cap = (
+                _cap_at(other_since, other_used) if other_since is not None else None
+            )
+            caps = [c for c in (my_cap, other_cap) if c]
+            shared = max(caps) if caps else None
             data["round_id"] = turn.pk
             data["submission_id"] = sub.pk if sub else None
+            data["gradable"] = bool(sub and sub.status in GRADED_STATUSES)
             data["reported_reasons"] = _reported(user, turn)
             data["pause"] = {
                 "me_paused": since is not None,
-                "opponent_paused": getattr(
-                    duel, f"pause_{'b' if side == 'a' else 'a'}_since"
-                )
-                is not None,
-                "cap_at": cap.isoformat() if cap else None,
+                "opponent_paused": other_since is not None,
+                # Both clients track the same shared countdown: the latest
+                # active cap ends the shared pause. The personal budget stays
+                # separate in me_remaining_ms.
+                "cap_at": shared.isoformat() if shared else None,
                 "me_remaining_ms": (
-                    max(0, int((cap - now).total_seconds() * 1000))
-                    if cap
+                    max(0, int((my_cap - now).total_seconds() * 1000))
+                    if my_cap
                     else max(0, PAUSE_MS - used)
                 ),
                 "resuming": duel.reveal_resuming,
@@ -460,8 +497,11 @@ def room_data(duel, user):
                 s.round_id: s
                 for s in Submission.objects.filter(round__duel=duel).exclude(user=user)
             }
+            # One query for this player's reported reasons across the match;
+            # per-round ordering and participant scoping are preserved.
+            reported = _reported_map(user, duel)
             rounds = []
-            for r in duel.rounds.select_related("item__collection").order_by("number"):
+            for r in duel.rounds.order_by("number"):
                 win = None
                 if r.winner_id:
                     win = mine.get(r.pk) if r.winner_id == user.id else theirs.get(r.pk)
@@ -480,7 +520,10 @@ def room_data(duel, user):
                         ),
                         "winner_status": win.status if win else None,
                         "submission_id": mine[r.pk].pk if r.pk in mine else None,
-                        "reported_reasons": _reported(user, r),
+                        "gradable": bool(
+                            r.pk in mine and mine[r.pk].status in GRADED_STATUSES
+                        ),
+                        "reported_reasons": reported.get(r.pk, []),
                     }
                 )
             data["rounds"] = rounds
@@ -561,7 +604,7 @@ def command(request, pk):
         n = integer(request.payload.get("number"))
         if duel.state != "reveal" or n != duel.number:
             raise Problem("Feedback is available after the match ends.", 409)
-        release_pause(duel, request.user)
+        release_pause(duel, request.user, round_number=n)
         return room_data(duel, request.user)
     else:
         raise Problem("This action is unavailable.", 409)

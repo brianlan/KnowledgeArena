@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -2026,3 +2027,226 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         panel_b = second.locator(".feedback-panel")
         self.expect(panel_b.locator(".chip")).to_have_count(3)
         self.expect(panel_b.locator(".chip.sent")).to_have_count(0)
+
+    def test_duel_two_round_two_player_pause_report_cancel_and_post_match(self):
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=2,
+            mode="invite",
+            state="ready",
+        )
+        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        item2 = Item.objects.create(
+            collection=self.collection,
+            kind="knowledge",
+            title="Second",
+            text="Ready two",
+        )
+        Round.objects.create(duel=duel, number=2, item=item2, content=self.content)
+        self.open_browser()
+        first = self.page(self.live_server_url, 1280)
+        self.login(first, self.admin)
+        self.switch(first, "en")
+        second = self.page(self.live_server_url, 1280)
+        self.login(second, self.student)
+        self.switch(second, "en")
+        first.evaluate("id => location.hash = 'room/' + id", duel.pk)
+        first.locator("#ready").click()
+        # A pause during the ready check is rejected cleanly.
+        status = first.evaluate(
+            """async (id) => {
+              const token = document.cookie
+                .split('; ')
+                .find((c) => c.startsWith('csrftoken='))
+                ?.slice(10) || '';
+              const res = await fetch('/api/arena/' + id + '/act', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': token },
+                body: JSON.stringify({ action: 'feedback_pause', number: 1 })
+              });
+              return res.status;
+            }""",
+            duel.pk,
+        )
+        self.assertEqual(status, 409)
+        second.evaluate("id => location.hash = 'room/' + id", duel.pk)
+        second.locator("#ready").click()
+
+        def shared_seconds(page):
+            match = re.search(r"(\d+)s$", page.locator("#clock").inner_text().strip())
+            return int(match.group(1)) if match else -1
+
+        # Round 1: Alice records and stops; the earliest graded answer wins
+        # the point and the room settles into the reveal. The reveal must
+        # settle inside the judge-mock window (grading happens server-side
+        # during the upload).
+        with patch("arena.ai.judge", return_value=["complete"]):
+            self.expect(first.locator("#speak")).to_be_visible()
+            first.locator("#speak").click()
+            self.expect(first.locator("#finish")).to_be_visible()
+            first.wait_for_timeout(400)
+            first.locator("#finish").click()
+            self.expect(first.locator(".timer-bar")).to_be_visible()
+        self.expect(second.locator(".timer-bar")).to_be_visible()
+        # Alice pauses: Bea (not paused) still sees Alice's real shared
+        # countdown instead of 0s.
+        first.locator(".ghost-feedback").click()
+        self.expect(first.locator(".feedback-panel")).to_be_visible()
+        self.expect(second.locator(".timer-bar.paused")).to_be_visible()
+        self.expect(second.locator("#timer-note")).to_have_text(
+            "Opponent is submitting feedback"
+        )
+        self.assertGreater(shared_seconds(second), 50)
+        # Bea pauses too: both banners show the shared state and both
+        # countdowns track the same server clock.
+        second.locator(".ghost-feedback").click()
+        self.expect(second.locator(".feedback-panel")).to_be_visible()
+        for page in (first, second):
+            self.expect(page.locator("#timer-note")).to_have_text(
+                "Both are submitting feedback"
+            )
+            self.assertGreater(shared_seconds(page), 50)
+        self.assertLessEqual(
+            abs(shared_seconds(first) - shared_seconds(second)), 3
+        )
+        # Alice submits (auto-release); Bea is still paused and then cancels.
+        first.locator(".feedback-panel .chip").nth(0).click()
+        first.locator("[data-feedback-submit]").click()
+        self.expect(first.locator(".feedback-panel")).to_have_count(0)
+        self.expect(first.locator(".ghost-feedback")).to_have_text("⚑ Reported (1)")
+        self.expect(second.locator("#timer-note")).to_have_text(
+            "You are submitting feedback"
+        )
+        second.locator("[data-feedback-cancel]").click()
+        self.expect(second.locator(".feedback-panel")).to_have_count(0)
+        self.expect(second.locator(".timer-bar.resuming")).to_be_visible()
+        # The 3s buffer moves both players into round 2.
+        for page in (first, second):
+            self.expect(page.locator(".eyebrow")).to_have_text(
+                "Round 2 / 2", timeout=15000
+            )
+        with patch("arena.ai.judge", return_value=["complete"]):
+            self.expect(first.locator("#speak")).to_be_visible()
+            first.locator("#speak").click()
+            self.expect(first.locator("#finish")).to_be_visible()
+            first.wait_for_timeout(400)
+            first.locator("#finish").click()
+            self.expect(first.locator(".timer-bar")).to_be_visible()
+        # No further feedback: the reveal expires into the finished review.
+        self.expect(first.locator(".round-item")).to_have_count(2, timeout=20000)
+        self.expect(second.locator(".round-item")).to_have_count(2)
+        rounds = first.locator(".round-item")
+        self.expect(rounds.nth(0).locator("summary")).to_contain_text("Round 1")
+        self.expect(rounds.nth(1).locator("summary")).to_contain_text("Round 2")
+        self.expect(rounds.nth(0).locator(".tag.reported")).to_have_text("⚑ 1")
+        self.expect(rounds.nth(1).locator(".tag.reported")).to_have_count(0)
+        # Post-match grading report on the earlier round with its verified
+        # round-1 WAV; the pending lock engages at request start.
+        rounds.nth(0).locator("summary").click()
+        self.expect(rounds.nth(0).locator(".question")).to_be_visible()
+        rounds.nth(0).locator(".ghost-feedback").click()
+        panel = first.locator(".feedback-panel")
+        self.expect(panel.locator(".chip")).to_have_count(5)
+        panel.locator(".chip").nth(3).click()
+        from .feedback import _store_audio as real_store_audio
+
+        def slow_store(*args, **kwargs):
+            import time
+
+            time.sleep(1.2)
+            return real_store_audio(*args, **kwargs)
+
+        with patch("arena.feedback._store_audio", slow_store):
+            panel.locator("[data-feedback-submit]").click()
+            self.expect(panel.locator("[data-feedback-submit]")).to_be_disabled()
+        self.expect(panel).to_have_count(0)
+        self.expect(rounds.nth(0).locator(".tag.reported")).to_have_text("⚑ 2")
+        # Reopening the finished drawer: a fresh reason enables Submit again
+        # (the success path must clear the pending lock).
+        rounds.nth(0).locator(".ghost-feedback").click()
+        panel = first.locator(".feedback-panel")
+        self.expect(panel.locator(".chip.sent")).to_have_count(2)
+        panel.locator(".chip").nth(4).click()
+        self.expect(panel.locator("[data-feedback-submit]")).to_be_enabled()
+        # A failed attempt keeps the drawer, selection and retry available.
+        from .common import Problem
+
+        with patch(
+            "arena.feedback._store_audio", side_effect=Problem("Audio check failed.")
+        ):
+            panel.locator("[data-feedback-submit]").click()
+            self.expect(first.locator("#notice")).to_contain_text(
+                "Audio check failed."
+            )
+        self.expect(panel).to_have_count(1)
+        self.expect(panel.locator("[data-feedback-submit]")).to_be_enabled()
+        panel.locator("[data-feedback-submit]").click()
+        self.expect(panel).to_have_count(0)
+        self.expect(rounds.nth(0).locator(".tag.reported")).to_have_text("⚑ 3")
+        # Round 2 has its own independent reported count for the student
+        # (who never recorded, so only question chips are offered).
+        rounds_b = second.locator(".round-item")
+        self.expect(rounds_b.nth(1).locator(".tag.reported")).to_have_count(0)
+        rounds_b.nth(1).locator("summary").click()
+        rounds_b.nth(1).locator(".ghost-feedback").click()
+        panel_b = second.locator(".feedback-panel")
+        self.expect(panel_b.locator(".chip")).to_have_count(3)
+        panel_b.locator(".chip").nth(1).click()
+        panel_b.locator("[data-feedback-submit]").click()
+        self.expect(panel_b).to_have_count(0)
+        self.expect(rounds_b.nth(1).locator(".tag.reported")).to_have_text("⚑ 1")
+        self.expect(rounds.nth(1).locator(".tag.reported")).to_have_count(0)
+
+    def test_duel_late_cancel_reply_cannot_replace_finished_room(self):
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=1,
+            mode="invite",
+            state="ready",
+        )
+        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        self.open_browser()
+        first = self.page(self.live_server_url, 1280)
+        self.login(first, self.admin)
+        self.switch(first, "en")
+        second = self.page(self.live_server_url, 1280)
+        self.login(second, self.student)
+        self.switch(second, "en")
+        for page in (first, second):
+            page.evaluate("id => location.hash = 'room/' + id", duel.pk)
+            page.locator("#ready").click()
+        with patch("arena.ai.judge", return_value=["complete"]):
+            self.expect(first.locator("#speak")).to_be_visible()
+            first.locator("#speak").click()
+            self.expect(first.locator("#finish")).to_be_visible()
+            first.wait_for_timeout(400)
+            first.locator("#finish").click()
+            self.expect(first.locator(".timer-bar")).to_be_visible()
+        self.expect(second.locator(".timer-bar")).to_be_visible()
+        # Hold Bea's successful resume reply while the polls finish the match;
+        # delivering the stale snapshot afterwards must not undo the room.
+        def hold_resume(route):
+            if "feedback_resume" in (route.request.post_data or ""):
+                fetched = route.fetch()
+                time.sleep(4.5)
+                route.fulfill(response=fetched)
+            else:
+                route.continue_()
+
+        second.locator(".ghost-feedback").click()
+        self.expect(second.locator(".feedback-panel")).to_be_visible()
+        second.route("**/api/arena/*/act", hold_resume)
+        self.addCleanup(lambda: second.unroute("**/api/arena/*/act"))
+        second.locator("[data-feedback-cancel]").click()
+        self.expect(first.locator(".round-item")).to_have_count(1, timeout=20000)
+        self.expect(second.locator(".round-item")).to_have_count(1)
+        # The held reply has landed by now; the finished room stayed put.
+        second.wait_for_timeout(800)
+        self.expect(second.locator(".round-item")).to_have_count(1)
+        self.assertEqual(second.locator(".timer-bar").count(), 0)
+        self.assertNotIn("Resuming", second.locator("main").inner_text())
