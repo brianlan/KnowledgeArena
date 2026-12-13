@@ -267,6 +267,10 @@ export async function feedbackAdmin(root) {
   // stale snapshot, so it can never discard a submitted filter or page.
   let latest = { ...committed };
   let loads = 0;
+  // The in-flight list request: a background refresh — a status write —
+  // waits for it to settle before re-requesting, so a failed refresh can
+  // never supersede and discard a successful user response.
+  let inflight = null;
   const filterBar = (q) =>
     '<form class="searchbar panel">' +
     field('Scene', `<select name="scene"><option value="" data-msg>All scenes</option><option value="study"${q.scene === 'study' ? ' selected' : ''} data-msg>Study</option><option value="duel"${q.scene === 'duel' ? ' selected' : ''} data-msg>Duel</option></select>`) +
@@ -277,6 +281,17 @@ export async function feedbackAdmin(root) {
   async function load(requested) {
     latest = { ...requested };
     const mine = ++loads;
+    const run = doLoad(requested, mine);
+    inflight = run;
+    try {
+      await run;
+    } finally {
+      if (inflight === run) inflight = null;
+    }
+  }
+  // The list request itself. The background refresh waits for the in-flight
+  // user request before starting, so the two can never interleave.
+  async function doLoad(requested, mine) {
     const data = await api('admin/feedback?' + new URLSearchParams(requested));
     if (mine !== loads) return; // a newer request superseded this response
     Object.assign(committed, requested);
@@ -305,6 +320,7 @@ export async function feedbackAdmin(root) {
         async () => {
           const status = el.classList.contains('resolved') ? 'open' : 'resolved';
           await api(`admin/feedback/${el.dataset.id}/status`, { status });
+          while (inflight) await inflight;
           await load({ ...latest });
         },
         el
