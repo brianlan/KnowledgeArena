@@ -236,6 +236,9 @@ export async function room(root, id, signal) {
     return response;
   }
   function openDrawer(number) {
+    // At most one live opening: a late pause reply must never re-initialize
+    // an already-open drawer (that would wipe the user's selection).
+    if (fbState.open) return;
     fbState.open = true;
     fbState.attempt = ++fbAttempts;
     fbState.roundNumber = number;
@@ -254,8 +257,10 @@ export async function room(root, id, signal) {
         // it already confirms the same paused reveal, open now; otherwise
         // keep the click for apply() to open on the next confirming
         // snapshot. An older unpaused read must not consume the click;
-        // advance or leaving reveal still retires it.
-        if (signal.aborted) return;
+        // advance or leaving reveal still retires it. An already-open drawer
+        // satisfies the intent: the stale reply must not queue another
+        // opening or re-initialize the live selection.
+        if (signal.aborted || fbState.open) return;
         pendingPause = pausedNumber;
         if (d.state === 'reveal' && d.number === pausedNumber && d.pause?.me_paused) {
           pendingPause = null;
@@ -276,6 +281,8 @@ export async function room(root, id, signal) {
     const roundNumber = fbState.roundNumber;
     fbState.open = false;
     fbState.selected = new Set();
+    // An explicit close also retires any queued opening intent.
+    pendingPause = null;
     try {
       const fresh = await act({ action: 'feedback_resume', number: roundNumber });
       if (fresh === null) return;
@@ -402,9 +409,13 @@ export async function room(root, id, signal) {
       recorder.recording,
       starting,
       fbState.open,
+      fbState.submitting,
       (d.reported_reasons || []).length,
       (d.rounds || [])
-        .map((r) => (finishedFeedback.get(r.number)?.open ? 1 : 0))
+        .map((r) => {
+          const st = finishedFeedback.get(r.number);
+          return `${st?.open ? 1 : 0}${st?.submitting ? 1 : 0}`;
+        })
         .join(',') + '|' +
         (d.rounds || []).map((r) => (r.reported_reasons || []).length).join(',')
     ]);
@@ -433,6 +444,9 @@ export async function room(root, id, signal) {
       body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><span class="timer" id="clock"></span></div>${d.collection ? `<p>${esc(d.collection)}</p>` : ''}<p class="question">${blank(d.prompt)}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') + btn('cancel-recording', 'Cancel recording', 'outline') : btn('speak', 'Speak', 'accent', starting || !roundOpen())}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
     else if (d.state === 'reveal') {
       const reasons = d.reported_reasons || [];
+      // Mirror the study flow: a reason recorded by any reply (even a
+      // superseded one) can no longer be part of the live selection.
+      for (const code of reasons) fbState.selected.delete(code);
       const trigger = fbState.open ? '' : feedbackTrigger(reasons.length);
       const panel = fbState.open
         ? feedbackPanel({
@@ -461,6 +475,9 @@ export async function room(root, id, signal) {
           finishedFeedback.set(r.number, st);
         }
         const reasons = r.reported_reasons || [];
+        // Mirror the study flow: prune newly recorded reasons from the live
+        // selection so a Sent chip is never counted or submitted again.
+        for (const code of reasons) st.selected.delete(code);
         const tags =
           `<span class="tag">${roundOutcome(r)}</span>` +
           `<span class="tag" data-msg>${roundAudios.has(r.number) ? 'Recording retained' : 'No voice recording'}</span>` +

@@ -2905,33 +2905,30 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(second.locator(".ghost-feedback")).to_have_text("⚑ Reported (2)")
 
     def test_duel_older_unpaused_read_keeps_accepted_pause(self):
+        # A settled reveal fixture: no ready-up or recording on the path, so
+        # the ordering under test cannot be preempted by setup timing.
         duel = Duel.objects.create(
             a=self.admin,
             b=self.student,
             scope=[self.collection.pk],
             size=1,
             mode="invite",
-            state="ready",
+            state="reveal",
+            ready_a=True,
+            ready_b=True,
+            number=1,
+            clock=timezone.now() + timedelta(seconds=30),
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(
+            duel=duel, number=1, item=self.item, content=self.content,
+            outcome="no_point",
+        )
         self.open_browser()
-        first = self.page(self.live_server_url, 1280)
-        self.login(first, self.admin)
-        self.switch(first, "en")
         second = self.page(self.live_server_url, 1280)
         self.login(second, self.student)
         self.switch(second, "en")
-        for page in (first, second):
-            page.evaluate("id => location.hash = 'room/' + id", duel.pk)
-            page.locator("#ready").click()
-        with patch("arena.ai.judge", return_value=["complete"]):
-            self.expect(first.locator("#speak")).to_be_visible()
-            first.locator("#speak").click()
-            self.expect(first.locator("#finish")).to_be_visible()
-            first.wait_for_timeout(400)
-            first.locator("#finish").click()
-            self.expect(first.locator(".timer-bar")).to_be_visible()
-        self.expect(second.locator(".timer-bar")).to_be_visible()
+        second.evaluate("id => location.hash = 'room/' + id", duel.pk)
+        self.expect(second.locator(".ghost-feedback")).to_be_visible()
         # Hold the pause request unforwarded so the next poll starts later
         # but reads the old reveal before the pause commits.
         held_pause = []
@@ -3086,4 +3083,281 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             submit.click()
         self.expect(panel).to_have_count(0)
         self.expect(round_item.locator(".tag.reported")).to_have_text("⚑ 2")
+        self.assertEqual(room_gets, [])
+
+    def test_duel_late_pause_reply_keeps_open_drawer_selection(self):
+        # A settled reveal fixture keeps the focus on reply ordering.
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=1,
+            mode="invite",
+            state="reveal",
+            ready_a=True,
+            ready_b=True,
+            number=1,
+            clock=timezone.now() + timedelta(seconds=30),
+        )
+        Round.objects.create(
+            duel=duel,
+            number=1,
+            item=self.item,
+            content=self.content,
+            outcome="no_point",
+        )
+        self.open_browser()
+        second = self.page(self.live_server_url, 1280)
+        self.login(second, self.student)
+        self.switch(second, "en")
+        second.evaluate("id => location.hash = 'room/' + id", duel.pk)
+        self.expect(second.locator(".ghost-feedback")).to_be_visible()
+        # The first report's reply parks after its commit.
+        parked_report = []
+        posted = []
+        report_armed = {"on": True}
+
+        def park_report(route):
+            if not report_armed["on"]:
+                posted.append(route.request.post_data)
+                route.continue_()
+                return
+            report_armed["on"] = False
+            parked_report.append((route, route.fetch()))
+
+        second.route("**/api/feedback", park_report)
+        self.addCleanup(lambda: second.unroute("**/api/feedback"))
+        # Open the drawer, report one chip, and leave that reply parked.
+        second.locator(".ghost-feedback").click()
+        self.expect(second.locator(".feedback-panel")).to_be_visible()
+        self.press_chip(second, "trivial_point")
+        second.locator("[data-feedback-submit]").click()
+        deadline = time.time() + 5
+        while not parked_report and time.time() < deadline:
+            second.wait_for_timeout(50)
+        self.assertTrue(parked_report, "the report reply was never captured")
+        # Cancel, then hold the first reopen's pause request unforwarded.
+        second.locator("[data-feedback-cancel]").click()
+        self.expect(second.locator(".feedback-panel")).to_have_count(0)
+        held_pause = []
+        pause_held = {"on": True}
+
+        def hold_pause(route):
+            if (
+                not pause_held["on"]
+                or "feedback_pause" not in (route.request.post_data or "")
+            ):
+                route.continue_()
+                return
+            pause_held["on"] = False
+            held_pause.append(route)
+
+        second.route("**/api/arena/*/act", hold_pause)
+        self.addCleanup(lambda: second.unroute("**/api/arena/*/act"))
+        second.locator(".ghost-feedback").click()
+        deadline = time.time() + 5
+        while not held_pause and time.time() < deadline:
+            second.wait_for_timeout(50)
+        self.assertTrue(held_pause, "the reopen pause was never captured")
+        # Deliver the older report: its badge redraw re-enables the trigger.
+        parked_report[0][0].fulfill(response=parked_report[0][1])
+        self.expect(second.locator(".ghost-feedback")).to_have_text("⚑ Reported (1)")
+        # A further click opens the drawer while the first pause is pending.
+        second.locator(".ghost-feedback").click()
+        self.expect(second.locator(".feedback-panel")).to_be_visible()
+        self.press_chip(second, "too_many_blanks")
+        # Deliver the older pause reply: it is stale now and must not
+        # re-initialize the open drawer or replace its selection.
+        held_pause[0].fulfill(response=held_pause[0].fetch())
+        self.expect(second.locator(".feedback-panel")).to_be_visible()
+        self.expect(
+            second.locator('.feedback-panel .chip[data-code="too_many_blanks"]')
+        ).to_have_attribute("aria-pressed", "true")
+        # Submitting sends exactly the fresh selection, never an emptied one.
+        second.locator("[data-feedback-submit]").click()
+        self.expect(second.locator(".feedback-panel")).to_have_count(0)
+        self.expect(second.locator(".ghost-feedback")).to_have_text("⚑ Reported (2)")
+        self.assertIn("too_many_blanks", posted[-1])
+        self.assertNotIn("trivial_point", posted[-1])
+
+    def test_duel_finished_failure_keeps_retry_enabled_after_redraw(self):
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=1,
+            mode="invite",
+            state="finished",
+            ready_a=True,
+            ready_b=True,
+        )
+        Round.objects.create(
+            duel=duel,
+            number=1,
+            item=self.item,
+            content=self.content,
+            outcome="no_point",
+        )
+        self.open_browser()
+        second = self.page(self.live_server_url, 1280)
+        self.login(second, self.student)
+        self.switch(second, "en")
+        second.evaluate("id => location.hash = 'room/' + id", duel.pk)
+        self.expect(second.locator(".round-item")).to_have_count(1)
+        # From here every acknowledgement and failure must settle without
+        # re-reading the room.
+        room_gets = []
+        second.on(
+            "request",
+            lambda r: room_gets.append(r.url)
+            if r.method == "GET" and r.url.endswith(f"/api/arena/{duel.pk}")
+            else None,
+        )
+        # The first report's reply parks after its commit; the second parks
+        # unforwarded so it can fail while the first reply is delivered.
+        parked = []
+        report_seq = {"n": 0}
+
+        def handle_report(route):
+            report_seq["n"] += 1
+            if report_seq["n"] == 1:
+                parked.append(("first", route, route.fetch()))
+                return
+            if report_seq["n"] == 2:
+                parked.append(("second", route, None))
+                return
+            route.continue_()
+
+        second.route("**/api/feedback", handle_report)
+        self.addCleanup(lambda: second.unroute("**/api/feedback"))
+        round_item = second.locator(".round-item").nth(0)
+        round_item.locator("summary").click()
+        round_item.locator(".ghost-feedback").click()
+        panel = second.locator(".feedback-panel")
+        self.expect(panel).to_be_visible()
+        self.press_chip(second, "trivial_point")
+        second.locator("[data-feedback-submit]").click()
+        deadline = time.time() + 5
+        while len(parked) < 1 and time.time() < deadline:
+            second.wait_for_timeout(50)
+        self.assertEqual(parked[0][0], "first", "the first report reply was never captured")
+        # Cancel, reopen, and start a second submission with another chip.
+        second.locator("[data-feedback-cancel]").click()
+        self.expect(panel).to_have_count(0)
+        round_item.locator(".ghost-feedback").click()
+        self.expect(panel).to_be_visible()
+        self.press_chip(second, "too_many_blanks")
+        second.locator("[data-feedback-submit]").click()
+        deadline = time.time() + 5
+        while len(parked) < 2 and time.time() < deadline:
+            second.wait_for_timeout(50)
+        self.assertEqual(parked[1][0], "second", "the second report was never captured")
+        # Deliver the first success while the second is pending: badge and
+        # Sent chip update, but the second drawer stays locked.
+        parked[0][1].fulfill(response=parked[0][2])
+        self.expect(round_item.locator(".tag.reported")).to_have_text("⚑ 1")
+        self.expect(panel).to_be_visible()
+        self.expect(second.locator("[data-feedback-submit]")).to_be_disabled()
+        self.expect(
+            second.locator('.feedback-panel .chip[data-code="trivial_point"]')
+        ).to_have_attribute("aria-pressed", "false")
+        # The second submission fails: the redrawn panel must re-derive the
+        # lock so Submit retries with the same checked chip, with no room GET.
+        parked[1][1].fulfill(
+            status=503,
+            content_type="application/json",
+            body='{"error": "Injected outage"}',
+        )
+        self.expect(second.locator("#notice")).to_contain_text("Injected outage")
+        self.expect(second.locator("[data-feedback-submit]")).to_be_enabled()
+        self.expect(
+            second.locator('.feedback-panel .chip[data-code="too_many_blanks"]')
+        ).to_have_attribute("aria-pressed", "true")
+        second.locator("[data-feedback-submit]").click()
+        self.expect(panel).to_have_count(0)
+        self.expect(round_item.locator(".tag.reported")).to_have_text("⚑ 2")
+        self.assertEqual(room_gets, [])
+
+    def test_duel_sent_reason_pruned_from_selection_counts_zero(self):
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=1,
+            mode="invite",
+            state="finished",
+            ready_a=True,
+            ready_b=True,
+        )
+        Round.objects.create(
+            duel=duel,
+            number=1,
+            item=self.item,
+            content=self.content,
+            outcome="no_point",
+        )
+        self.open_browser()
+        second = self.page(self.live_server_url, 1280)
+        self.login(second, self.student)
+        self.switch(second, "en")
+        second.evaluate("id => location.hash = 'room/' + id", duel.pk)
+        self.expect(second.locator(".round-item")).to_have_count(1)
+        room_gets = []
+        second.on(
+            "request",
+            lambda r: room_gets.append(r.url)
+            if r.method == "GET" and r.url.endswith(f"/api/arena/{duel.pk}")
+            else None,
+        )
+        report_posts = []
+        second.on(
+            "request",
+            lambda r: report_posts.append(r.url)
+            if r.method == "POST" and r.url.endswith("/api/feedback")
+            else None,
+        )
+        # The first report's reply parks after its commit.
+        parked_report = []
+        report_armed = {"on": True}
+
+        def park_report(route):
+            if not report_armed["on"]:
+                route.continue_()
+                return
+            report_armed["on"] = False
+            parked_report.append((route, route.fetch()))
+
+        second.route("**/api/feedback", park_report)
+        self.addCleanup(lambda: second.unroute("**/api/feedback"))
+        round_item = second.locator(".round-item").nth(0)
+        round_item.locator("summary").click()
+        round_item.locator(".ghost-feedback").click()
+        panel = second.locator(".feedback-panel")
+        self.expect(panel).to_be_visible()
+        self.press_chip(second, "trivial_point")
+        second.locator("[data-feedback-submit]").click()
+        deadline = time.time() + 5
+        while not parked_report and time.time() < deadline:
+            second.wait_for_timeout(50)
+        self.assertTrue(parked_report, "the report reply was never captured")
+        # Cancel, reopen, and check the SAME chip before the reply arrives.
+        second.locator("[data-feedback-cancel]").click()
+        self.expect(panel).to_have_count(0)
+        round_item.locator(".ghost-feedback").click()
+        self.expect(panel).to_be_visible()
+        self.press_chip(second, "trivial_point")
+        # Deliver the older success: the chip just became Sent, so the live
+        # selection is pruned to zero — Submit must not offer a duplicate POST.
+        parked_report[0][0].fulfill(response=parked_report[0][1])
+        self.expect(round_item.locator(".tag.reported")).to_have_text("⚑ 1")
+        self.expect(panel).to_be_visible()
+        submit = second.locator("[data-feedback-submit]")
+        self.expect(submit).to_have_text("Submit feedback (0)")
+        self.expect(submit).to_be_disabled()
+        self.expect(
+            second.locator('.feedback-panel .chip[data-code="trivial_point"]')
+        ).to_have_attribute("aria-pressed", "false")
+        # No duplicate POST and no room read follow the acknowledgement.
+        second.wait_for_timeout(1200)
+        self.assertEqual(len(report_posts), 1)
         self.assertEqual(room_gets, [])
