@@ -3411,3 +3411,176 @@ class AdminFeedbackTests(TestCase):
                 self.assertEqual(r.status_code, 404)
                 # No response may leak the file stored outside the folder.
                 self.assertNotIn(b"secret outside", r.content)
+
+
+class ExportFeedbackTests(TestCase):
+    """CLI export: UTF-8 JSONL bundle, shared filters, missing-audio resilience."""
+
+    def setUp(self):
+        self.a, self.b = [
+            User.objects.create_user(n, first_name=n) for n in ("Alice", "Bea")
+        ]
+        collection = Collection.objects.create(name="科学常识", tags=[])
+        item = Item.objects.create(
+            collection=collection,
+            kind="knowledge",
+            text="光合作用把光能转化为化学能。",
+        )
+        self.card = Card.objects.create(item=item, content=CONTENT)
+        self.snapshot = {
+            "scene": "study",
+            "item": {"text": "光合作用把光能转化为化学能。"},
+            "content": CONTENT,
+        }
+
+    def fb(self, **kw):
+        reasons = kw.pop("reasons", ["trivial_point"])
+        categories = kw.pop("categories", sorted({REASON_CATEGORY[r] for r in reasons}))
+        return Feedback.objects.create(
+            user=kw.pop("user", self.a),
+            item=kw.pop("item", self.card.item),
+            scene=kw.pop("scene", "study"),
+            card=kw.pop("card", self.card),
+            reasons=reasons,
+            categories=categories,
+            categories_csv="," + ",".join(categories) + ",",
+            reasons_csv="," + ",".join(reasons) + ",",
+            snapshot=kw.pop("snapshot", self.snapshot),
+            **kw,
+        )
+
+    def test_full_export_writes_utf8_jsonl_snapshot_and_matching_audio(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            audio = wav_file().read()
+            folder = Path(tmp) / "feedback_audio"
+            folder.mkdir()
+            (folder / "keep.wav").write_bytes(audio)
+            kept = self.fb(
+                reasons=["correct_marked_wrong", "trivial_point"],
+                audio_path="keep.wav",
+                audio_available=True,
+                audio_sha256=hashlib.sha256(audio).hexdigest(),
+            )
+            plain = self.fb(user=self.b)
+            out = Path(tmp) / "bundle"
+            stdout = io.StringIO()
+            call_command("export_feedback", "--output", str(out), stdout=stdout)
+
+            raw = (out / "feedback.jsonl").read_bytes()
+            # ensure_ascii=False keeps the frozen Chinese prompt human-readable.
+            self.assertIn("光合作用".encode("utf-8"), raw)
+            rows = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+            self.assertEqual([r["id"] for r in rows], [kept.pk, plain.pk])
+            self.assertEqual(rows[0]["snapshot"], self.snapshot)
+            self.assertEqual(rows[0]["user_name"], "Alice")
+            self.assertEqual(rows[0]["scene"], "study")
+            self.assertEqual(rows[0]["reasons"], ["correct_marked_wrong", "trivial_point"])
+            self.assertEqual(rows[0]["audio_file"], f"audio/feedback-{kept.pk}-keep.wav")
+            self.assertEqual(rows[0]["audio_sha256"], kept.audio_sha256)
+            self.assertEqual((out / rows[0]["audio_file"]).read_bytes(), audio)
+            self.assertIsNone(rows[1]["audio_file"])
+            self.assertNotIn("audio_missing_on_disk", rows[1])
+            text = stdout.getvalue()
+            self.assertIn("Exported 2 feedback record(s)", text)
+            self.assertIn("Audio files copied: 1", text)
+            self.assertIn("correct_marked_wrong: 1", text)
+            self.assertIn("trivial_point: 2", text)
+
+    def test_combined_filters_and_no_audio_skip_audio_copy(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            audio = wav_file().read()
+            folder = Path(tmp) / "feedback_audio"
+            folder.mkdir()
+            (folder / "duel.wav").write_bytes(audio)
+            self.fb(
+                scene="study",
+                reasons=["too_many_blanks"],
+                created_at=timezone.now() - timedelta(days=3),
+            )
+            self.fb(scene="duel", reasons=["correct_marked_wrong"])  # open: filtered out
+            match = self.fb(
+                scene="duel",
+                reasons=["correct_marked_wrong"],
+                status="resolved",
+                resolved_at=timezone.now(),
+                audio_path="duel.wav",
+                audio_available=True,
+            )
+            out = Path(tmp) / "bundle"
+            stdout = io.StringIO()
+            call_command(
+                "export_feedback",
+                "--output",
+                str(out),
+                "--scene",
+                "duel",
+                "--category",
+                "grading",
+                "--reason",
+                "correct_marked_wrong",
+                "--status",
+                "resolved",
+                "--since",
+                timezone.localdate().isoformat(),
+                "--no-audio",
+                stdout=stdout,
+            )
+
+            rows = [
+                json.loads(line)
+                for line in (out / "feedback.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual([r["id"] for r in rows], [match.pk])
+            self.assertEqual(rows[0]["status"], "resolved")
+            self.assertTrue(rows[0]["resolved_at"])
+            self.assertIsNone(rows[0]["audio_file"])
+            # --no-audio must not copy recordings nor create the audio/ folder.
+            self.assertFalse((out / "audio").exists())
+            self.assertIn("Audio files copied: 0", stdout.getvalue())
+
+    def test_invalid_since_and_unknown_reason_raise_command_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = str(Path(tmp) / "bundle")
+            with self.assertRaises(CommandError):
+                call_command("export_feedback", "--output", out, "--since", "2026/01/01")
+            with self.assertRaises(CommandError):
+                call_command("export_feedback", "--output", out, "--reason", "too_vague")
+            # Validation happens before the output directory is touched.
+            self.assertFalse(Path(out).exists())
+
+    def test_missing_or_traversal_audio_warns_and_export_continues(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            audio = wav_file().read()
+            folder = Path(tmp) / "feedback_audio"
+            folder.mkdir()
+            (folder / "present.wav").write_bytes(audio)
+            (Path(tmp) / "escape.wav").write_bytes(b"secret outside feedback_audio")
+            gone = self.fb(audio_path="ghost.wav", audio_available=True)
+            traversal = self.fb(audio_path="../escape.wav", audio_available=True)
+            kept = self.fb(audio_path="present.wav", audio_available=True)
+            disabled = self.fb(audio_available=False)
+            out = Path(tmp) / "bundle"
+            stdout, stderr = io.StringIO(), io.StringIO()
+            call_command(
+                "export_feedback", "--output", str(out), stdout=stdout, stderr=stderr
+            )
+
+            rows = {}
+            for line in (out / "feedback.jsonl").read_text(encoding="utf-8").splitlines():
+                row = json.loads(line)
+                rows[row["id"]] = row
+            self.assertEqual(len(rows), 4)
+            for fb in (gone, traversal):
+                self.assertTrue(rows[fb.pk]["audio_missing_on_disk"])
+                self.assertIsNone(rows[fb.pk]["audio_file"])
+            self.assertEqual(
+                rows[kept.pk]["audio_file"], f"audio/feedback-{kept.pk}-present.wav"
+            )
+            # No export may leak a recording stored outside feedback_audio.
+            for path in (out / "audio").glob("*.wav"):
+                self.assertNotIn(b"secret outside", path.read_bytes())
+            self.assertIsNone(rows[disabled.pk]["audio_file"])
+            self.assertNotIn("audio_missing_on_disk", rows[disabled.pk])
+            self.assertEqual(stderr.getvalue().count("Warning"), 2)
+            self.assertIn("Audio files copied: 1", stdout.getvalue())
+            self.assertIn("missing on disk", stdout.getvalue())
