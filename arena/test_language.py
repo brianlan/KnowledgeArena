@@ -2431,3 +2431,83 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(admin_page.locator(".fb-card")).to_have_count(2)
         # The failed user read owns its error notice; its query is not applied.
         self.expect(admin_page.locator("#notice")).to_be_visible()
+
+    def test_admin_failed_apply_keeps_successful_refresh(self):
+        card = self.item.cards.first()
+        Feedback.objects.create(
+            user=self.student,
+            item=self.item,
+            scene="study",
+            card=card,
+            categories=["question"],
+            categories_csv=",question,",
+            reasons=["trivial_point"],
+            reasons_csv=",trivial_point,",
+            snapshot={"scene": "study", "item": {"text": self.item.text}},
+            status="open",
+        )
+        Feedback.objects.create(
+            user=self.student,
+            item=self.item,
+            scene="study",
+            card=card,
+            categories=["grading"],
+            categories_csv=",grading,",
+            reasons=["correct_marked_wrong"],
+            reasons_csv=",correct_marked_wrong,",
+            snapshot={"scene": "study", "item": {"text": self.item.text}},
+            status="open",
+        )
+        self.open_browser()
+        admin_page = self.page(self.live_server_url, 1280)
+        self.login(admin_page, self.admin)
+        self.switch(admin_page, "en")
+        admin_page.locator("nav [href='#admin']").click()
+        admin_page.locator(".page-head a[href='#feedback']").click()
+        self.expect(admin_page.locator("h1")).to_have_text("User feedback")
+        self.expect(admin_page.locator(".fb-card")).to_have_count(2)
+        # Commit the Open filter so the saved status changes membership.
+        admin_page.locator(".searchbar select[name=status]").select_option("open")
+        admin_page.locator(".searchbar button").click()
+        self.expect(admin_page.locator(".intro .meta")).to_have_text("2 / 2")
+        # The real status write finishes; its reconciliation GET is parked.
+        parked_list = []
+
+        def park_list(route):
+            if parked_list:
+                route.continue_()
+                return
+            parked_list.append((route, route.fetch()))
+
+        admin_page.route("**/api/admin/feedback*", park_list)
+        self.addCleanup(lambda: admin_page.unroute("**/api/admin/feedback*"))
+        admin_page.locator("[data-toggle]").first.click()
+        deadline = time.time() + 5
+        while not parked_list and time.time() < deadline:
+            admin_page.wait_for_timeout(50)
+        self.assertTrue(parked_list, "the refresh reply was never captured")
+
+        def fail_apply(route):
+            fail_armed["on"] = False
+            route.abort()
+
+        fail_armed = {"on": True}
+        admin_page.route("**/api/admin/feedback*", fail_apply)
+        self.addCleanup(lambda: admin_page.unroute("**/api/admin/feedback*"))
+        # Start Apply Grading while the refresh is outstanding and fail only
+        # its GET.
+        admin_page.locator(".searchbar select[name=category]").select_option("grading")
+        admin_page.locator(".searchbar button").click()
+        # Release the successful refresh: the newer read failed without
+        # rendering, so the reconciliation for the still committed Open query
+        # must win — the saved row leaves the list with the correct total.
+        parked_list[0][0].fulfill(response=parked_list[0][1])
+        self.expect(admin_page.locator(".intro .meta")).to_have_text("1 / 1")
+        self.expect(admin_page.locator(".fb-card")).to_have_count(1)
+        self.expect(admin_page.locator(".fb-card.resolved")).to_have_count(0)
+        # The failed Apply is not silently applied and keeps its error.
+        self.assertEqual(
+            admin_page.locator(".searchbar select[name=category]").input_value(),
+            "",
+        )
+        self.expect(admin_page.locator("#notice")).to_be_visible()

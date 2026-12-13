@@ -263,6 +263,11 @@ export async function feedbackAdmin(root) {
   // a failed load can neither lose filters nor skip a page on retry.
   const committed = { page: 1, scene: '', category: '', reason: '', status: '' };
   let loads = 0;
+  // The seq of the last successfully rendered list response: a response may
+  // redraw only when it is newer, so a failed newer read (e.g. a failed
+  // Apply) cannot discard an older in-flight reconciliation for the still
+  // committed query, while a successful newer filter/page always wins.
+  let committedSeq = 0;
   // The in-flight list request: a background refresh — a status write —
   // waits for it to settle (not succeed: a failed user read keeps its own
   // error notice) and then re-requests the currently committed query, so a
@@ -289,8 +294,9 @@ export async function feedbackAdmin(root) {
   // user request before starting, so the two can never interleave.
   async function doLoad(requested, mine) {
     const data = await api('admin/feedback?' + new URLSearchParams(requested));
-    if (mine !== loads) return; // a newer request superseded this response
+    if (mine <= committedSeq) return; // a newer load already rendered
     Object.assign(committed, requested);
+    committedSeq = mine;
     render(
       root,
       heading('User feedback', '<a class="btn secondary" href="#admin" data-msg>Admin tools</a>') +
