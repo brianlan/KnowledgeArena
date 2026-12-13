@@ -3597,14 +3597,16 @@ class ExportFeedbackTests(TestCase):
                 self.assertEqual((out / "audio").stat().st_mode & 0o777, 0o700)
                 wav = out / "audio" / f"feedback-{kept.pk}-keep.wav"
                 self.assertEqual(wav.stat().st_mode & 0o777, 0o600)
-                first = wav.read_bytes()
+                first_wav = wav.read_bytes()
+                first_jsonl = (out / "feedback.jsonl").read_bytes()
 
                 # A reused target is refused without touching the first bundle.
                 with self.assertRaises(CommandError):
                     call_command(
                         "export_feedback", "--output", str(out), stdout=io.StringIO()
                     )
-                self.assertEqual(wav.read_bytes(), first)
+                self.assertEqual(wav.read_bytes(), first_wav)
+                self.assertEqual((out / "feedback.jsonl").read_bytes(), first_jsonl)
                 self.assertEqual(
                     sorted(p.name for p in out.iterdir()), ["audio", "feedback.jsonl"]
                 )
@@ -3618,6 +3620,38 @@ class ExportFeedbackTests(TestCase):
                 self.assertTrue((empty / "feedback.jsonl").is_file())
             finally:
                 os.umask(old_umask)
+
+    def test_concurrent_claim_refused_before_audio_copy(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            audio = wav_file().read()
+            folder = Path(tmp) / "feedback_audio"
+            folder.mkdir()
+            (folder / "keep.wav").write_bytes(audio)
+            self.fb(
+                audio_path="keep.wav",
+                audio_available=True,
+                audio_sha256=hashlib.sha256(audio).hexdigest(),
+            )
+            out = Path(tmp) / "bundle"
+            out.mkdir(mode=0o700)
+            real_open = os.open
+
+            def raced_open(path, flags, *args, **kwargs):
+                # Another export claims the manifest in the window between
+                # the freshness check and this exclusive open.
+                if flags & os.O_EXCL:
+                    real_open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+                return real_open(path, flags, *args, **kwargs)
+
+            with patch("os.open", side_effect=raced_open):
+                with self.assertRaises(CommandError):
+                    call_command(
+                        "export_feedback", "--output", str(out), stdout=io.StringIO()
+                    )
+            # The other export's claim is untouched and no audio was copied.
+            self.assertEqual(sorted(p.name for p in out.iterdir()), ["feedback.jsonl"])
+            self.assertEqual((out / "feedback.jsonl").stat().st_size, 0)
+            self.assertFalse((out / "audio").exists())
 
     def test_missing_or_traversal_audio_warns_and_export_continues(self):
         with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):

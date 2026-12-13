@@ -86,31 +86,42 @@ class Command(BaseCommand):
             qs = qs.filter(created_at__gte=since)
 
         out = Path(opts["output"])
-        if out.exists():
-            # A reused bundle must be a private, empty directory: export never
-            # replaces a previous bundle or mixes into one.
-            if not out.is_dir():
-                raise CommandError(f"Output path exists and is not a directory: {out}")
-            if out.stat().st_mode & 0o077:
-                raise CommandError(
-                    f"Output directory {out} exists but is not private (owner-only); "
-                    "choose a fresh private directory."
-                )
-            if any(out.iterdir()):
-                raise CommandError(
-                    f"Output directory {out} is not empty; choose a fresh directory "
-                    "instead of reusing a previous export."
-                )
-        else:
-            out.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            # Owner-only bits survive any umask.
+            out.mkdir(parents=True, mode=0o700)
+        except FileExistsError:
+            pass
+        # The target may have appeared concurrently; validate what exists now.
+        if not out.is_dir():
+            raise CommandError(f"Output path exists and is not a directory: {out}")
+        if out.stat().st_mode & 0o077:
+            raise CommandError(
+                f"Output directory {out} exists but is not private (owner-only); "
+                "choose a fresh private directory."
+            )
+        if any(out.iterdir()):
+            raise CommandError(
+                f"Output directory {out} is not empty; choose a fresh directory "
+                "instead of reusing a previous export."
+            )
         audio_dir = out / "audio"
         folder = (Path(settings.DATA) / "feedback_audio").resolve()
 
         total = copied = missing = 0
         reason_counts = {}
-        fd = os.open(
-            out / "feedback.jsonl", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
-        )
+        # The exclusive manifest creation claims the destination before any
+        # audio copy, so overlapping exports can never mix or replace output.
+        try:
+            fd = os.open(
+                out / "feedback.jsonl",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+        except FileExistsError:
+            raise CommandError(
+                f"Output directory {out} is already claimed by another export; "
+                "choose a fresh directory."
+            )
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             for fb in qs:
                 total += 1
