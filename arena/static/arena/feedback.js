@@ -112,17 +112,25 @@ export function bindFeedbackPanel(panel, { selected, isPending = () => false, on
   });
 }
 
-export function submitFeedback({ scene, cardId, reviewId, reasons, audio }) {
+export function submitFeedback({ scene, cardId, reviewId, duelId, roundId, reasons, audio }) {
+  const duel = scene === 'duel';
   if (audio) {
     const body = new FormData();
     body.set('scene', scene);
-    body.set('card_id', cardId);
-    if (reviewId) body.set('review_id', reviewId);
+    if (duel) {
+      body.set('duel_id', duelId);
+      body.set('round_id', roundId);
+    } else {
+      body.set('card_id', cardId);
+      if (reviewId) body.set('review_id', reviewId);
+    }
     body.set('reasons', reasons.join(','));
     body.set('audio', audio, 'answer.wav');
     return api('feedback', body);
   }
-  const body = { scene, card_id: cardId, reasons };
-  if (reviewId) body.review_id = reviewId;
+  const body = duel
+    ? { scene, duel_id: duelId, round_id: roundId, reasons }
+    : { scene, card_id: cardId, reasons };
+  if (!duel && reviewId) body.review_id = reviewId;
   return api('feedback', body);
 }

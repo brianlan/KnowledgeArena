@@ -16,6 +16,17 @@ import {
 } from './core.js';
 import { render, msg, setMessage } from './i18n.js';
 import { Recorder } from './recorder.js';
+import {
+  FEEDBACK_REASONS,
+  feedbackTrigger,
+  feedbackPanel,
+  bindFeedbackPanel,
+  submitFeedback
+} from './feedback.js';
+
+const GRADING = new Set(
+  FEEDBACK_REASONS.filter((r) => r.group === 'grading').map((r) => r.code)
+);
 
 function roomLink(d) {
   const other = d.a.id === state.user.id ? d.b : d.a;
@@ -140,6 +151,13 @@ export async function room(root, id, signal) {
     signature = '',
     offset = 0,
     heldNumber = null;
+  // In-memory per-round recordings: grading feedback for a round attaches the
+  // round's WAV while the match room stays open. Cleared on leaving the room.
+  const roundAudios = new Map();
+  // Host-owned drawer state: 700ms polling re-renders never drop the open
+  // drawer or the checked chips (reveal uses one slot, finished one per round).
+  const fbState = { open: false, selected: new Set(), submitting: false, roundNumber: null };
+  const finishedFeedback = new Map();
   let poll, clock;
   const release = () => {
     recorder.release();
@@ -151,38 +169,96 @@ export async function room(root, id, signal) {
   const roundOpen = () =>
     d?.state === 'playing' && Boolean(d.prompt) && remainingMs(d.deadline) > 0;
   const request = (name, body) => api('arena/' + id + name, body);
-  function resultText() {
-    if (d.outcome === 'void') return msg('Round void · grading unavailable');
-    if (!d.point) return msg('No point this round');
-    return d.point === state.user.id
+  function roundOutcome(r) {
+    if (r.outcome === 'void') return msg('Round void · grading unavailable');
+    if (!r.point) return msg('No point this round');
+    return r.point === state.user.id
       ? msg('You won this point')
-      : msg('{name} won this point', { name: d.point === d.a.id ? d.a.name : d.b.name });
+      : msg('{name} won this point', { name: r.point === d.a.id ? d.a.name : d.b.name });
   }
-  function revealNote() {
-    const mine = d.status === 'partial';
-    const other = d.opponent_status === 'partial';
-    if (!mine && !other) return '';
+  function resultText() {
+    return roundOutcome(d);
+  }
+  async function syncRoom(response) {
+    d = response;
+    offset = Date.parse(d.time) - Date.now();
+    draw();
+  }
+  async function openRevealFeedback() {
+    if (fbState.open) return;
+    try {
+      await syncRoom(await request('/act', { action: 'feedback_pause', number: d.number }));
+    } catch (error) {
+      notify(error.message);
+      await refresh();
+      return;
+    }
+    if (signal.aborted) return;
+    fbState.open = true;
+    fbState.roundNumber = d.number;
+    fbState.selected = new Set();
+    fbState.submitting = false;
+    draw();
+  }
+  async function cancelRevealFeedback() {
+    fbState.open = false;
+    fbState.selected = new Set();
+    try {
+      await syncRoom(await request('/act', { action: 'feedback_resume', number: fbState.roundNumber }));
+    } catch (error) {
+      notify(error.message);
+      await refresh();
+    }
+  }
+  async function submitDuelFeedback(roundId, number, selected, st) {
+    const reasons = [...selected];
+    st.submitting = true;
+    try {
+      await submitFeedback({
+        scene: 'duel',
+        duelId: d.id,
+        roundId,
+        reasons,
+        audio: reasons.some((r) => GRADING.has(r)) ? roundAudios.get(number) : null
+      });
+      st.open = false;
+      st.selected = new Set();
+      notify('Feedback submitted');
+      await refresh();
+    } catch (error) {
+      st.submitting = false;
+      notify(error.message);
+      if (!signal.aborted) draw();
+    }
+  }
+  function partialNote(status, other, point) {
+    const mine = status === 'partial';
+    const opp = other === 'partial';
+    if (!mine && !opp) return '';
     let note;
-    if (!d.point) {
+    if (!point) {
       note = mine
         ? 'Your answer was graded partial (+3s penalty).'
         : "Opponent's answer was graded partial (+3s penalty).";
-    } else if (d.point === state.user.id) {
+    } else if (point === state.user.id) {
       note =
-        mine && other
+        mine && opp
           ? 'Both answers were graded partial (+3s penalty), and you won the round.'
           : mine
             ? 'Your answer was graded partial (+3s penalty) and still won the round.'
             : "Opponent's answer was graded partial (+3s penalty); your complete answer took the point.";
     } else {
       note =
-        mine && other
+        mine && opp
           ? 'Both answers were graded partial (+3s penalty); opponent won the round.'
           : mine
             ? 'Your answer was graded partial (+3s penalty); opponent won the point.'
             : 'Opponent answered partially (+3s penalty) and still won the round.';
     }
     return `<p class="muted" data-msg>${esc(note)}</p>`;
+  }
+  function revealNote() {
+    return partialNote(d.status, d.opponent_status, d.point);
   }
   async function refresh() {
     if (reading || signal.aborted) return;
@@ -198,6 +274,15 @@ export async function room(root, id, signal) {
     }
   }
   function draw() {
+    if (fbState.open && fbState.roundNumber !== d.number) {
+      // The round moved on while the drawer was open (e.g. the 60s cap
+      // expired); close it so the current state renders cleanly.
+      fbState.open = false;
+      fbState.selected = new Set();
+    }
+    // Pause status is deliberately excluded: tick() updates the timer bar in
+    // place from the polled payload, so polling never re-renders the card
+    // while the drawer is open.
     const key = JSON.stringify([
       d.state,
       d.number,
@@ -214,7 +299,13 @@ export async function room(root, id, signal) {
       d.generated,
       pending,
       recorder.recording,
-      starting
+      starting,
+      fbState.open,
+      (d.reported_reasons || []).length,
+      (d.rounds || [])
+        .map((r) => (finishedFeedback.get(r.number)?.open ? 1 : 0))
+        .join(',') + '|' +
+        (d.rounds || []).map((r) => (r.reported_reasons || []).length).join(',')
     ]);
     if (signature === key) return;
     signature = key;
@@ -239,10 +330,59 @@ export async function room(root, id, signal) {
       body = '<h2 data-msg>Get ready</h2><p class="timer" id="clock"></p>';
     else if (d.state === 'playing')
       body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><span class="timer" id="clock"></span></div>${d.collection ? `<p>${esc(d.collection)}</p>` : ''}<p class="question">${blank(d.prompt)}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') + btn('cancel-recording', 'Cancel recording', 'outline') : btn('speak', 'Speak', 'accent', starting || !roundOpen())}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
-    else if (d.state === 'reveal')
-      body = `<span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><h2>${resultText()}</h2>${revealNote()}${back(d.back, d.units)}<p class="muted">${msg('Continuing in')} <span id="clock"></span></p>`;
-    else if (d.state === 'finished')
-      body = `<p class="eyebrow" data-msg>Final score</p><h2>${d.winner === null ? msg('Match tied') : d.winner === state.user.id ? msg('You won a medal!') : msg('{name} wins', { name: d.winner === d.a.id ? d.a.name : d.b.name })}</h2><div class="actions"><a class="btn accent" href="#arena" data-msg>Back to arena</a><a class="btn secondary" href="#leaderboard" data-msg>Leaderboard</a></div>${d.back ? `<details><summary data-msg>Last round</summary>${revealNote()}${back(d.back, d.units)}</details>` : ''}`;
+    else if (d.state === 'reveal') {
+      const reasons = d.reported_reasons || [];
+      const trigger = fbState.open ? '' : feedbackTrigger(reasons.length);
+      const panel = fbState.open
+        ? feedbackPanel({
+            showGrading: Boolean(d.submission_id),
+            hasAudio: roundAudios.has(d.number),
+            submitted: new Set(reasons),
+            selected: fbState.selected,
+            submitting: fbState.submitting
+          })
+        : '';
+      body =
+        `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span>${trigger}</div><h2>${resultText()}</h2>${revealNote()}${back(d.back, d.units)}${panel}` +
+        '<div class="timer-bar" role="status"><span class="timer-status" id="timer-status"></span><span class="timer-note" id="timer-note"></span><span id="clock"></span></div>';
+    }
+    else if (d.state === 'finished') {
+      const rounds = (d.rounds || []).map((r) => {
+        let st = finishedFeedback.get(r.number);
+        if (!st) {
+          st = { open: false, expanded: false, selected: new Set(), submitting: false };
+          finishedFeedback.set(r.number, st);
+        }
+        const reasons = r.reported_reasons || [];
+        const tags =
+          `<span class="tag">${roundOutcome(r)}</span>` +
+          `<span class="tag" data-msg>${roundAudios.has(r.number) ? 'Recording retained' : 'No voice recording'}</span>` +
+          (reasons.length ? `<span class="tag reported">⚑ ${reasons.length}</span>` : '');
+        const trigger = st.open
+          ? ''
+          : `<span class="round-feedback" data-round-feedback="${r.number}">${feedbackTrigger(reasons.length)}</span>`;
+        const panel = st.open
+          ? feedbackPanel({
+              showGrading: Boolean(r.submission_id),
+              hasAudio: roundAudios.has(r.number),
+              submitted: new Set(reasons),
+              selected: st.selected,
+              submitting: st.submitting
+            })
+          : '';
+        return (
+          `<details class="round-item"${st.open || st.expanded ? ' open' : ''} data-number="${r.number}">` +
+          `<summary><span class="round-label">${msg('Round {n}', { n: r.number })}</span>${tags}</summary>` +
+          (r.back
+            ? `${partialNote(r.status, r.opponent_status, r.point)}<p class="question">${blank(r.back.prompt)}</p>${back(r.back, r.units)}`
+            : '<p class="muted" data-msg>Round void · grading unavailable</p>') +
+          trigger +
+          panel +
+          '</details>'
+        );
+      });
+      body = `<p class="eyebrow" data-msg>Final score</p><h2>${d.winner === null ? msg('Match tied') : d.winner === state.user.id ? msg('You won a medal!') : msg('{name} wins', { name: d.winner === d.a.id ? d.a.name : d.b.name })}</h2><div class="actions"><a class="btn accent" href="#arena" data-msg>Back to arena</a><a class="btn secondary" href="#leaderboard" data-msg>Leaderboard</a></div><div class="round-list">${rounds.join('')}</div>`;
+    }
     else
       body = `<h2 data-msg>Match closed</h2><p>${msg(d.message)}</p><div class="actions"><a class="btn secondary" href="#arena" data-msg>Back to arena</a></div>`;
     render(
@@ -250,6 +390,50 @@ export async function room(root, id, signal) {
       heading('Match room', '<a class="btn outline" href="#arena" data-msg>Arena lobby</a>') +
         `<div class="narrow">${score}<article class="study-card">${body}</article></div>`
     );
+    if (d.state === 'reveal') {
+      if (root.querySelector('.ghost-feedback'))
+        action('.ghost-feedback', openRevealFeedback, root);
+      const panel = root.querySelector('.feedback-panel');
+      if (panel)
+        bindFeedbackPanel(panel, {
+          selected: fbState.selected,
+          isPending: () => fbState.submitting,
+          onSubmit: () => submitDuelFeedback(d.round_id, d.number, fbState.selected, fbState),
+          onCancel: cancelRevealFeedback
+        });
+    } else if (d.state === 'finished') {
+      root.querySelectorAll('.round-item').forEach((el) => {
+        const number = Number(el.dataset.number);
+        const round = (d.rounds || []).find((x) => x.number === number);
+        const st = finishedFeedback.get(number);
+        // Native expansion survives the post-submit re-render.
+        el.addEventListener('toggle', () => {
+          st.expanded = el.open;
+        });
+        if (el.querySelector('[data-round-feedback]'))
+          action(
+            '[data-round-feedback]',
+            () => {
+              st.open = true;
+              st.selected = new Set();
+              draw();
+            },
+            el
+          );
+        const panel = el.querySelector('.feedback-panel');
+        if (panel)
+          bindFeedbackPanel(panel, {
+            selected: st.selected,
+            isPending: () => st.submitting,
+            onSubmit: () => submitDuelFeedback(round.round_id, round.number, st.selected, st),
+            onCancel: () => {
+              st.open = false;
+              st.selected = new Set();
+              draw();
+            }
+          });
+      });
+    }
     for (const name of ['ready', 'accept', 'cancel'])
       action(
         '#' + name,
@@ -321,6 +505,9 @@ export async function room(root, id, signal) {
           data.set('submission', receipt.submission);
           data.set('audio', audio, 'answer.wav');
           await request('/audio', data);
+          // Retain the verified recording so this round's grading feedback
+          // can attach it (reveal drawer or finished accordion).
+          roundAudios.set(number, audio);
         } finally {
           pending = false;
           if (attempt === recorder) release();
@@ -337,7 +524,40 @@ export async function room(root, id, signal) {
     const el = root.querySelector('#clock');
     const end = d.state === 'playing' && d.prompt ? d.deadline : d.clock;
     const remaining = remainingMs(end);
-    if (el) setMessage(el, '{n}s', { n: Math.ceil(remaining / 1000) });
+    if (d.state === 'reveal') {
+      // The timer bar updates in place on every tick so 700ms polling and
+      // pause changes never re-render the card (drawer state stays intact).
+      const bar = root.querySelector('.timer-bar');
+      if (bar) {
+        const p = d.pause || {};
+        const status = root.querySelector('#timer-status');
+        const note = root.querySelector('#timer-note');
+        if (p.me_paused || p.opponent_paused) {
+          bar.classList.add('paused');
+          bar.classList.remove('resuming');
+          setMessage(status, '⏸ Paused');
+          setMessage(
+            note,
+            p.me_paused && p.opponent_paused
+              ? 'Both are submitting feedback'
+              : p.me_paused
+                ? 'You are submitting feedback'
+                : 'Opponent is submitting feedback'
+          );
+          const left = p.cap_at ? remainingMs(p.cap_at) : 0;
+          if (el) setMessage(el, 'Feedback pause ends in {n}s', { n: Math.ceil(left / 1000) });
+        } else {
+          bar.classList.remove('paused');
+          bar.classList.toggle('resuming', Boolean(p.resuming));
+          setMessage(status, '');
+          setMessage(note, '');
+          if (el)
+            setMessage(el, p.resuming ? 'Resuming in {n}s' : 'Next question in {n}s', {
+              n: Math.ceil(remaining / 1000)
+            });
+        }
+      }
+    } else if (el) setMessage(el, '{n}s', { n: Math.ceil(remaining / 1000) });
     if (d.state === 'playing' && d.prompt && remaining === 0) {
       root.querySelectorAll('#speak,#finish,#cancel-recording').forEach((b) => (b.disabled = true));
       if (recorder.recording || heldNumber !== null) release();
@@ -352,6 +572,7 @@ export async function room(root, id, signal) {
     () => {
       clearInterval(poll);
       clearInterval(clock);
+      roundAudios.clear();
       release();
     },
     { once: true }

@@ -954,3 +954,85 @@ button.full {
     width: 100%;
   }
 }
+
+/* Reveal countdown bar: grey while counting down, warm orange while a
+   player is submitting feedback, soft green during the resume buffer. */
+.timer-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 1.1rem;
+  padding: 0.55rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #f4f6f2;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.timer-bar #clock {
+  margin-left: auto;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.timer-bar.paused {
+  background: #fff3eb;
+  border-color: var(--accent);
+  color: var(--rust);
+}
+.timer-bar.paused #clock,
+.timer-bar.resuming #clock {
+  color: inherit;
+}
+.timer-bar.resuming {
+  background: #ebf5ef;
+  border-color: #bfe0cd;
+  color: var(--green);
+}
+.timer-status {
+  font-weight: 700;
+  white-space: nowrap;
+}
+.timer-note {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.unit-pill {
+  display: inline-block;
+  padding: 0.08rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #f4f6f2;
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.round-list {
+  display: grid;
+  gap: 0.7rem;
+  margin-top: 1rem;
+}
+.round-item {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 0.6rem 1rem;
+  background: white;
+}
+.round-item > summary {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  min-height: 44px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.round-item .question {
+  font-size: 1.15rem;
+  margin: 0.9rem 0;
+}
+.tag.reported {
+  border-color: #bfe0cd;
+  background: #f2f8f4;
+  color: var(--green);
+}

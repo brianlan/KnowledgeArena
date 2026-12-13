@@ -261,6 +261,14 @@ def submit(request):
         if wrote:
             (Path(settings.DATA) / "feedback_audio" / audio_name).unlink(missing_ok=True)
         raise
+    if scene == "duel":
+        # Submitting feedback releases the submitter's reveal pause (same
+        # transition as feedback_resume) so the room never lingers paused.
+        from . import duels
+
+        room_duel = Duel.objects.get(pk=duel.pk)
+        if room_duel.state == "reveal":
+            duels.release_pause(room_duel, request.user)
     reported.update(fresh)
     order = {r: i for i, r in enumerate(REASON_ORDER)}
     return {

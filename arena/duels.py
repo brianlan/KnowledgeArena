@@ -11,12 +11,15 @@ from django.utils import timezone
 from . import ai
 from .common import Problem, audio_file, endpoint, integer, nickname, scope
 from .jobs import material
-from .models import Duel, Item, Job, Round, Submission, Ticket
+from .models import Duel, Feedback, Item, Job, Round, Submission, Ticket
 
 LIVE = ("generating", "ready", "playing", "reveal")
 ROUND_SECONDS = 30
 REVEAL_SECONDS = 6
 PARTIAL_PENALTY_SECONDS = 3
+FEEDBACK_PAUSE_MAX_SECONDS = 60
+FEEDBACK_RESUME_SECONDS = 3
+PAUSE_MS = FEEDBACK_PAUSE_MAX_SECONDS * 1000
 
 
 def involving(user):
@@ -113,10 +116,70 @@ def resolve(turn, deadline, now):
     return "", None
 
 
+def _pause_side(duel, user):
+    return "a" if user.pk == duel.a_id else "b"
+
+
+def _cap_at(since, used_ms):
+    return since + timedelta(milliseconds=max(0, PAUSE_MS - used_ms))
+
+
+def release_pause(duel, user):
+    """Release the user's active reveal pause (shared by resume and submit).
+
+    Adds the elapsed pause to the per-round budget and, when nobody remains
+    paused, schedules the 3-second resume buffer. No-op when nothing is paused.
+    """
+    if duel.state != "reveal":
+        return
+    side = _pause_side(duel, user)
+    since = getattr(duel, f"pause_{side}_since")
+    if since is None:
+        return
+    now = timezone.now()
+    updates = [f"pause_{side}_used_ms", f"pause_{side}_since"]
+    setattr(
+        duel,
+        f"pause_{side}_used_ms",
+        min(PAUSE_MS, getattr(duel, f"pause_{side}_used_ms") + int((now - since).total_seconds() * 1000)),
+    )
+    setattr(duel, f"pause_{side}_since", None)
+    if duel.pause_a_since is None and duel.pause_b_since is None:
+        duel.clock = now + timedelta(seconds=FEEDBACK_RESUME_SECONDS)
+        duel.reveal_resuming = True
+        updates += ["clock", "reveal_resuming"]
+    duel.save(update_fields=updates)
+
+
 def advance(duel, now):
     if duel.state == "ready" and duel.clock and duel.clock <= now:
         duel.state, duel.message = "cancelled", "The ready check expired."
         duel.save(update_fields=["state", "message"])
+    if duel.state == "reveal":
+        # Settle pauses whose 60s per-round cap expired, even for players who
+        # disconnected or went AFK, so a room can never stay stuck.
+        released = None
+        settled = []
+        for side in ("a", "b"):
+            since = getattr(duel, f"pause_{side}_since")
+            cap = (
+                None
+                if since is None
+                else _cap_at(since, getattr(duel, f"pause_{side}_used_ms"))
+            )
+            if cap is not None and cap <= now:
+                settled += [f"pause_{side}_used_ms", f"pause_{side}_since"]
+                setattr(duel, f"pause_{side}_used_ms", PAUSE_MS)
+                setattr(duel, f"pause_{side}_since", None)
+                released = cap if released is None else max(released, cap)
+        if settled:
+            duel.save(update_fields=settled)
+        if duel.pause_a_since is not None or duel.pause_b_since is not None:
+            return
+        if released is not None:
+            duel.clock = released + timedelta(seconds=FEEDBACK_RESUME_SECONDS)
+            duel.reveal_resuming = True
+            duel.save(update_fields=["clock", "reveal_resuming"])
     while duel.state in ("playing", "reveal"):
         turn = duel.rounds.get(number=duel.number)
         if duel.state == "playing":
@@ -148,14 +211,35 @@ def advance(duel, now):
                 duel.winner_id = (
                     duel.a_id if sa > sb else duel.b_id if sb > sa else None
                 )
-        duel.save(update_fields=["state", "clock", "number", "message", "winner"])
+        if duel.state != "reveal":
+            # Leaving a reveal clears all per-round pause state.
+            duel.pause_a_since = duel.pause_b_since = None
+            duel.pause_a_used_ms = duel.pause_b_used_ms = 0
+            duel.reveal_resuming = False
+        duel.save(
+            update_fields=[
+                "state",
+                "clock",
+                "number",
+                "message",
+                "winner",
+                "pause_a_since",
+                "pause_b_since",
+                "pause_a_used_ms",
+                "pause_b_used_ms",
+                "reveal_resuming",
+            ]
+        )
 
 
 def maintain_rooms():
     now = timezone.now()
     expire_invites(now)
+    paused = Q(pause_a_since__isnull=False) | Q(pause_b_since__isnull=False)
     ids = Duel.objects.filter(
-        state__in=["ready", "playing", "reveal"], clock__lte=now
+        Q(state__in=["ready", "playing"], clock__lte=now)
+        | Q(state="reveal")
+        & (Q(clock__lte=now) | paused)
     ).values_list("pk", flat=True)
     for pk in list(ids):
         with transaction.atomic():
@@ -294,6 +378,16 @@ def own_room(user, pk):
     return duel
 
 
+def _reported(user, turn):
+    from .feedback import REASON_ORDER
+
+    reasons = set()
+    for fb in Feedback.objects.filter(user=user, scene="duel", round=turn):
+        reasons.update(fb.reasons)
+    order = {r: i for i, r in enumerate(REASON_ORDER)}
+    return sorted(reasons, key=order.__getitem__)
+
+
 def room_data(duel, user):
     now = timezone.now()
     advance(duel, now)
@@ -335,6 +429,61 @@ def room_data(duel, user):
                 else None
             )
             data["winner_status"] = winner_sub.status if winner_sub else None
+        if duel.state == "reveal":
+            side = _pause_side(duel, user)
+            since = getattr(duel, f"pause_{side}_since")
+            used = getattr(duel, f"pause_{side}_used_ms")
+            cap = _cap_at(since, used) if since is not None else None
+            data["round_id"] = turn.pk
+            data["submission_id"] = sub.pk if sub else None
+            data["reported_reasons"] = _reported(user, turn)
+            data["pause"] = {
+                "me_paused": since is not None,
+                "opponent_paused": getattr(
+                    duel, f"pause_{'b' if side == 'a' else 'a'}_since"
+                )
+                is not None,
+                "cap_at": cap.isoformat() if cap else None,
+                "me_remaining_ms": (
+                    max(0, int((cap - now).total_seconds() * 1000))
+                    if cap
+                    else max(0, PAUSE_MS - used)
+                ),
+                "resuming": duel.reveal_resuming,
+            }
+        if duel.state == "finished":
+            mine = {
+                s.round_id: s
+                for s in Submission.objects.filter(round__duel=duel, user=user)
+            }
+            theirs = {
+                s.round_id: s
+                for s in Submission.objects.filter(round__duel=duel).exclude(user=user)
+            }
+            rounds = []
+            for r in duel.rounds.select_related("item__collection").order_by("number"):
+                win = None
+                if r.winner_id:
+                    win = mine.get(r.pk) if r.winner_id == user.id else theirs.get(r.pk)
+                rounds.append(
+                    {
+                        "round_id": r.pk,
+                        "number": r.number,
+                        "prompt": r.content["prompt"] if r.content else None,
+                        "back": r.content,
+                        "outcome": r.outcome,
+                        "point": r.winner_id,
+                        "units": mine[r.pk].units if r.pk in mine else [],
+                        "status": mine[r.pk].status if r.pk in mine else None,
+                        "opponent_status": (
+                            theirs[r.pk].status if r.pk in theirs else None
+                        ),
+                        "winner_status": win.status if win else None,
+                        "submission_id": mine[r.pk].pk if r.pk in mine else None,
+                        "reported_reasons": _reported(user, r),
+                    }
+                )
+            data["rounds"] = rounds
     return data
 
 
@@ -396,6 +545,24 @@ def command(request, pk):
         if not created and sub.digest != digest:
             raise Problem("An answer was already submitted.", 409)
         return {"submission": sub.pk}
+    elif action == "feedback_pause":
+        n = integer(request.payload.get("number"))
+        if duel.state != "reveal" or n != duel.number:
+            raise Problem("Feedback is available after the match ends.", 409)
+        side = _pause_side(duel, request.user)
+        if getattr(duel, f"pause_{side}_since") is None:
+            remaining = PAUSE_MS - getattr(duel, f"pause_{side}_used_ms")
+            if remaining <= 0:
+                raise Problem("Your pause budget for this round is used up.", 409)
+            setattr(duel, f"pause_{side}_since", timezone.now())
+            duel.save(update_fields=[f"pause_{side}_since"])
+        return room_data(duel, request.user)
+    elif action == "feedback_resume":
+        n = integer(request.payload.get("number"))
+        if duel.state != "reveal" or n != duel.number:
+            raise Problem("Feedback is available after the match ends.", 409)
+        release_pause(duel, request.user)
+        return room_data(duel, request.user)
     else:
         raise Problem("This action is unavailable.", 409)
     return room_data(duel, request.user)

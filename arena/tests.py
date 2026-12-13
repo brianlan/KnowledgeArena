@@ -2808,3 +2808,240 @@ class FeedbackTests(TestCase):
             },
         )
         self.assertEqual(r.status_code, 400)
+
+    def duel_reveal(self, size=1):
+        """Drive a duel to the settled reveal of round 1 (future clock)."""
+        pk = post(
+            self.ca,
+            "arena/enter",
+            {**self.scope, "mode": "invite", "player": self.b.pk, "size": size},
+        ).json()["room"]
+        post(self.cb, f"arena/{pk}/act", {"action": "accept"})
+        with patch("arena.ai.generate", return_value=CONTENT):
+            for _ in range(size):
+                self.assertTrue(jobs.work_one())
+        for c in (self.ca, self.cb):
+            post(c, f"arena/{pk}/act", {"action": "ready"})
+        Duel.objects.filter(pk=pk).update(
+            clock=timezone.now() - timedelta(seconds=1)
+        )
+        sub = self.duel_stop(pk, self.ca)
+        self.duel_upload(pk, self.ca, sub)
+        duel = Duel.objects.get(pk=pk)
+        self.assertEqual(duel.state, "reveal")
+        return pk
+
+    def test_reveal_payload_reports_pause_and_feedback_fields(self):
+        pk = self.duel_reveal()
+        data = self.ca.get(f"/api/arena/{pk}").json()
+        self.assertIn("round_id", data)
+        self.assertIsNotNone(data["submission_id"])
+        self.assertEqual(data["reported_reasons"], [])
+        self.assertFalse(data["pause"]["me_paused"])
+        self.assertFalse(data["pause"]["opponent_paused"])
+        self.assertIsNone(data["pause"]["cap_at"])
+        self.assertFalse(data["pause"]["resuming"])
+        self.assertEqual(data["pause"]["me_remaining_ms"], 60000)
+        # Bea never recorded: no submission and no grading chips server-side.
+        other = self.cb.get(f"/api/arena/{pk}").json()
+        self.assertIsNone(other["submission_id"])
+
+    def test_feedback_pause_halts_reveal_and_resume_buffer(self):
+        pk = self.duel_reveal(size=2)
+        duel = Duel.objects.get(pk=pk)
+        data = post(
+            self.ca,
+            f"arena/{pk}/act",
+            {"action": "feedback_pause", "number": duel.number},
+        ).json()
+        self.assertTrue(data["pause"]["me_paused"])
+        self.assertFalse(data["pause"]["opponent_paused"])
+        self.assertIsNotNone(data["pause"]["cap_at"])
+        # Past the original 6s window both the room poll and the worker hold.
+        Duel.objects.filter(pk=pk).update(
+            clock=timezone.now() - timedelta(seconds=60)
+        )
+        self.ca.get(f"/api/arena/{pk}")
+        maintain_rooms()
+        duel.refresh_from_db()
+        self.assertEqual(duel.state, "reveal")
+        self.assertEqual(duel.number, 1)
+        # The opponent may pause concurrently and sees Alice's pause.
+        other = post(
+            self.cb,
+            f"arena/{pk}/act",
+            {"action": "feedback_pause", "number": duel.number},
+        ).json()
+        self.assertTrue(other["pause"]["me_paused"])
+        self.assertTrue(other["pause"]["opponent_paused"])
+        # Alice resuming does not advance while Bea is still paused.
+        post(
+            self.ca,
+            f"arena/{pk}/act",
+            {"action": "feedback_resume", "number": duel.number},
+        )
+        duel.refresh_from_db()
+        self.assertEqual(duel.state, "reveal")
+        self.assertIsNone(duel.pause_a_since)
+        self.assertGreater(duel.pause_a_used_ms, 0)
+        self.assertFalse(duel.reveal_resuming)
+        self.assertIsNotNone(duel.pause_b_since)
+        # Bea resuming schedules the shared 3s resume buffer.
+        data = post(
+            self.cb,
+            f"arena/{pk}/act",
+            {"action": "feedback_resume", "number": duel.number},
+        ).json()
+        duel.refresh_from_db()
+        self.assertTrue(duel.reveal_resuming)
+        self.assertTrue(data["pause"]["resuming"])
+        self.assertFalse(data["pause"]["me_paused"])
+        self.assertGreater(duel.clock, timezone.now())
+        # Past the buffer the match moves to round 2 with fresh budgets.
+        Duel.objects.filter(pk=pk).update(
+            clock=timezone.now() - timedelta(seconds=1)
+        )
+        self.ca.get(f"/api/arena/{pk}")
+        duel.refresh_from_db()
+        self.assertEqual(duel.state, "playing")
+        self.assertEqual(duel.number, 2)
+        self.assertEqual(duel.pause_a_used_ms, 0)
+        self.assertEqual(duel.pause_b_used_ms, 0)
+        self.assertFalse(duel.reveal_resuming)
+
+    def test_pause_budget_is_cumulative_and_capped_per_round(self):
+        pk = self.duel_reveal(size=2)
+        post(self.ca, f"arena/{pk}/act", {"action": "feedback_pause", "number": 1})
+        # Ten seconds of pause pass, then Alice releases.
+        Duel.objects.filter(pk=pk).update(
+            pause_a_since=timezone.now() - timedelta(seconds=10)
+        )
+        post(self.ca, f"arena/{pk}/act", {"action": "feedback_resume", "number": 1})
+        duel = Duel.objects.get(pk=pk)
+        self.assertAlmostEqual(duel.pause_a_used_ms, 10000, delta=1500)
+        # Re-pausing only leaves ~50s of cap for this round.
+        post(self.ca, f"arena/{pk}/act", {"action": "feedback_pause", "number": 1})
+        duel.refresh_from_db()
+        cap = duel.pause_a_since + timedelta(
+            milliseconds=60000 - duel.pause_a_used_ms
+        )
+        self.assertLess(cap, timezone.now() + timedelta(seconds=52))
+        self.assertGreater(cap, timezone.now() + timedelta(seconds=48))
+
+    def test_pause_cap_60s_auto_releases_disconnected_player(self):
+        pk = self.duel_reveal()
+        post(self.ca, f"arena/{pk}/act", {"action": "feedback_pause", "number": 1})
+        # Alice disconnects; the worker releases her expired cap.
+        Duel.objects.filter(pk=pk).update(
+            pause_a_since=timezone.now() - timedelta(seconds=61)
+        )
+        maintain_rooms()
+        duel = Duel.objects.get(pk=pk)
+        self.assertEqual(duel.pause_a_used_ms, 60000)
+        self.assertIsNone(duel.pause_a_since)
+        self.assertTrue(duel.reveal_resuming)
+        # The exhausted budget rejects a new pause on the same round.
+        r = post(self.ca, f"arena/{pk}/act", {"action": "feedback_pause", "number": 1})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["error"], "Your pause budget for this round is used up.")
+        # The scheduled buffer then advances the finished match cleanly.
+        Duel.objects.filter(pk=pk).update(
+            clock=timezone.now() - timedelta(seconds=1)
+        )
+        self.ca.get(f"/api/arena/{pk}")
+        duel.refresh_from_db()
+        self.assertEqual(duel.state, "finished")
+
+    def test_feedback_submit_releases_reveal_pause(self):
+        pk = self.duel_reveal(size=2)
+        post(self.ca, f"arena/{pk}/act", {"action": "feedback_pause", "number": 1})
+        r = self.feedback(
+            self.ca,
+            {"scene": "duel", "duel_id": pk, "round_number": 1, "reasons": ["trivial_point"]},
+        )
+        self.assertEqual(r.status_code, 200)
+        duel = Duel.objects.get(pk=pk)
+        self.assertIsNone(duel.pause_a_since)
+        self.assertTrue(duel.reveal_resuming)
+        # The room resumes into round 2 after the buffer.
+        Duel.objects.filter(pk=pk).update(
+            clock=timezone.now() - timedelta(seconds=1)
+        )
+        self.ca.get(f"/api/arena/{pk}")
+        duel.refresh_from_db()
+        self.assertEqual(duel.state, "playing")
+        self.assertEqual(duel.number, 2)
+
+    def test_pause_rejections_on_wrong_state_round_or_player(self):
+        pk = self.duel()
+        # 30s playing window: no pause.
+        for c in (self.ca, self.cb):
+            post(c, f"arena/{pk}/act", {"action": "ready"})
+        Duel.objects.filter(pk=pk).update(
+            clock=timezone.now() - timedelta(seconds=1)
+        )
+        self.ca.get(f"/api/arena/{pk}")
+        duel = Duel.objects.get(pk=pk)
+        self.assertEqual(duel.state, "playing")
+        r = post(self.ca, f"arena/{pk}/act", {"action": "feedback_pause", "number": 1})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["error"], "Feedback is available after the match ends.")
+        # Settled reveal, wrong round number.
+        sub = self.duel_stop(pk, self.ca)
+        self.duel_upload(pk, self.ca, sub)
+        r = post(self.ca, f"arena/{pk}/act", {"action": "feedback_pause", "number": 2})
+        self.assertEqual(r.status_code, 409)
+        # Non-participants are not in the room at all.
+        r = post(self.staff, f"arena/{pk}/act", {"action": "feedback_pause", "number": 1})
+        self.assertEqual(r.status_code, 404)
+        # A pause racing a finished reveal is rejected with the same notice.
+        Duel.objects.filter(pk=pk).update(
+            clock=timezone.now() - timedelta(seconds=1)
+        )
+        self.ca.get(f"/api/arena/{pk}")
+        self.assertEqual(Duel.objects.get(pk=pk).state, "finished")
+        r = post(self.ca, f"arena/{pk}/act", {"action": "feedback_pause", "number": 1})
+        self.assertEqual(r.status_code, 409)
+
+    def test_finished_room_data_rounds_and_post_match_feedback(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            pk = self.duel_reveal()
+            Duel.objects.filter(pk=pk).update(
+                clock=timezone.now() - timedelta(seconds=1)
+            )
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(data["state"], "finished")
+            self.assertEqual(len(data["rounds"]), 1)
+            row = data["rounds"][0]
+            self.assertEqual(row["number"], 1)
+            self.assertEqual(row["outcome"], "point")
+            self.assertEqual(row["point"], self.a.pk)
+            self.assertEqual(row["status"], "correct")
+            self.assertIsNone(row["opponent_status"])
+            self.assertEqual(row["winner_status"], "correct")
+            self.assertEqual(row["units"], ["complete", "complete"])
+            self.assertIsNotNone(row["submission_id"])
+            self.assertIn("Water forms from", row["prompt"])
+            self.assertEqual(row["reported_reasons"], [])
+            # Existing top-level finished fields stay for compatibility.
+            self.assertEqual(data["outcome"], "point")
+            self.assertEqual(data["back"]["prompt"], row["back"]["prompt"])
+            # Post-match grading feedback attaches the verified round WAV.
+            r = self.ca.post(
+                "/api/feedback",
+                {
+                    "scene": "duel",
+                    "duel_id": pk,
+                    "round_id": row["round_id"],
+                    "reasons": "correct_marked_wrong",
+                    "audio": wav_file(),
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            fb = Feedback.objects.get()
+            self.assertTrue(fb.audio_available)
+            # The finished payload reflects the reported reasons per round.
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(
+                data["rounds"][0]["reported_reasons"], ["correct_marked_wrong"]
+            )

@@ -63,14 +63,20 @@ class LanguageTests(TestCase):
         base = Path(__file__).parent / "static" / "arena"
         markup = set()
         prose = set()
-        for name in ("feedback.js", "study.js"):
+        for name in ("feedback.js", "study.js", "arena.js"):
             source = (base / name).read_text()
             for pattern in (
                 r'data-msg="([^"]+)"',
                 r"data-msg>([^<]+)<",
                 r"label: '([^']+)'",
             ):
-                markup.update(re.findall(pattern, source))
+                markup.update(
+                    key
+                    for key in re.findall(pattern, source)
+                    # Template fragments such as ${esc(...)} are computed at
+                    # render time; attribute entities decode to the real key.
+                    if "${" not in key
+                )
             for pattern in (
                 r"\bmsg\('([^']+)'",
                 r"\btext\('([^']+)'",
@@ -85,7 +91,10 @@ class LanguageTests(TestCase):
             prose = {
                 key
                 for key in prose
-                if re.search(r"\w", key) and (" " in key or not key.isascii())
+                if re.search(r"\w", key)
+                and (" " in key or not key.isascii())
+                and "<" not in key
+                and ">" not in key
             }
         keys = markup | prose
         zh_keys = set()
@@ -95,7 +104,11 @@ class LanguageTests(TestCase):
             re.M,
         ):
             zh_keys.add(quoted or identifier)
-        missing = sorted(keys - zh_keys)
+        import html as html_mod
+
+        missing = sorted(
+            {u for u in (html_mod.unescape(k) for k in keys - zh_keys) if u not in zh_keys}
+        )
         self.assertEqual(missing, [])
 
 
@@ -1245,15 +1258,17 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.switch(second, "zh-CN")
         self.assertLessEqual(second.evaluate("document.documentElement.scrollWidth"), 320)
 
-        # Reveal transitions to finished and preserves the note in Last round details.
+        # Reveal transitions to finished and the round accordion keeps the note.
         writer.submit(
             lambda: Duel.objects.filter(pk=duel.pk).update(
                 clock=timezone.now() - timedelta(seconds=1)
             )
         ).result()
-        self.expect(first.locator(".study-card details summary")).to_have_text("Last round")
-        first.locator(".study-card details summary").click()
-        self.expect(first.locator(".study-card details")).to_contain_text(
+        summary = first.locator(".round-item summary")
+        self.expect(summary).to_contain_text("Round 1")
+        self.expect(summary).to_contain_text("Recording retained")
+        first.locator(".round-item summary").click()
+        self.expect(first.locator(".round-item")).to_contain_text(
             "Your answer was graded partial (+3s penalty); opponent won the point."
         )
 
@@ -1919,3 +1934,95 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.assertGreaterEqual(panel.bounding_box()["y"], eyebrow["y"] + eyebrow["height"])
         after = trigger.bounding_box()
         self.assertAlmostEqual(box["x"], after["x"], delta=1)
+
+    def test_duel_reveal_pause_polling_safe_drawer_and_finished_review(self):
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=1,
+            mode="invite",
+            state="ready",
+        )
+        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        self.open_browser()
+        first = self.page(self.live_server_url, 1280)
+        self.login(first, self.admin)
+        self.switch(first, "en")
+        # The student keeps the default zh-CN locale for banner assertions.
+        second = self.page(self.live_server_url, 1280)
+        self.login(second, self.student)
+        for page in (first, second):
+            page.evaluate("id => location.hash = 'room/' + id", duel.pk)
+            page.locator("#ready").click()
+        # Home wins the point with a correct spoken answer; the reveal timer
+        # bar replaces the plain countdown text.
+        with patch("arena.ai.judge", return_value=["complete"]):
+            first.locator("#speak").click()
+            self.expect(first.locator("#finish")).to_be_visible()
+            # The fake mic needs a beat to buffer frames; stopping instantly
+            # can flush an empty WAV that the server rejects.
+            first.wait_for_timeout(400)
+            first.locator("#finish").click()
+            self.expect(first.locator(".timer-bar")).to_be_visible()
+        self.expect(first.locator("#timer-note")).to_have_text("")
+        # Feedback during reveal pauses the shared countdown for everyone.
+        first.locator(".ghost-feedback").click()
+        panel = first.locator(".feedback-panel")
+        self.expect(panel).to_be_visible()
+        self.expect(panel.locator(".chip")).to_have_count(5)
+        self.expect(first.locator(".timer-bar.paused")).to_be_visible()
+        self.expect(first.locator("#timer-note")).to_have_text("You are submitting feedback")
+        # The opponent sees the paused banner in zh-CN.
+        self.expect(second.locator(".timer-bar.paused")).to_be_visible()
+        self.expect(second.locator("#timer-note")).to_have_text("对方正在提交反馈")
+        # Checked chips survive several 700ms polling cycles.
+        panel.locator(".chip").nth(0).click()
+        panel.locator(".chip").nth(3).click()
+        first.wait_for_timeout(1600)
+        self.expect(panel.locator(".chip").nth(0)).to_have_attribute("aria-pressed", "true")
+        self.expect(panel.locator(".chip").nth(3)).to_have_attribute("aria-pressed", "true")
+        self.expect(panel).to_be_visible()
+        # Submitting releases the pause, attaches the retained recording and
+        # starts the green resume buffer.
+        panel.locator("[data-feedback-submit]").click()
+        self.expect(panel).to_have_count(0)
+        self.expect(first.locator(".ghost-feedback")).to_have_text("⚑ Reported (2)")
+        self.expect(first.locator(".timer-bar.resuming")).to_be_visible()
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+        self.assertTrue(
+            writer.submit(
+                lambda: Feedback.objects.filter(
+                    scene="duel", audio_available=True
+                ).exists()
+            ).result()
+        )
+        # Both players land on the finished all-rounds review.
+        self.expect(first.locator(".round-item")).to_have_count(1)
+        self.expect(second.locator(".round-item")).to_have_count(1)
+        item = first.locator(".round-item")
+        summary = item.locator("summary")
+        self.expect(summary).to_contain_text("Round 1")
+        self.expect(summary).to_contain_text("Recording retained")
+        self.expect(item.locator(".tag.reported")).to_have_text("⚑ 2")
+        item.locator("summary").click()
+        self.expect(item.locator(".question")).to_be_visible()
+        # The already-reported chips are marked as sent; a fresh reason can
+        # still be submitted from the accordion.
+        item.locator(".ghost-feedback").click()
+        panel = first.locator(".feedback-panel")
+        self.expect(panel.locator(".chip.sent")).to_have_count(2)
+        self.expect(panel.locator(".chip")).to_have_count(5)
+        panel.locator(".chip").nth(1).click()
+        panel.locator("[data-feedback-submit]").click()
+        self.expect(panel).to_have_count(0)
+        self.expect(item.locator(".tag.reported")).to_have_text("⚑ 3")
+        # The student's accordion has no recording and question-only chips.
+        item_b = second.locator(".round-item")
+        self.expect(item_b.locator("summary")).to_contain_text("无录音")
+        item_b.locator("summary").click()
+        item_b.locator(".ghost-feedback").click()
+        panel_b = second.locator(".feedback-panel")
+        self.expect(panel_b.locator(".chip")).to_have_count(3)
+        self.expect(panel_b.locator(".chip.sent")).to_have_count(0)

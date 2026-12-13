@@ -111,6 +111,11 @@ class Duel(models.Model):
     )
     message = models.CharField(max_length=200, blank=True)
     created = models.DateTimeField(default=timezone.now)
+    pause_a_since = models.DateTimeField(null=True)
+    pause_b_since = models.DateTimeField(null=True)
+    pause_a_used_ms = models.PositiveIntegerField(default=0)
+    pause_b_used_ms = models.PositiveIntegerField(default=0)
+    reveal_resuming = models.BooleanField(default=False)
 
 
 class Round(models.Model):
