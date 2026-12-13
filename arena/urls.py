@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import catalog, duels, practice, views
+from . import catalog, duels, feedback, practice, views
 
 urlpatterns = [path("", views.shell)]
 for route, view in {
@@ -24,5 +24,6 @@ for route, view in {
     "arena/<int:pk>": duels.room,
     "arena/<int:pk>/act": duels.command,
     "arena/<int:pk>/audio": duels.submit_audio,
+    "feedback": feedback.submit,
 }.items():
     urlpatterns.append(path("api/" + route, view))

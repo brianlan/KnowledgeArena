@@ -15,7 +15,7 @@ from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.test import Client, SimpleTestCase, TestCase
+from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from . import ai, jobs
@@ -24,6 +24,7 @@ from .models import (
     Card,
     Collection,
     Duel,
+    Feedback,
     Item,
     Job,
     Progress,
@@ -1943,3 +1944,723 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
                 json.loads(exported_json.read_text(encoding="utf-8"))["items"][0]["id"],
                 1,
             )
+
+
+class FeedbackTests(TestCase):
+    def setUp(self):
+        self.admin, self.a, self.b = [
+            User.objects.create_user(n, first_name=n, is_staff=n == "Admin")
+            for n in ("Admin", "Alice", "Bea")
+        ]
+        self.ca, self.cb, self.staff = Client(), Client(), Client()
+        for c, u in [(self.ca, self.a), (self.cb, self.b), (self.staff, self.admin)]:
+            c.force_login(u)
+        self.collection = Collection.objects.create(name="Science", tags=["Chemistry"])
+        self.item = Item.objects.create(
+            collection=self.collection,
+            kind="knowledge",
+            text="Hydrogen and oxygen form water.",
+        )
+        self.card = Card.objects.create(item=self.item, content=CONTENT)
+        self.item2 = Item.objects.create(
+            collection=self.collection,
+            kind="knowledge",
+            text="Photosynthesis converts light into chemical energy.",
+        )
+        self.card2 = Card.objects.create(item=self.item2, content=CONTENT)
+        self.scope = {"collections": [self.collection.pk]}
+
+    def feedback(self, client, body):
+        if "audio" in body:
+            return client.post("/api/feedback", data=body)
+        return post(client, "feedback", body)
+
+    def speak(self, s, units=("complete", "complete"), env=None):
+        with patch.dict(
+            os.environ, {"VOICE_MODEL": "test-voice-model", **(env or {})}
+        ), patch("arena.ai.request_json", return_value={"units": list(units)}):
+            return self.ca.post(
+                "/api/study/act",
+                {
+                    "id": s["id"],
+                    "position": s["position"],
+                    "action": "speak",
+                    "elapsed": 5000,
+                    "audio": wav_file(),
+                },
+            )
+
+    def duel(self):
+        pk = post(
+            self.ca,
+            "arena/enter",
+            {**self.scope, "mode": "invite", "player": self.b.pk, "size": 1},
+        ).json()["room"]
+        post(self.cb, f"arena/{pk}/act", {"action": "accept"})
+        with patch("arena.ai.generate", return_value=CONTENT):
+            self.assertTrue(jobs.work_one())
+        return pk
+
+    def duel_stop(self, pk, client):
+        return post(
+            client,
+            f"arena/{pk}/act",
+            {
+                "number": 1,
+                "action": "stop",
+                "digest": hashlib.sha256(wav_file().read()).hexdigest(),
+            },
+        ).json()["submission"]
+
+    def duel_upload(self, pk, client, sub, units=("complete", "complete")):
+        with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
+            "arena.ai.request_json", return_value={"units": list(units)}
+        ):
+            client.post(
+                f"/api/arena/{pk}/audio", {"submission": sub, "audio": wav_file()}
+            )
+
+    def settle(self, pk):
+        Duel.objects.filter(pk=pk).update(
+            clock=timezone.now() - timedelta(seconds=31)
+        )
+        self.ca.get(f"/api/arena/{pk}")
+
+    def test_generation_meta_for_knowledge_passage_and_duel_rounds(self):
+        payloads = []
+
+        def fake_request(role, messages):
+            payload = json.loads(messages[1]["content"])
+            payloads.append(payload)
+            if payload["source"]["type"] == "passage":
+                return {
+                    "prompt": "ignored",
+                    "answers": ["Line one"],
+                    "explanation": "x",
+                }
+            return {
+                "concept_type": "single",
+                "core_focus": "water formation",
+                "ignored_examples": ["sea examples"],
+                "prompt": "Water forms from ___ and ___.",
+                "answers": ["hydrogen", "oxygen"],
+                "explanation": "Elements form water.",
+            }
+
+        passage = Item.objects.create(
+            collection=self.collection, kind="passage", text="Line one\nLine two"
+        )
+        duel = Duel.objects.create(
+            a=self.a, b=self.b, scope=[self.collection.pk], size=1, mode="invite",
+            state="generating",
+        )
+        turn = Round.objects.create(duel=duel, number=1, item=self.item)
+        Job.objects.create(item=self.item, round=turn, revision=self.item.revision)
+        Job.objects.create(item=passage, revision=passage.revision)
+        Job.objects.create(item=self.item, revision=self.item.revision)
+        with patch.dict(
+            os.environ,
+            {"CARD_MODEL": "test-card-model", "CARD_REASONING_EFFORT": "high"},
+        ), patch("arena.ai.request_json", side_effect=fake_request):
+            for _ in range(3):
+                self.assertTrue(jobs.work_one())
+
+        knowledge = Card.objects.get(item=self.item, active=True)
+        self.assertEqual(
+            set(knowledge.content), {"prompt", "answers", "explanation"}
+        )
+        self.assertEqual(
+            knowledge.meta,
+            {
+                "card_model": "test-card-model",
+                "reasoning_effort": "high",
+                "previous_prompt": CONTENT["prompt"],
+                "duel": False,
+                "concept_type": "single",
+                "core_focus": "water formation",
+                "ignored_examples": ["sea examples"],
+                "selection_offset": payloads[2]["selection_offset"],
+            },
+        )
+        legacy = Card.objects.filter(item=passage, active=True).first()
+        self.assertEqual(set(legacy.content), {"prompt", "answers", "explanation"})
+        self.assertEqual(
+            legacy.meta,
+            {
+                "card_model": "test-card-model",
+                "reasoning_effort": "high",
+                "previous_prompt": None,
+                "duel": False,
+            },
+        )
+        turn.refresh_from_db()
+        self.assertEqual(set(turn.content), {"prompt", "answers", "explanation"})
+        self.assertTrue(turn.meta["duel"])
+        self.assertIsNone(turn.meta["previous_prompt"])
+        self.assertEqual(turn.meta["card_model"], "test-card-model")
+
+    def test_voice_grading_meta_and_audio_digest(self):
+        s = post(self.ca, "study/start", self.scope).json()
+        self.speak(s)
+        review = Review.objects.get()
+        self.assertEqual(
+            review.audio_digest, hashlib.sha256(wav_file().read()).hexdigest()
+        )
+        self.assertEqual(
+            review.meta, {"voice_model": "test-voice-model", "kind": "knowledge"}
+        )
+        # Forgot leaves no audio digest and no voice meta.
+        s = post(self.ca, "study/start", self.scope).json()
+        post(
+            self.ca,
+            "study/act",
+            {"id": s["id"], "position": s["position"], "action": "forgot"},
+        )
+        forgot = Review.objects.exclude(pk=review.pk).get()
+        self.assertEqual(forgot.audio_digest, "")
+        self.assertEqual(forgot.meta, {})
+
+    def test_duel_submission_meta_captured(self):
+        pk = self.duel()
+        for c in (self.ca, self.cb):
+            post(c, f"arena/{pk}/act", {"action": "ready"})
+        Duel.objects.filter(pk=pk).update(clock=timezone.now() - timedelta(seconds=1))
+        sub = self.duel_stop(pk, self.ca)
+        self.duel_upload(pk, self.ca, sub)
+        self.assertEqual(
+            Submission.objects.get(pk=sub).meta,
+            {"voice_model": "test-voice-model", "kind": "knowledge"},
+        )
+
+    def test_study_question_feedback_front_and_back(self):
+        s = post(self.ca, "study/start", self.scope).json()
+        card_pk = Study.objects.get(user=self.a).cards[0]
+        r = self.feedback(
+            self.ca,
+            {"scene": "study", "card_id": card_pk, "reasons": ["trivial_point"]},
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["reported_reasons"], ["trivial_point"])
+        fb = Feedback.objects.get()
+        self.assertEqual((fb.scene, fb.reasons, fb.categories), ("study", ["trivial_point"], ["question"]))
+        self.assertEqual(fb.reasons_csv, ",trivial_point,")
+        self.assertEqual(fb.status, "open")
+        self.assertIsNone(fb.resolved_at)
+        self.assertEqual(fb.snapshot["item"]["id"], Card.objects.get(pk=card_pk).item_id)
+        self.assertEqual(fb.snapshot["content"], CONTENT)
+        self.assertEqual(fb.snapshot["meta"], Card.objects.get(pk=card_pk).meta)
+        self.assertIsNone(fb.snapshot["review"])
+        self.assertFalse(fb.audio_available)
+        # Back after answering: supplemental reason via the review.
+        post(
+            self.ca,
+            "study/act",
+            {"id": s["id"], "position": s["position"], "action": "forgot"},
+        )
+        review = Review.objects.get()
+        r = self.feedback(
+            self.ca,
+            {
+                "scene": "study",
+                "card_id": review.card_id,
+                "review_id": review.pk,
+                "reasons": ["too_many_blanks"],
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(
+            r.json()["reported_reasons"], ["trivial_point", "too_many_blanks"]
+        )
+
+    def test_grading_feedback_persists_verified_wav_and_reuses_it(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            s = post(self.ca, "study/start", self.scope).json()
+            self.speak(s)
+            review = Review.objects.get()
+            digest = hashlib.sha256(wav_file().read()).hexdigest()
+            r = self.ca.post(
+                "/api/feedback",
+                {
+                    "scene": "study",
+                    "card_id": review.card_id,
+                    "review_id": review.pk,
+                    "reasons": "correct_marked_wrong",
+                    "audio": wav_file(),
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            fb = Feedback.objects.get()
+            folder = Path(tmp) / "feedback_audio"
+            self.assertTrue(fb.audio_available)
+            self.assertEqual(fb.audio_sha256, digest)
+            self.assertEqual(fb.audio_path, (folder / fb.audio_path).name)
+            self.assertTrue((folder / fb.audio_path).exists())
+            self.assertEqual(fb.review, review)
+            # Supplemental reason with the same recording reuses the stored file.
+            r = self.ca.post(
+                "/api/feedback",
+                {
+                    "scene": "study",
+                    "card_id": review.card_id,
+                    "reasons": "partial_should_be_correct,correct_marked_wrong",
+                    "audio": wav_file(),
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(
+                r.json()["reported_reasons"],
+                ["correct_marked_wrong", "partial_should_be_correct"],
+            )
+            second = Feedback.objects.exclude(pk=fb.pk).get()
+            self.assertEqual(second.audio_path, fb.audio_path)
+            self.assertEqual(len(list(folder.iterdir())), 1)
+
+    def test_grading_feedback_without_audio_is_degraded(self):
+        s = post(self.ca, "study/start", self.scope).json()
+        self.speak(s)
+        review = Review.objects.get()
+        r = self.feedback(
+            self.ca,
+            {
+                "scene": "study",
+                "card_id": review.card_id,
+                "reasons": ["correct_marked_wrong"],
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        fb = Feedback.objects.get()
+        self.assertFalse(fb.audio_available)
+        self.assertEqual(fb.audio_path, "")
+        self.assertEqual(fb.audio_sha256, "")
+        # Implicit grading feedback links the review it was verified against
+        # and freezes its full grading context.
+        self.assertEqual(fb.review, review)
+        self.assertEqual(
+            fb.snapshot["review"],
+            {
+                "id": review.pk,
+                "grade": review.grade,
+                "units": review.units,
+                "elapsed_ms": review.elapsed_ms,
+                "at": review.at.isoformat(),
+                "audio_digest": review.audio_digest,
+                "meta": review.meta,
+            },
+        )
+
+    def test_grading_feedback_requires_voice_graded_target(self):
+        s = post(self.ca, "study/start", self.scope).json()
+        self.speak(s)
+        post(
+            self.ca,
+            "study/act",
+            {"id": s["id"], "position": s["position"], "action": "next"},
+        )
+        post(
+            self.ca,
+            "study/act",
+            {"id": s["id"], "position": 1, "action": "forgot"},
+        )
+        graded = Review.objects.exclude(grade="A").get()
+        a_review = Review.objects.filter(grade="A").get()
+        # Grading feedback on the voice-graded review is accepted.
+        r = self.feedback(
+            self.ca,
+            {
+                "scene": "study",
+                "card_id": graded.card_id,
+                "review_id": graded.pk,
+                "reasons": ["correct_marked_wrong"],
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        # Grading feedback on a Forgot review is rejected.
+        r = self.feedback(
+            self.ca,
+            {
+                "scene": "study",
+                "card_id": a_review.card_id,
+                "review_id": a_review.pk,
+                "reasons": ["correct_marked_wrong"],
+            },
+        )
+        self.assertEqual(r.status_code, 409)
+        # Grading feedback on an ungraded study front (session, no review) is rejected.
+        post(self.cb, "study/start", self.scope)
+        r = self.feedback(
+            self.cb,
+            {"scene": "study", "card_id": self.card2.pk, "reasons": ["correct_marked_wrong"]},
+        )
+        self.assertEqual(r.status_code, 409)
+        # A review from another user cannot be referenced.
+        r = self.feedback(
+            self.cb,
+            {
+                "scene": "study",
+                "card_id": graded.card_id,
+                "review_id": graded.pk,
+                "reasons": ["trivial_point"],
+            },
+        )
+        self.assertEqual(r.status_code, 404)
+        # Question-only feedback on a Forgot review stays allowed.
+        r = self.feedback(
+            self.ca,
+            {"scene": "study", "card_id": a_review.card_id, "reasons": ["blank_too_long"]},
+        )
+        self.assertEqual(r.status_code, 200)
+
+    def test_invalid_reasons_scenes_and_audio_rules(self):
+        post(self.ca, "study/start", self.scope)
+        for body in (
+            {"scene": "study", "card_id": self.card.pk, "reasons": []},
+            {"scene": "study", "card_id": self.card.pk, "reasons": ["unknown"]},
+            {"scene": "study", "card_id": self.card.pk, "reasons": None},
+            {"scene": "study", "card_id": self.card.pk, "reasons": "trivial_point"},
+            {"scene": "study", "card_id": self.card.pk, "reasons": ["trivial_point", None]},
+            {"scene": "study", "card_id": self.card.pk, "reasons": ["trivial_point", ""]},
+            {"scene": "study", "card_id": self.card.pk, "reasons": ["trivial_point", 3]},
+            {"scene": "bogus", "card_id": self.card.pk, "reasons": ["trivial_point"]},
+            {"card_id": self.card.pk, "reasons": ["trivial_point"]},
+        ):
+            self.assertEqual(
+                self.feedback(self.ca, body).status_code, 400, body
+            )
+        self.assertEqual(Feedback.objects.count(), 0)
+        # Audio is rejected on question-only feedback.
+        r = self.ca.post(
+            "/api/feedback",
+            {
+                "scene": "study",
+                "card_id": self.card.pk,
+                "reasons": "trivial_point",
+                "audio": wav_file(),
+            },
+        )
+        self.assertEqual(r.status_code, 400)
+
+    def test_duplicate_and_combined_reasons(self):
+        s = post(self.ca, "study/start", self.scope).json()
+        r = self.feedback(
+            self.ca,
+            {"scene": "study", "card_id": self.card.pk, "reasons": ["trivial_point"]},
+        )
+        self.assertEqual(r.status_code, 200)
+        r = self.feedback(
+            self.ca,
+            {"scene": "study", "card_id": self.card.pk, "reasons": ["trivial_point"]},
+        )
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("already reported", r.json()["error"])
+        # Supplemental submission of a new reason succeeds.
+        r = self.feedback(
+            self.ca,
+            {"scene": "study", "card_id": self.card.pk, "reasons": ["blank_too_long"]},
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(
+            r.json()["reported_reasons"], ["trivial_point", "blank_too_long"]
+        )
+        # Question and grading reasons combine on a voice-graded target.
+        self.speak(s)
+        review = Review.objects.get()
+        r = self.feedback(
+            self.ca,
+            {
+                "scene": "study",
+                "card_id": review.card_id,
+                "reasons": ["too_many_blanks", "partial_should_be_correct"],
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        fb = Feedback.objects.get(reasons=["too_many_blanks", "partial_should_be_correct"])
+        self.assertEqual(fb.categories, ["question", "grading"])
+        self.assertEqual(fb.categories_csv, ",question,grading,")
+
+    def test_audio_verification_rejects_tampered_and_corrupt_uploads(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            s = post(self.ca, "study/start", self.scope).json()
+            self.speak(s)
+            review = Review.objects.get()
+            folder = Path(tmp) / "feedback_audio"
+            # Valid WAV but different content than the graded recording.
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as f:
+                f.setparams((1, 2, 16000, 0, "NONE", ""))
+                f.writeframes(bytes(800))
+            r = self.ca.post(
+                "/api/feedback",
+                {
+                    "scene": "study",
+                    "card_id": review.card_id,
+                    "reasons": "correct_marked_wrong",
+                    "audio": SimpleUploadedFile("x.wav", buf.getvalue(), "audio/wav"),
+                },
+            )
+            self.assertEqual(r.status_code, 409)
+            # Corrupted non-WAV payload.
+            r = self.ca.post(
+                "/api/feedback",
+                {
+                    "scene": "study",
+                    "card_id": review.card_id,
+                    "reasons": "correct_marked_wrong",
+                    "audio": SimpleUploadedFile("x.wav", b"not a wav", "audio/wav"),
+                },
+            )
+            self.assertEqual(r.status_code, 400)
+            self.assertEqual(list(folder.glob("*")) if folder.exists() else [], [])
+
+    def test_duel_feedback_states_participants_and_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            pk = post(
+                self.ca,
+                "arena/enter",
+                {**self.scope, "mode": "invite", "player": self.b.pk, "size": 1},
+            ).json()["room"]
+            # invited
+            self.assertEqual(
+                self.feedback(
+                    self.ca,
+                    {"scene": "duel", "duel_id": pk, "round_number": 1, "reasons": ["trivial_point"]},
+                ).status_code,
+                409,
+            )
+            post(self.cb, f"arena/{pk}/act", {"action": "accept"})
+            # generating
+            self.assertEqual(
+                self.feedback(
+                    self.ca,
+                    {"scene": "duel", "duel_id": pk, "round_number": 1, "reasons": ["trivial_point"]},
+                ).status_code,
+                409,
+            )
+            with patch("arena.ai.generate", return_value=CONTENT):
+                self.assertTrue(jobs.work_one())
+            # ready
+            self.assertEqual(
+                self.feedback(
+                    self.ca,
+                    {"scene": "duel", "duel_id": pk, "round_number": 1, "reasons": ["trivial_point"]},
+                ).status_code,
+                409,
+            )
+            for c in (self.ca, self.cb):
+                post(c, f"arena/{pk}/act", {"action": "ready"})
+            Duel.objects.filter(pk=pk).update(
+                clock=timezone.now() - timedelta(seconds=1)
+            )
+            # playing
+            self.assertEqual(
+                self.feedback(
+                    self.ca,
+                    {"scene": "duel", "duel_id": pk, "round_number": 1, "reasons": ["trivial_point"]},
+                ).status_code,
+                409,
+            )
+            # Only Alice submits voice; Bea never records.
+            sub = self.duel_stop(pk, self.ca)
+            self.duel_upload(pk, self.ca, sub)
+            self.settle(pk)
+            # Bea has no voice submission, so grading reasons are rejected.
+            r = self.feedback(
+                self.cb,
+                {"scene": "duel", "duel_id": pk, "round_number": 1, "reasons": ["correct_marked_wrong"]},
+            )
+            self.assertEqual(r.status_code, 409)
+            # Question feedback without voice stays allowed and stores evidence.
+            r = self.feedback(
+                self.cb,
+                {"scene": "duel", "duel_id": pk, "round_number": 1, "reasons": ["blank_too_long"]},
+            )
+            self.assertEqual(r.status_code, 200)
+            fb = Feedback.objects.get()
+            self.assertEqual(fb.duel_id, pk)
+            self.assertEqual(fb.round.duel_id, pk)
+            round_snapshot = fb.snapshot["round"]
+            self.assertEqual(round_snapshot["outcome"], "point")
+            self.assertEqual(round_snapshot["winner_id"], self.a.pk)
+            self.assertEqual(len(round_snapshot["submissions"]), 1)
+            self.assertEqual(round_snapshot["submissions"][0]["status"], "correct")
+            self.assertEqual(fb.snapshot["item"]["id"], fb.round.item_id)
+            self.assertEqual(fb.snapshot["duel_state"], "finished")
+            # Alice's verified recording is persisted for her grading feedback.
+            r = self.ca.post(
+                "/api/feedback",
+                {
+                    "scene": "duel",
+                    "duel_id": pk,
+                    "round_number": 1,
+                    "reasons": "correct_marked_wrong",
+                    "audio": wav_file(),
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            audio_fb = Feedback.objects.exclude(pk=fb.pk).get()
+            self.assertTrue(audio_fb.audio_available)
+            self.assertEqual(
+                audio_fb.audio_sha256, hashlib.sha256(wav_file().read()).hexdigest()
+            )
+            self.assertEqual(audio_fb.submission_id, sub)
+            self.assertEqual(
+                audio_fb.snapshot["round"]["submissions"][0]["meta"],
+                {"voice_model": "test-voice-model", "kind": "knowledge"},
+            )
+            # Non-participants cannot see or report the match.
+            self.assertEqual(
+                self.feedback(
+                    self.staff,
+                    {"scene": "duel", "duel_id": pk, "round_number": 1, "reasons": ["trivial_point"]},
+                ).status_code,
+                404,
+            )
+
+
+    def test_storage_failure_leaves_no_temp_or_published_files(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            s = post(self.ca, "study/start", self.scope).json()
+            self.speak(s)
+            review = Review.objects.get()
+            folder = Path(tmp) / "feedback_audio"
+            with patch(
+                "arena.feedback.os.replace", side_effect=OSError("disk full")
+            ):
+                with self.assertRaises(OSError):
+                    self.ca.post(
+                        "/api/feedback",
+                        {
+                            "scene": "study",
+                            "card_id": review.card_id,
+                            "reasons": "correct_marked_wrong",
+                            "audio": wav_file(),
+                        },
+                    )
+            # Rollback plus temp cleanup: no row and no file, published or not.
+            self.assertEqual(Feedback.objects.count(), 0)
+            self.assertEqual(list(folder.glob("*")) if folder.exists() else [], [])
+            # A later attempt succeeds cleanly.
+            r = self.ca.post(
+                "/api/feedback",
+                {
+                    "scene": "study",
+                    "card_id": review.card_id,
+                    "reasons": "correct_marked_wrong",
+                    "audio": wav_file(),
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(len(list(folder.iterdir())), 1)
+
+    def test_audio_not_retained_when_only_question_reasons_survive(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            s = post(self.ca, "study/start", self.scope).json()
+            self.speak(s)
+            review = Review.objects.get()
+            folder = Path(tmp) / "feedback_audio"
+            r = self.feedback(
+                self.ca,
+                {
+                    "scene": "study",
+                    "card_id": review.card_id,
+                    "reasons": ["correct_marked_wrong"],
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            # The grading reason is a duplicate now, so the verified recording
+            # must not be written or linked to the question-only row.
+            r = self.ca.post(
+                "/api/feedback",
+                {
+                    "scene": "study",
+                    "card_id": review.card_id,
+                    "reasons": "correct_marked_wrong,blank_too_long",
+                    "audio": wav_file(),
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(
+                r.json()["reported_reasons"], ["blank_too_long", "correct_marked_wrong"]
+            )
+            fb = Feedback.objects.exclude(reasons=["correct_marked_wrong"]).get()
+            self.assertEqual(fb.reasons, ["blank_too_long"])
+            self.assertFalse(fb.audio_available)
+            self.assertEqual(fb.audio_path, "")
+            self.assertEqual(fb.audio_sha256, "")
+            self.assertEqual(list(folder.glob("*")) if folder.exists() else [], [])
+
+
+    def test_question_feedback_on_returning_front_stays_unlinked(self):
+        # A first session leaves one voice review behind on its front card.
+        s = post(self.ca, "study/start", self.scope).json()
+        self.speak(s)
+        review = Review.objects.get()
+        # Backdate only that card's progress and restart with count=1: it is
+        # then the sole due card, so session shuffling cannot serve a
+        # different card first.
+        Progress.objects.filter(user=self.a, item=review.card.item).update(
+            due=timezone.now() - timedelta(days=1)
+        )
+        s2 = post(self.ca, "study/start", {**self.scope, "count": 1}).json()
+        card_pk = Study.objects.get(user=self.a).cards[0]
+        self.assertEqual(card_pk, review.card_id)
+        self.assertIsNone(s2["back"])
+        r = self.feedback(
+            self.ca,
+            {"scene": "study", "card_id": card_pk, "reasons": ["trivial_point"]},
+        )
+        self.assertEqual(r.status_code, 200)
+        fb = Feedback.objects.get()
+        # Question-only feedback on an unanswered front must not attach the
+        # older voice review as evidence.
+        self.assertIsNone(fb.review)
+        self.assertIsNone(fb.snapshot["review"])
+
+    def test_snapshot_is_immutable_after_item_edit(self):
+        post(self.ca, "study/start", self.scope)
+        r = self.feedback(
+            self.ca,
+            {"scene": "study", "card_id": self.card.pk, "reasons": ["trivial_point"]},
+        )
+        self.assertEqual(r.status_code, 200)
+        Item.objects.filter(pk=self.item.pk).update(
+            text="Edited text", title="New title", revision=9
+        )
+        fb = Feedback.objects.get()
+        self.assertEqual(fb.snapshot["item"]["text"], "Hydrogen and oxygen form water.")
+        self.assertEqual(fb.snapshot["item"]["revision"], 1)
+        self.assertEqual(fb.snapshot["item"]["title"], "")
+
+    def test_legacy_rows_still_accept_feedback(self):
+        legacy = Review.objects.create(
+            user=self.a,
+            card=self.card,
+            grade="C",
+            units=["partial"],
+            elapsed_ms=1000,
+            at=timezone.now(),
+        )
+        r = self.feedback(
+            self.ca,
+            {
+                "scene": "study",
+                "card_id": self.card.pk,
+                "review_id": legacy.pk,
+                "reasons": ["partial_should_be_correct"],
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        fb = Feedback.objects.get()
+        self.assertEqual(fb.snapshot["review"]["grade"], "C")
+        self.assertEqual(fb.snapshot["review"]["audio_digest"], "")
+        self.assertFalse(fb.audio_available)
+        # Grading audio cannot be verified against a legacy review without a digest.
+        r = self.ca.post(
+            "/api/feedback",
+            {
+                "scene": "study",
+                "card_id": self.card.pk,
+                "reasons": "correct_marked_wrong",
+                "audio": wav_file(),
+            },
+        )
+        self.assertEqual(r.status_code, 400)

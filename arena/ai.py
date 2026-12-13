@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+import threading
 import wave
 
 import httpx
@@ -13,6 +14,21 @@ import httpx
 
 class ModelError(Exception):
     pass
+
+
+# Single-thread handoff of fresh generation/grading metadata from generate()/judge()
+# to the *_with_meta() wrappers; reset before every call so mocked providers yield {}.
+_meta = threading.local()
+
+
+def card_provider():
+    url = os.getenv("CARD_MODEL_URL", "https://api.minimax.cn/v1/chat/completions")
+    model = os.getenv("CARD_MODEL", "MiniMax-M3.1-Flash")
+    return url, model, _card_reasoning_effort(url, model)
+
+
+def voice_model_name():
+    return os.getenv("VOICE_MODEL", "stepaudio-3-chat-preview")
 
 
 def _card_reasoning_effort(url, model):
@@ -27,22 +43,19 @@ def _card_reasoning_effort(url, model):
 
 def request_json(role, messages):
     if role == "card":
-        url = os.getenv("CARD_MODEL_URL", "https://api.minimax.cn/v1/chat/completions")
-        model = os.getenv("CARD_MODEL", "MiniMax-M3.1-Flash")
+        url, model, effort = card_provider()
         key = os.getenv("CARD_MODEL_KEY") or os.getenv("MINIMAX_API_KEY")
     else:
         url = os.getenv(
             "VOICE_MODEL_URL", "https://api.stepfun.com/v1/chat/completions"
         )
-        model = os.getenv("VOICE_MODEL", "stepaudio-3-chat-preview")
+        model = voice_model_name()
         key = os.getenv("VOICE_MODEL_KEY") or os.getenv("STEPFUN_API_KEY")
     if not key:
         raise ModelError(f"The {role} model key is missing.")
     payload = {"model": model, "messages": messages, "stream": False}
-    if role == "card":
-        effort = _card_reasoning_effort(url, model)
-        if effort is not None:
-            payload["reasoning_effort"] = effort
+    if role == "card" and effort is not None:
+        payload["reasoning_effort"] = effort
     try:
         with httpx.Client(
             timeout=httpx.Timeout(80, connect=12),
@@ -193,7 +206,28 @@ def generate(source, previous=None, duel=False):
         or question.count("___") != len(answers)
     ):
         raise ModelError("The generated question did not match its answers.")
+    _, card_model, effort = card_provider()
+    meta = {
+        "card_model": card_model,
+        "reasoning_effort": effort,
+        "previous_prompt": previous,
+        "duel": duel,
+    }
+    if not passage:
+        meta.update(
+            concept_type=data.get("concept_type"),
+            core_focus=data.get("core_focus"),
+            ignored_examples=data.get("ignored_examples"),
+            selection_offset=user_payload["selection_offset"],
+        )
+    _meta.card = meta
     return {"prompt": question, "answers": answers, "explanation": explanation.strip()}
+
+
+def generate_with_meta(*args, **kwargs):
+    _meta.card = {}
+    content = generate(*args, **kwargs)
+    return content, _meta.card
 
 
 def check_wav(audio):
@@ -259,4 +293,11 @@ def judge(kind, card, audio):
         and all(x in ("complete", "partial", "incorrect") for x in units)
     ):
         raise ModelError("The voice model did not grade every blank.")
+    _meta.voice = {"voice_model": voice_model_name(), "kind": kind}
     return units
+
+
+def judge_with_meta(kind, card, audio):
+    _meta.voice = {}
+    units = judge(kind, card, audio)
+    return units, _meta.voice

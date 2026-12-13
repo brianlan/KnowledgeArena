@@ -41,6 +41,7 @@ class Item(models.Model):
 class Card(models.Model):
     item = models.ForeignKey(Item, on_delete=models.PROTECT, related_name="cards")
     content = models.JSONField()
+    meta = models.JSONField(default=dict)
     active = models.BooleanField(default=True)
     created = models.DateTimeField(default=timezone.now)
 
@@ -82,6 +83,8 @@ class Review(models.Model):
     units = models.JSONField(default=list)
     elapsed_ms = models.PositiveIntegerField(null=True)
     at = models.DateTimeField(default=timezone.now, db_index=True)
+    audio_digest = models.CharField(max_length=64, blank=True, default="")
+    meta = models.JSONField(default=dict)
 
 
 class Ticket(models.Model):
@@ -115,6 +118,7 @@ class Round(models.Model):
     number = models.PositiveIntegerField()
     item = models.ForeignKey(Item, on_delete=models.PROTECT)
     content = models.JSONField(null=True)
+    meta = models.JSONField(default=dict)
     winner = models.ForeignKey(USER, null=True, on_delete=models.PROTECT)
     outcome = models.CharField(max_length=16, blank=True)
 
@@ -135,11 +139,37 @@ class Submission(models.Model):
     expires = models.DateTimeField()
     status = models.CharField(max_length=12, default="upload")
     units = models.JSONField(default=list)
+    meta = models.JSONField(default=dict)
 
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["round", "user"], name="one_submission")
         ]
+
+
+class Feedback(models.Model):
+    user = models.ForeignKey(USER, on_delete=models.CASCADE)
+    item = models.ForeignKey(Item, on_delete=models.PROTECT, related_name="feedback")
+    scene = models.CharField(max_length=5, db_index=True)
+    card = models.ForeignKey(Card, null=True, on_delete=models.PROTECT)
+    review = models.ForeignKey(Review, null=True, on_delete=models.PROTECT)
+    duel = models.ForeignKey(Duel, null=True, on_delete=models.PROTECT)
+    round = models.ForeignKey(Round, null=True, on_delete=models.PROTECT)
+    submission = models.ForeignKey(Submission, null=True, on_delete=models.PROTECT)
+    resolved_by = models.ForeignKey(
+        USER, null=True, on_delete=models.PROTECT, related_name="resolved_feedback"
+    )
+    categories = models.JSONField(default=list)
+    reasons = models.JSONField(default=list)
+    categories_csv = models.CharField(max_length=64, blank=True, default="")
+    reasons_csv = models.CharField(max_length=128, blank=True, default="")
+    snapshot = models.JSONField()
+    audio_path = models.CharField(max_length=120, blank=True)
+    audio_sha256 = models.CharField(max_length=64, blank=True)
+    audio_available = models.BooleanField(default=False)
+    status = models.CharField(max_length=8, default="open", db_index=True)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+    resolved_at = models.DateTimeField(null=True)
 
 
 class Job(models.Model):
