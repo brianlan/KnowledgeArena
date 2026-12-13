@@ -171,6 +171,12 @@ export async function room(root, id, signal) {
   // overtaken by a new opening.
   let opening = null; // { number, accepted } | null
   let resuming = null; // { number } of the outstanding resume, if any
+  // The identity of the latest feedback click, kept for notices: the locks
+  // end with their reveal, but the player's latest intent may still need to
+  // report why the server refused it. A newer reveal pause or finished
+  // feedback click replaces it; an advance that merely retires the locks
+  // does not.
+  let latestIntent = null;
   let fbAttempts = 0;
   // Reasons this view has already confirmed per round (round_id → set): a
   // room response built before an acknowledgement must never erase it.
@@ -271,6 +277,8 @@ export async function room(root, id, signal) {
     // across redraws, so one opening can never send two pause POSTs.
     const mine = { number: pausedNumber, accepted: false };
     opening = mine;
+    const intent = {};
+    latestIntent = intent;
     draw();
     try {
       const fresh = await act({ action: 'feedback_pause', number: pausedNumber });
@@ -291,13 +299,12 @@ export async function room(root, id, signal) {
         return;
       }
     } catch (error) {
-      if (signal.aborted) return;
-      // A newer click owns the transition; this completion must not clobber
-      // it. But this being still the latest click — its opening merely
-      // retired with its reveal — the server's refusal is the player's only
-      // hint why the click did nothing, so it is delivered without
-      // touching any tracking state.
-      if (opening !== null && opening !== mine) return;
+      // Locks end with their reveal, but the latest feedback click may
+      // still report why the server refused it. A newer click that already
+      // completed must keep its own outcome: only the latest intent's
+      // refusal is delivered, and the superseded catch neither notifies nor
+      // refreshes.
+      if (signal.aborted || intent !== latestIntent) return;
       opening = null;
       notify(error.message);
       await refresh();
@@ -322,8 +329,7 @@ export async function room(root, id, signal) {
     resuming = mine;
     draw();
     try {
-      const fresh = await act({ action: 'feedback_resume', number: roundNumber });
-      if (fresh === null) return;
+      await act({ action: 'feedback_resume', number: roundNumber });
     } catch (error) {
       // A retired or superseded resume no longer owns any controls; only
       // its own still-attached failure may notify.
@@ -588,6 +594,10 @@ export async function room(root, id, signal) {
           action(
             '[data-round-feedback]',
             () => {
+              // Starting the finished feedback flow replaces the latest
+              // feedback intent, so a retired reveal click's late refusal
+              // can never overwrite this flow's outcome.
+              latestIntent = {};
               st.open = true;
               st.attempt = ++fbAttempts;
               st.selected = new Set();
