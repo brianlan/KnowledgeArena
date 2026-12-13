@@ -58,8 +58,12 @@ def _csv(values):
     return "," + ",".join(values) + "," if values else ""
 
 
-def _study_target(user, d):
-    """Resolve the card plus the one effective review used for evidence."""
+def _study_target(user, d, has_grading):
+    """Resolve the card plus the one effective review used for evidence.
+
+    A historical review only proves card ownership; it is attached to the
+    report via an explicit review_id or when a grading reason needs it.
+    """
     card_id = integer(d.get("card_id"), "card")
     review = None
     if d.get("review_id") not in (None, ""):
@@ -73,7 +77,7 @@ def _study_target(user, d):
     own_review = Review.objects.filter(user=user, card_id=card_id).exists()
     if not card or not (review or own_review or (study and card_id in study.cards)):
         raise Problem("Card not found.", 404)
-    if review is None:
+    if review is None and has_grading:
         review = (
             Review.objects.filter(user=user, card=card)
             .exclude(grade="A")
@@ -197,7 +201,7 @@ def submit(request):
         raise Problem("Audio is only accepted with grading feedback.")
 
     if scene == "study":
-        card, review = _study_target(request.user, d)
+        card, review = _study_target(request.user, d, has_grading)
         if has_grading and (review is None or review.grade == "A"):
             raise Problem("Grading feedback needs a voice-graded review.", 409)
         digest = review.audio_digest if (review and has_grading) else ""

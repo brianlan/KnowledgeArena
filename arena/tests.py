@@ -2316,7 +2316,7 @@ class FeedbackTests(TestCase):
             {"scene": "study", "card_id": self.card.pk, "reasons": []},
             {"scene": "study", "card_id": self.card.pk, "reasons": ["unknown"]},
             {"scene": "study", "card_id": self.card.pk, "reasons": None},
-            {"scene": "study", "card_id": self.card.pk, "reasons": "not-a-reason"},
+            {"scene": "study", "card_id": self.card.pk, "reasons": "trivial_point"},
             {"scene": "study", "card_id": self.card.pk, "reasons": ["trivial_point", None]},
             {"scene": "study", "card_id": self.card.pk, "reasons": ["trivial_point", ""]},
             {"scene": "study", "card_id": self.card.pk, "reasons": ["trivial_point", 3]},
@@ -2326,6 +2326,7 @@ class FeedbackTests(TestCase):
             self.assertEqual(
                 self.feedback(self.ca, body).status_code, 400, body
             )
+        self.assertEqual(Feedback.objects.count(), 0)
         # Audio is rejected on question-only feedback.
         r = self.ca.post(
             "/api/feedback",
@@ -2586,6 +2587,39 @@ class FeedbackTests(TestCase):
             self.assertEqual(fb.audio_path, "")
             self.assertEqual(fb.audio_sha256, "")
             self.assertEqual(list(folder.glob("*")) if folder.exists() else [], [])
+
+
+    def test_question_feedback_on_returning_front_stays_unlinked(self):
+        # A first session leaves a voice review behind on one card.
+        s = post(self.ca, "study/start", self.scope).json()
+        self.speak(s)
+        post(
+            self.ca,
+            "study/act",
+            {"id": s["id"], "position": s["position"], "action": "next"},
+        )
+        post(
+            self.ca,
+            "study/act",
+            {"id": s["id"], "position": 1, "action": "forgot"},
+        )
+        self.assertEqual(Review.objects.count(), 2)
+        # A returning session serves the same cards as due fronts again.
+        Progress.objects.filter(user=self.a).update(
+            due=timezone.now() - timedelta(days=1)
+        )
+        post(self.ca, "study/start", self.scope)
+        card_pk = Study.objects.get(user=self.a).cards[0]
+        r = self.feedback(
+            self.ca,
+            {"scene": "study", "card_id": card_pk, "reasons": ["trivial_point"]},
+        )
+        self.assertEqual(r.status_code, 200)
+        fb = Feedback.objects.get()
+        # Question-only feedback on an unanswered front must not attach the
+        # older voice review as evidence.
+        self.assertIsNone(fb.review)
+        self.assertIsNone(fb.snapshot["review"])
 
     def test_snapshot_is_immutable_after_item_edit(self):
         post(self.ca, "study/start", self.scope)
