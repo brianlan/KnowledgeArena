@@ -1839,46 +1839,19 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.switch(page, "en")
         page.locator("nav [href='#study']").click()
         page.locator("#setup button.accent").click()
-        seen = []
 
-        def drop_reply(route):
-            # Treat the POST as saved server-side (re-inserted below) but lose
-            # its reply, like a network failure after processing.
-            seen.append(json.loads(route.request.post_data or "{}"))
-            route.abort()
+        def save_but_drop_reply(route):
+            route.fetch()  # the real POST saves on the local server
+            route.abort()  # the reply is lost, like a network failure
 
-        def cleanup_routes():
-            try:
-                page.unroute("**/api/feedback", drop_reply)
-            except Exception:
-                pass
-
-        self.addCleanup(cleanup_routes)
-        page.route("**/api/feedback", drop_reply)
+        page.route("**/api/feedback", save_but_drop_reply, times=1)
         # Submit a question reason on the front; its reply never arrives.
         page.locator(".ghost-feedback").click()
         panel = page.locator(".feedback-panel")
         self.expect(panel).to_be_visible()
         panel.locator(".chip").nth(0).click()
         panel.locator("[data-feedback-submit]").click()
-        page.wait_for_timeout(200)
-        self.assertEqual(len(seen), 1)
         self.expect(page.locator("#notice")).to_be_visible()
-        # The server did save it, so the next snapshot knows the reason.
-        writer = ThreadPoolExecutor(max_workers=1)
-
-        def save_report():
-            Feedback.objects.create(
-                user=self.student,
-                item=self.item,
-                scene="study",
-                card=Card.objects.get(item=self.item),
-                reasons=seen[0]["reasons"],
-                snapshot={"scene": "study"},
-            )
-
-        writer.submit(save_report).result()
-        writer.shutdown()
         # Forgot applies the newer snapshot: the chip is Sent and disabled...
         page.locator("#forgot").click()
         self.expect(page.locator("#next")).to_be_visible()
@@ -1890,8 +1863,8 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(page.locator(".feedback-panel")).to_be_visible()
         self.expect(page.locator("[data-feedback-submit]")).to_be_disabled()
         self.expect(page.locator("[data-feedback-submit]")).to_have_text("Submit feedback (0)")
-        # Selecting one fresh reason sends only that reason.
-        page.unroute("**/api/feedback", drop_reply)
+        # Selecting one fresh reason sends only that reason (the one-shot
+        # route is spent, so this POST reaches the server normally).
         page.locator(".feedback-panel .chip:not(.sent)").nth(0).click()
         with page.expect_request("**/api/feedback") as captured:
             page.locator("[data-feedback-submit]").click()
