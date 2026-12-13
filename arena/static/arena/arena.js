@@ -159,6 +159,11 @@ export async function room(root, id, signal) {
   // drawer or the checked chips (reveal uses one slot, finished one per round).
   const fbState = { open: false, selected: new Set(), submitting: false, roundNumber: null };
   const finishedFeedback = new Map();
+  // A pause click whose reply was superseded before it could draw: an
+  // applicable snapshot that confirms the same reveal is still paused opens
+  // the drawer then; any other snapshot (advance, leaving reveal) drops it.
+  let pendingPause = null;
+  let fbAttempts = 0;
   // Reasons this view has already confirmed per round (round_id → set): a
   // room response built before an acknowledgement must never erase it.
   const acknowledged = new Map();
@@ -201,6 +206,17 @@ export async function room(root, id, signal) {
     const mine = acknowledged.get(d.round_id);
     if (mine) d.reported_reasons = mergeReported(d.reported_reasons, mine);
     offset = Date.parse(d.time) - Date.now();
+    if (pendingPause !== null) {
+      const wanted = pendingPause;
+      pendingPause = null;
+      if (
+        !fbState.open &&
+        d.state === 'reveal' &&
+        d.number === wanted &&
+        d.pause?.me_paused
+      )
+        openDrawer(wanted);
+    }
     draw();
   }
   // One guarded apply point: a response may only redraw the room when no
@@ -213,22 +229,28 @@ export async function room(root, id, signal) {
     apply(response);
     return response;
   }
+  function openDrawer(number) {
+    fbState.open = true;
+    fbState.attempt = ++fbAttempts;
+    fbState.roundNumber = number;
+    fbState.selected = new Set();
+    fbState.submitting = false;
+    draw();
+  }
   async function openRevealFeedback() {
     if (fbState.open) return;
     const pausedNumber = d.number;
     try {
       const fresh = await act({ action: 'feedback_pause', number: pausedNumber });
       if (!fresh) {
-        // The pause was accepted but a poll applied first and this reply was
-        // discarded as stale. Honor the accepted click once current state
-        // confirms the same reveal is still paused by this player.
-        if (
-          signal.aborted ||
-          d.state !== 'reveal' ||
-          d.number !== pausedNumber ||
-          !d.pause?.me_paused
-        )
-          return;
+        // The pause was accepted but a newer request started and this reply
+        // was discarded as stale. Keep the accepted click even when the
+        // displayed snapshot cannot confirm the pause yet (a poll may still
+        // be outstanding): apply() opens the drawer once an applicable
+        // snapshot confirms, and drops it on advance or leaving reveal.
+        if (signal.aborted) return;
+        pendingPause = pausedNumber;
+        return;
       }
     } catch (error) {
       if (signal.aborted) return;
@@ -237,11 +259,7 @@ export async function room(root, id, signal) {
       return;
     }
     if (signal.aborted) return;
-    fbState.open = true;
-    fbState.roundNumber = pausedNumber;
-    fbState.selected = new Set();
-    fbState.submitting = false;
-    draw();
+    openDrawer(pausedNumber);
   }
   async function cancelRevealFeedback() {
     const roundNumber = fbState.roundNumber;
@@ -257,6 +275,7 @@ export async function room(root, id, signal) {
     }
   }
   async function submitDuelFeedback(roundId, number, selected, st) {
+    const attempt = st.attempt;
     const reasons = [...selected];
     st.submitting = true;
     try {
@@ -267,7 +286,10 @@ export async function room(root, id, signal) {
         reasons,
         audio: reasons.some((r) => GRADING.has(r)) ? roundAudios.get(number) : null
       });
-      acknowledged.set(roundId, new Set(result.reported_reasons || []));
+      const sent = new Set(result.reported_reasons || []);
+      // Reasons only accumulate per round: an older reply accepted after a
+      // newer one must union into the cache, never replace it.
+      acknowledged.set(roundId, mergeReported(sent, acknowledged.get(roundId)));
       const round = (d.rounds || []).find((r) => r.round_id === roundId);
       if (round) {
         round.reported_reasons = mergeReported(
@@ -280,13 +302,13 @@ export async function room(root, id, signal) {
           d.reported_reasons
         );
       }
-      // The report belongs to this drawer instance only: a later drawer for
-      // another round keeps its own lock, selection and open state, and a
-      // reply for a room we already left stays silent.
-      if (signal.aborted || st.roundNumber !== number) return;
+      // The report belongs to this drawer opening only: a Cancel/reopen of
+      // the same round supersedes the attempt, so an older reply may record
+      // its reasons but must not touch the replacement drawer's lock,
+      // selection, close state or error notice.
+      if (signal.aborted || attempt !== st.attempt) return;
       st.submitting = false;
       // Reconcile the selection with what the server actually recorded.
-      const sent = new Set(result.reported_reasons || []);
       for (const code of [...selected]) if (sent.has(code)) selected.delete(code);
       st.open = false;
       notify('Feedback submitted');
@@ -296,7 +318,7 @@ export async function room(root, id, signal) {
       draw();
       if (d.state !== 'finished') await refresh();
     } catch (error) {
-      if (signal.aborted || st.roundNumber !== number) return;
+      if (signal.aborted || attempt !== st.attempt) return;
       st.submitting = false;
       notify(error.message);
       draw();
@@ -491,6 +513,7 @@ export async function room(root, id, signal) {
             '[data-round-feedback]',
             () => {
               st.open = true;
+              st.attempt = ++fbAttempts;
               st.selected = new Set();
               draw();
             },
