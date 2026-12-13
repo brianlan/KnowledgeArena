@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 import wave
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import timedelta
+from datetime import datetime, timedelta
 import os
 import re
 from pathlib import Path
@@ -3541,12 +3541,83 @@ class ExportFeedbackTests(TestCase):
     def test_invalid_since_and_unknown_reason_raise_command_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = str(Path(tmp) / "bundle")
-            with self.assertRaises(CommandError):
-                call_command("export_feedback", "--output", out, "--since", "2026/01/01")
+            for since in ("2026/01/01", "2026-1-5", ""):
+                with self.assertRaises(CommandError):
+                    call_command("export_feedback", "--output", out, "--since", since)
             with self.assertRaises(CommandError):
                 call_command("export_feedback", "--output", out, "--reason", "too_vague")
             # Validation happens before the output directory is touched.
             self.assertFalse(Path(out).exists())
+
+    def test_since_filters_by_inclusive_local_midnight(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            midnight = timezone.make_aware(
+                datetime.combine(timezone.localdate(), datetime.min.time()),
+                timezone.get_current_timezone(),
+            )
+            # Identical rows may only differ by creation time: the second is
+            # exactly at local midnight, the first one second before it.
+            before = self.fb(created_at=midnight - timedelta(seconds=1))
+            at = self.fb(created_at=midnight)
+            out = Path(tmp) / "bundle"
+            call_command(
+                "export_feedback",
+                "--output",
+                str(out),
+                "--since",
+                timezone.localdate().isoformat(),
+                stdout=io.StringIO(),
+            )
+            rows = [
+                json.loads(line)
+                for line in (out / "feedback.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual([r["id"] for r in rows], [at.pk])
+            self.assertNotIn(before.pk, {r["id"] for r in rows})
+
+    def test_private_fresh_output_and_reuse_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):
+            audio = wav_file().read()
+            folder = Path(tmp) / "feedback_audio"
+            folder.mkdir()
+            (folder / "keep.wav").write_bytes(audio)
+            kept = self.fb(
+                reasons=["correct_marked_wrong"],
+                audio_path="keep.wav",
+                audio_available=True,
+                audio_sha256=hashlib.sha256(audio).hexdigest(),
+            )
+            out = Path(tmp) / "bundle"
+            old_umask = os.umask(0o022)
+            try:
+                call_command("export_feedback", "--output", str(out), stdout=io.StringIO())
+                # Student data must stay owner-only under a normal umask.
+                self.assertEqual(out.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((out / "feedback.jsonl").stat().st_mode & 0o777, 0o600)
+                self.assertEqual((out / "audio").stat().st_mode & 0o777, 0o700)
+                wav = out / "audio" / f"feedback-{kept.pk}-keep.wav"
+                self.assertEqual(wav.stat().st_mode & 0o777, 0o600)
+                first = wav.read_bytes()
+
+                # A reused target is refused without touching the first bundle.
+                with self.assertRaises(CommandError):
+                    call_command(
+                        "export_feedback", "--output", str(out), stdout=io.StringIO()
+                    )
+                self.assertEqual(wav.read_bytes(), first)
+                self.assertEqual(
+                    sorted(p.name for p in out.iterdir()), ["audio", "feedback.jsonl"]
+                )
+
+                # A private, empty directory is accepted.
+                empty = Path(tmp) / "empty"
+                empty.mkdir(mode=0o700)
+                call_command(
+                    "export_feedback", "--output", str(empty), stdout=io.StringIO()
+                )
+                self.assertTrue((empty / "feedback.jsonl").is_file())
+            finally:
+                os.umask(old_umask)
 
     def test_missing_or_traversal_audio_warns_and_export_continues(self):
         with tempfile.TemporaryDirectory() as tmp, override_settings(DATA=Path(tmp)):

@@ -1,6 +1,7 @@
 """Export filtered user feedback as UTF-8 JSONL plus WAV recordings."""
 
 import json
+import os
 import shutil
 from datetime import datetime, time
 from pathlib import Path
@@ -58,17 +59,24 @@ class Command(BaseCommand):
                     f"Unknown reason {reason!r}. Known reasons: {', '.join(REASON_ORDER)}"
                 )
         since = None
-        if opts["since"]:
+        if opts["since"] is not None:
+            raw = opts["since"]
             try:
-                day = datetime.strptime(opts["since"], "%Y-%m-%d").date()
+                day = datetime.strptime(raw, "%Y-%m-%d").date()
             except ValueError:
                 raise CommandError("--since must use the YYYY-MM-DD format.")
+            # strptime also accepts unpadded values such as 2026-1-5; require
+            # the canonical form by round-tripping the parsed date.
+            if day.isoformat() != raw:
+                raise CommandError(
+                    "--since must be a canonical YYYY-MM-DD date (e.g. 2026-12-01)."
+                )
             since = timezone.make_aware(
                 datetime.combine(day, time.min), timezone.get_current_timezone()
             )
 
         qs = apply_feedback_filters(
-            Feedback.objects.select_related("user", "resolved_by").order_by("id"),
+            Feedback.objects.select_related("user").order_by("id"),
             scene=opts["scene"] or "",
             status=opts["status"] or "",
             category=opts["category"] or "",
@@ -78,16 +86,32 @@ class Command(BaseCommand):
             qs = qs.filter(created_at__gte=since)
 
         out = Path(opts["output"])
-        try:
-            out.mkdir(parents=True, exist_ok=True)
-        except (FileExistsError, NotADirectoryError):
-            raise CommandError(f"Cannot create output directory: {out}")
+        if out.exists():
+            # A reused bundle must be a private, empty directory: export never
+            # replaces a previous bundle or mixes into one.
+            if not out.is_dir():
+                raise CommandError(f"Output path exists and is not a directory: {out}")
+            if out.stat().st_mode & 0o077:
+                raise CommandError(
+                    f"Output directory {out} exists but is not private (owner-only); "
+                    "choose a fresh private directory."
+                )
+            if any(out.iterdir()):
+                raise CommandError(
+                    f"Output directory {out} is not empty; choose a fresh directory "
+                    "instead of reusing a previous export."
+                )
+        else:
+            out.mkdir(parents=True, exist_ok=True, mode=0o700)
         audio_dir = out / "audio"
         folder = (Path(settings.DATA) / "feedback_audio").resolve()
 
         total = copied = missing = 0
         reason_counts = {}
-        with open(out / "feedback.jsonl", "w", encoding="utf-8") as f:
+        fd = os.open(
+            out / "feedback.jsonl", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             for fb in qs:
                 total += 1
                 for reason in fb.reasons:
@@ -119,9 +143,11 @@ class Command(BaseCommand):
                         except (OSError, ValueError):
                             source = None
                     if source is not None and source.is_file():
-                        audio_dir.mkdir(exist_ok=True)
-                        dest = audio_dir / f"feedback-{fb.pk}-{fb.audio_path}"
+                        audio_dir.mkdir(exist_ok=True, mode=0o700)
+                        dest = audio_dir / f"feedback-{fb.pk}-{source.name}"
                         shutil.copy2(source, dest)
+                        # Recordings are private; ignore a wider source mode.
+                        dest.chmod(0o600)
                         row["audio_file"] = f"audio/{dest.name}"
                         copied += 1
                     else:
