@@ -954,3 +954,46 @@ button.full {
     width: 100%;
   }
 }
+
+.fb-card {
+  display: grid;
+  gap: 0.7rem;
+}
+.fb-card.resolved {
+  opacity: 0.55;
+}
+.fb-card .tags .status-tag {
+  border-color: #bfe0cd;
+  background: #f2f8f4;
+  color: var(--green);
+}
+.chip.reason {
+  cursor: default;
+}
+.cli-hint {
+  font: 0.78rem/1.5 var(--mono);
+  color: var(--muted);
+}
+.snapshot-box {
+  display: grid;
+  gap: 0.7rem;
+  padding: 0.8rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #f7f9f5;
+}
+.snapshot-box h3 {
+  margin: 0;
+}
+.snapshot-box pre {
+  overflow-x: auto;
+  margin: 0;
+  padding: 0.7rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: white;
+  font: 0.78rem/1.5 var(--mono);
+}
+.snapshot-box audio {
+  width: 100%;
+}

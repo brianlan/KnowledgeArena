@@ -25,5 +25,8 @@ for route, view in {
     "arena/<int:pk>/act": duels.command,
     "arena/<int:pk>/audio": duels.submit_audio,
     "feedback": feedback.submit,
+    "admin/feedback": feedback.admin_list,
+    "admin/feedback/<int:pk>/status": feedback.admin_set_status,
+    "admin/feedback/<int:pk>/audio": feedback.admin_audio,
 }.items():
     urlpatterns.append(path("api/" + route, view))

@@ -1,7 +1,7 @@
 import { api, state, main, esc, go, heading, empty, field, formAction, action, notify } from './core.js';
 import { studySetup, practice } from './study.js';
 import { arena, room } from './arena.js';
-import { library, admin } from './admin.js';
+import { library, admin, feedbackAdmin } from './admin.js';
 
 import {
   render,
@@ -140,6 +140,7 @@ async function route() {
     else if (page === 'library' || (page === 'manage' && state.user.admin))
       await library(root, page === 'manage', id);
     else if (page === 'admin' && state.user.admin) await admin(root);
+    else if (page === 'feedback' && state.user.admin) await feedbackAdmin(root);
     else if (page === 'leaderboard') await board(root);
     else await home(root);
   } catch (e) {

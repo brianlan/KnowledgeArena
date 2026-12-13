@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -63,29 +64,40 @@ class LanguageTests(TestCase):
         base = Path(__file__).parent / "static" / "arena"
         markup = set()
         prose = set()
-        for name in ("feedback.js", "study.js"):
+        for name in ("feedback.js", "study.js", "admin.js", "app.js"):
             source = (base / name).read_text()
             for pattern in (
                 r'data-msg="([^"]+)"',
                 r"data-msg>([^<]+)<",
                 r"label: '([^']+)'",
             ):
-                markup.update(re.findall(pattern, source))
+                markup.update(
+                    key
+                    for key in re.findall(pattern, source)
+                    # Template fragments such as ${esc(...)} are computed at
+                    # render time; attribute entities decode to the real key.
+                    if "${" not in key
+                )
             for pattern in (
                 r"\bmsg\('([^']+)'",
                 r"\btext\('([^']+)'",
                 r"\bnotify\('([^']+)'",
                 r"setMessage\([^,]+,\s*'([^']+)'",
+                r"\bfield\('([^']+)'",
                 r"\? '([^']+)'\s*:\s*'([^']+)'",
             ):
                 for match in re.findall(pattern, source):
                     prose.update(match if isinstance(match, tuple) else [match])
             # Dynamic keys are prose-looking; bare identifiers such as the
-            # 'recording'/'accent' class names never need translations.
+            # 'recording'/'accent' class names never need translations, and
+            # HTML fragments captured from ternaries are not message keys.
             prose = {
                 key
                 for key in prose
-                if re.search(r"\w", key) and (" " in key or not key.isascii())
+                if re.search(r"\w", key)
+                and (" " in key or not key.isascii())
+                and "<" not in key
+                and ">" not in key
             }
         keys = markup | prose
         zh_keys = set()
@@ -95,7 +107,9 @@ class LanguageTests(TestCase):
             re.M,
         ):
             zh_keys.add(quoted or identifier)
-        missing = sorted(keys - zh_keys)
+        missing = sorted(
+            {u for u in (html.unescape(k) for k in keys - zh_keys) if u not in zh_keys}
+        )
         self.assertEqual(missing, [])
 
 
@@ -1919,3 +1933,87 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.assertGreaterEqual(panel.bounding_box()["y"], eyebrow["y"] + eyebrow["height"])
         after = trigger.bounding_box()
         self.assertAlmostEqual(box["x"], after["x"], delta=1)
+
+    def test_admin_feedback_page_filters_audio_toggle_and_student_fallback(self):
+        self.open_browser()
+        page = self.page(self.live_server_url, 1280)
+        self.login(page, self.student)
+        self.switch(page, "en")
+        page.locator("nav [href='#study']").click()
+        page.locator("#setup button.accent").click()
+        # The student submits one question report and one grading report
+        # whose verified WAV recording is retained on the server.
+        page.locator(".ghost-feedback").click()
+        panel = page.locator(".feedback-panel")
+        self.expect(panel).to_be_visible()
+        panel.locator(".chip").nth(0).click()
+        panel.locator("[data-feedback-submit]").click()
+        self.expect(panel).to_have_count(0)
+        page.locator("#speak").click()
+        self.expect(page.locator("#cancel-recording")).to_be_visible()
+        with patch("arena.ai.judge", return_value=["complete"]):
+            page.locator("#speak").click()
+            self.expect(page.locator("#next")).to_be_visible()
+        page.locator(".ghost-feedback").click()
+        panel.locator(".chip").nth(3).click()
+        panel.locator("[data-feedback-submit]").click()
+        self.expect(panel).to_have_count(0)
+        # Students are routed safely away from #feedback and see no link.
+        self.expect(page.locator("nav [href='#feedback']")).to_have_count(0)
+        page.evaluate("location.hash = '#feedback'")
+        self.expect(page.locator(".metrics")).to_be_visible()
+
+        # The admin reaches the new page through the #admin header link.
+        admin_page = self.page(self.live_server_url, 1280)
+        self.login(admin_page, self.admin)
+        self.switch(admin_page, "en")
+        admin_page.locator("nav [href='#admin']").click()
+        admin_page.locator(".page-head a[href='#feedback']").click()
+        self.expect(admin_page.locator("h1")).to_have_text("User feedback")
+        self.expect(admin_page.locator(".cli-hint")).to_contain_text("export_feedback")
+        cards = admin_page.locator(".fb-card")
+        self.expect(cards).to_have_count(2)
+        self.expect(admin_page.locator(".intro .meta")).to_have_text("2 / 2")
+        # Newest first: the grading report with its protected audio player.
+        first = cards.nth(0)
+        audio = first.locator("audio")
+        self.expect(audio).to_have_count(1)
+        src = audio.get_attribute("src")
+        self.assertRegex(src, r"/api/admin/feedback/\d+/audio")
+        self.expect(first.locator(".chip")).to_have_text("Correct but marked wrong")
+        first.locator("details summary").click()
+        self.expect(first.locator("pre")).to_contain_text("Say ___ aloud.")
+        # The stream serves the exact retained WAV to this staff session.
+        resp = admin_page.request.get(self.live_server_url + src)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.headers["content-type"], "audio/wav")
+        self.assertTrue(resp.body().startswith(b"RIFF"))
+        # Reason filter narrows to the grading report only.
+        admin_page.locator(".searchbar select[name=reason]").select_option(
+            "correct_marked_wrong"
+        )
+        admin_page.locator(".searchbar button").click()
+        self.expect(cards).to_have_count(1)
+        # Mark it resolved, then filter by status.
+        admin_page.locator("[data-toggle]").click()
+        self.expect(admin_page.locator(".fb-card.resolved")).to_have_count(1)
+        admin_page.locator(".searchbar select[name=status]").select_option("resolved")
+        admin_page.locator(".searchbar button").click()
+        self.expect(cards).to_have_count(1)
+        self.expect(admin_page.locator(".fb-card.resolved")).to_have_count(1)
+        # Reopening while filtered leaves the clean empty state.
+        admin_page.locator("[data-toggle]").click()
+        self.expect(admin_page.locator(".empty")).to_be_visible()
+        admin_page.locator(".searchbar select[name=status]").select_option("")
+        admin_page.locator(".searchbar button").click()
+        self.expect(cards).to_have_count(2)
+        self.expect(admin_page.locator(".fb-card.resolved")).to_have_count(0)
+        # Every string localizes, including the toggle button.
+        self.switch(admin_page, "zh-CN")
+        self.expect(admin_page.locator("h1")).to_have_text("用户反馈")
+        self.expect(
+            admin_page.locator(".fb-card [data-toggle]").first
+        ).to_have_text("标记为已处理")
+        self.expect(
+            admin_page.locator(".searchbar select[name=status] option:checked")
+        ).to_have_text("全部状态")

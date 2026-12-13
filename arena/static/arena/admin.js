@@ -12,7 +12,10 @@ import {
   blank
 } from './core.js';
 
-import { render, msg, setMessage } from './i18n.js';
+import { render, msg, setMessage, dateLabel } from './i18n.js';
+import { FEEDBACK_REASONS } from './feedback.js';
+
+const REASON_LABELS = Object.fromEntries(FEEDBACK_REASONS.map((r) => [r.code, r.label]));
 
 function options(rows, id) {
   return rows
@@ -31,7 +34,7 @@ export async function library(root, manage = false, initial = '') {
       heading(
         manage ? 'Manage library' : 'Library',
         manage
-          ? '<a class="btn secondary" href="#admin" data-msg>Admin tools</a>'
+          ? '<a class="btn secondary" href="#admin" data-msg>Admin tools</a><a class="btn secondary" href="#feedback" data-msg>User feedback</a>'
           : filter
             ? '<a class="btn accent" href="#study/' +
               Number(filter) +
@@ -113,7 +116,7 @@ export async function admin(root) {
     root,
     heading(
       'Admin tools',
-      '<a href="#manage" class="btn secondary" data-msg>Manage items &amp; jobs</a>'
+      '<a href="#manage" class="btn secondary" data-msg>Manage items &amp; jobs</a><a href="#feedback" class="btn secondary" data-msg>User feedback</a>'
     ) +
       `<div class="columns"><section class="panel"><h2 data-msg>Import learning items</h2>
     <form id="import">${field('Collection', chooser)}${field('Input format', '<select name="format"><option value="knowledge" data-msg>Knowledge · one item per line</option><option value="passage" data-msg>Passage · preserve line breaks</option><option value="csv" data-msg>Mixed items · CSV file</option></select>')}
@@ -206,4 +209,94 @@ export async function admin(root) {
     },
     root
   );
+}
+
+function fbSnapshot(fb) {
+  const s = fb.snapshot;
+  const units =
+    s.review?.units ?? s.round?.submissions?.find((x) => x.user_id === fb.user.id)?.units ?? [];
+  const answers = s.content?.answers
+    ? `<div class="answers"><h3 data-msg>Answers</h3><ol>${s.content.answers
+        .map((a, i) => `<li>${esc(a)} ${units[i] ? `<small>${msg(units[i])}</small>` : ''}</li>`)
+        .join('')}</ol></div>`
+    : '';
+  return (
+    '<div class="snapshot-box">' +
+    (s.content?.prompt ? `<p class="source">${blank(s.content.prompt)}</p>` : '') +
+    answers +
+    (s.item?.text ? `<h3 data-msg>Source text</h3><p class="source">${esc(s.item.text)}</p>` : '') +
+    (fb.audio_available ? `<audio controls preload="none" src="${fb.audio_url}"></audio>` : '') +
+    `<details><summary data-msg>Debug snapshot</summary><pre>${esc(JSON.stringify(s, null, 2))}</pre></details>` +
+    '</div>'
+  );
+}
+
+function fbCard(fb) {
+  const resolved = fb.status === 'resolved';
+  const tags =
+    `<span class="tag" data-msg>${esc(fb.scene === 'study' ? 'Study' : 'Duel')}</span>` +
+    fb.categories
+      .map((c) => `<span class="tag" data-msg>${esc(c === 'question' ? 'Question' : 'Grading')}</span>`)
+      .join('') +
+    `<span class="tag status-tag" data-msg>${esc(resolved ? 'Resolved' : 'Open')}</span>`;
+  const pills = fb.reasons
+    .map((r) => `<span class="chip reason">${msg(REASON_LABELS[r] || r)}</span>`)
+    .join('');
+  return (
+    `<article class="fb-card panel${resolved ? ' resolved' : ''}" data-id="${fb.id}">` +
+    `<div class="row-between"><div class="tags">${tags}</div><button class="outline" data-toggle data-msg>${resolved ? 'Reopen' : 'Mark resolved'}</button></div>` +
+    `<small class="meta">#${fb.id} · ${esc(fb.user.name)} · ${dateLabel(fb.created_at, 'datetime')} · ${esc(fb.scene_ref)}</small>` +
+    `<div class="chips">${pills}</div>` +
+    fbSnapshot(fb) +
+    '</article>'
+  );
+}
+
+export async function feedbackAdmin(root) {
+  let page = 1;
+  const filters = { scene: '', category: '', reason: '', status: '' };
+  const filterBar =
+    '<form class="searchbar panel">' +
+    field('Scene', '<select name="scene"><option value="" data-msg>All scenes</option><option value="study" data-msg>Study</option><option value="duel" data-msg>Duel</option></select>') +
+    field('Category', '<select name="category"><option value="" data-msg>All categories</option><option value="question" data-msg>Question</option><option value="grading" data-msg>Grading</option></select>') +
+    field('Reason', '<select name="reason"><option value="" data-msg>All reasons</option>' + FEEDBACK_REASONS.map((r) => `<option value="${r.code}">${msg(r.label)}</option>`).join('') + '</select>') +
+    field('Status', '<select name="status"><option value="" data-msg>All statuses</option><option value="open" data-msg>Open</option><option value="resolved" data-msg>Resolved</option></select>') +
+    '<button data-msg>Apply filters</button></form>';
+  async function load() {
+    const qs = new URLSearchParams({ page, ...filters });
+    const data = await api('admin/feedback?' + qs);
+    render(
+      root,
+      heading('User feedback', '<a class="btn secondary" href="#admin" data-msg>Admin tools</a>') +
+        `<p class="intro"><span class="meta">${msg('{count} / {total}', { count: data.feedback.length, total: data.total })}</span> <code class="cli-hint">python manage.py export_feedback --output ./feedback-dump</code></p>` +
+        filterBar +
+        '<div class="list">' +
+        (data.feedback.map(fbCard).join('') || empty('No feedback matches these filters.')) +
+        '</div>' +
+        `<div class="actions">${page > 1 ? '<button id="prev" class="outline" data-msg>Previous page</button>' : ''}${page * 25 < data.total ? '<button id="more" class="outline" data-msg>Next page</button>' : ''}</div>`
+    );
+    formAction(
+      '.searchbar',
+      async (e) => {
+        Object.assign(filters, Object.fromEntries(new FormData(e.target)));
+        page = 1;
+        await load();
+      },
+      root
+    );
+    action('#prev', async () => { page--; await load(); }, root);
+    action('#more', async () => { page++; await load(); }, root);
+    root.querySelectorAll('.fb-card').forEach((el) => {
+      action(
+        '[data-toggle]',
+        async () => {
+          const status = el.classList.contains('resolved') ? 'open' : 'resolved';
+          await api(`admin/feedback/${el.dataset.id}/status`, { status });
+          await load();
+        },
+        el
+      );
+    });
+  }
+  await load();
 }
