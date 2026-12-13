@@ -423,10 +423,10 @@ def submit_audio(request, pk):
             raise Problem("The upload does not match the submitted recording.", 409)
         sub.status, sub.expires = "grading", timezone.now() + timedelta(minutes=4)
         sub.save(update_fields=["status", "expires"])
-    units = []
+    units, meta = [], {}
     for attempt in range(2):
         try:
-            units = ai.judge(sub.round.item.kind, sub.round.content, audio)
+            units, meta = ai.judge_with_meta(sub.round.item.kind, sub.round.content, audio)
             break
         except ai.ModelError:
             if attempt == 1:
@@ -434,6 +434,6 @@ def submit_audio(request, pk):
     with transaction.atomic():
         status = grade_submission(sub.round.item.kind, units)
         Submission.objects.filter(pk=sub.pk, status="grading").update(
-            status=status, units=units
+            status=status, units=units, meta=meta
         )
         return room_data(own_room(request.user, pk), request.user)

@@ -1,3 +1,4 @@
+import hashlib
 import random
 import uuid
 from datetime import timedelta
@@ -98,7 +99,7 @@ def grade(units, elapsed):
     return "E" if elapsed <= threshold * 1000 else "D"
 
 
-def record(study, card, letter, units, elapsed):
+def record(study, card, letter, units, elapsed, digest="", meta=None):
     now = timezone.now()
     progress, _ = Progress.objects.get_or_create(
         user=study.user, item=card.item, defaults={"memory": {}, "due": now}
@@ -119,6 +120,8 @@ def record(study, card, letter, units, elapsed):
         units=units,
         elapsed_ms=elapsed,
         at=now,
+        audio_digest=digest,
+        meta=meta or {},
     )
     study.result = {
         **card.content,
@@ -171,13 +174,22 @@ def act(request):
         study.claimed_at = timezone.now()
         study.save(update_fields=["claim", "claimed_at"])
     try:
-        units = ai.judge(card.item.kind, card.content, audio)
+        units, meta = ai.judge_with_meta(card.item.kind, card.content, audio)
     except ai.ModelError:
         Study.objects.filter(pk=study.pk, claim=token).update(claim="")
         raise
+    digest = hashlib.sha256(audio).hexdigest()
     with transaction.atomic():
         study = Study.objects.filter(pk=study.pk, claim=token).first()
         if not study:
             raise Problem("The study session has changed.", 409)
-        record(study, card, grade(units, elapsed), units, elapsed)
+        record(
+            study,
+            card,
+            grade(units, elapsed),
+            units,
+            elapsed,
+            digest=digest,
+            meta=meta,
+        )
         return snapshot(study)

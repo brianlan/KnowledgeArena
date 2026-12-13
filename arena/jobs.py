@@ -44,12 +44,12 @@ def work_one():
             else Card.objects.filter(item_id=job.item_id, active=True).first()
         )
     try:
-        content = ai.generate(
+        content, meta = ai.generate_with_meta(
             source, last.content["prompt"] if last else None, duel=bool(job.round_id)
         )
         error = ""
     except ai.ModelError as exc:
-        content, error = None, str(exc)
+        content, meta, error = None, None, str(exc)
     with transaction.atomic():
         job = Job.objects.filter(pk=job.pk, lease=token, state="running").first()
         if not job:
@@ -68,7 +68,7 @@ def work_one():
         else:
             job.state, job.error = "done", ""
             if job.round_id:
-                Round.objects.filter(pk=job.round_id).update(content=content)
+                Round.objects.filter(pk=job.round_id).update(content=content, meta=meta)
                 duel = job.round.duel
                 if not duel.rounds.filter(content__isnull=True).exists():
                     duel.state = "ready"
@@ -76,6 +76,6 @@ def work_one():
                     duel.save(update_fields=["state", "clock"])
             else:
                 Card.objects.filter(item=job.item, active=True).update(active=False)
-                Card.objects.create(item=job.item, content=content)
+                Card.objects.create(item=job.item, content=content, meta=meta)
         job.save()
     return True
