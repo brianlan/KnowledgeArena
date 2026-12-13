@@ -262,6 +262,10 @@ export async function feedbackAdmin(root) {
   // query; it is only committed (and rendered) once the request succeeds, so
   // a failed load can neither lose filters nor skip a page on retry.
   const committed = { page: 1, scene: '', category: '', reason: '', status: '' };
+  // The latest query the user asked for (including one still in flight): a
+  // background refresh — a status write — re-requests this instead of a
+  // stale snapshot, so it can never discard a submitted filter or page.
+  let latest = { ...committed };
   let loads = 0;
   const filterBar = (q) =>
     '<form class="searchbar panel">' +
@@ -271,6 +275,7 @@ export async function feedbackAdmin(root) {
     field('Status', `<select name="status"><option value="" data-msg>All statuses</option><option value="open"${q.status === 'open' ? ' selected' : ''} data-msg>Open</option><option value="resolved"${q.status === 'resolved' ? ' selected' : ''} data-msg>Resolved</option></select>`) +
     '<button data-msg>Apply filters</button></form>';
   async function load(requested) {
+    latest = { ...requested };
     const mine = ++loads;
     const data = await api('admin/feedback?' + new URLSearchParams(requested));
     if (mine !== loads) return; // a newer request superseded this response
@@ -300,12 +305,11 @@ export async function feedbackAdmin(root) {
         async () => {
           const status = el.classList.contains('resolved') ? 'open' : 'resolved';
           await api(`admin/feedback/${el.dataset.id}/status`, { status });
-          await load({ ...committed });
+          await load({ ...latest });
         },
         el
       );
     });
   }
   await load({ ...committed });
-  await load();
 }

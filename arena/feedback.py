@@ -272,11 +272,21 @@ def submit(request):
 
 def _admin_row(fb):
     duel = fb.scene == "duel"
+    ref = (
+        f"card {fb.card_id}"
+        if not duel
+        else f"duel {fb.duel_id} · round {fb.round.number}"
+    )
+    if not duel and fb.review_id:
+        ref += f" · review {fb.review_id}"
     return {
         "id": fb.pk,
         "created_at": fb.created_at.isoformat(),
         "user": {"id": fb.user_id, "name": nickname(fb.user)},
         "scene": fb.scene,
+        # scene_ref stays on the documented list interface for callers; the
+        # view renders localizable labels from the numeric identifiers.
+        "scene_ref": ref,
         "card_id": None if duel else fb.card_id,
         "review_id": None if duel or not fb.review_id else fb.review_id,
         "duel_id": fb.duel_id if duel else None,

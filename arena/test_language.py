@@ -2,6 +2,7 @@ import html
 import json
 import os
 import re
+import time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -1967,9 +1968,18 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         admin_page = self.page(self.live_server_url, 1280)
         self.login(admin_page, self.admin)
         self.switch(admin_page, "en")
+        # Entry performs exactly one list request (no duplicate startup GET).
+        list_requests = []
+        admin_page.on(
+            "request",
+            lambda r: list_requests.append(r.url)
+            if "/api/admin/feedback" in r.url
+            else None,
+        )
         admin_page.locator("nav [href='#admin']").click()
         admin_page.locator(".page-head a[href='#feedback']").click()
         self.expect(admin_page.locator("h1")).to_have_text("User feedback")
+        self.assertEqual(len(list_requests), 1)
         self.expect(admin_page.locator(".cli-hint")).to_contain_text("export_feedback")
         cards = admin_page.locator(".fb-card")
         self.expect(cards).to_have_count(2)
@@ -2162,3 +2172,87 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.assertLessEqual(
             narrow.evaluate("document.documentElement.scrollWidth"), 391
         )
+
+    def test_admin_status_refresh_keeps_submitted_filter(self):
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+
+        def make_rows():
+            item = Item.objects.create(
+                collection=self.collection,
+                kind="knowledge",
+                title="Overlap",
+                text="Ready overlap",
+            )
+            card = Card.objects.create(item=item, content=self.content)
+            Feedback.objects.create(
+                user=self.student,
+                item=item,
+                scene="study",
+                card=card,
+                categories=["question"],
+                categories_csv=",question,",
+                reasons=["trivial_point"],
+                reasons_csv=",trivial_point,",
+                snapshot={"scene": "study", "item": {"text": "Ready overlap"}},
+                status="open",
+            )
+            Feedback.objects.create(
+                user=self.student,
+                item=item,
+                scene="study",
+                card=card,
+                categories=["grading"],
+                categories_csv=",grading,",
+                reasons=["correct_marked_wrong"],
+                reasons_csv=",correct_marked_wrong,",
+                snapshot={"scene": "study", "item": {"text": "Ready overlap"}},
+                status="open",
+            )
+
+        writer.submit(make_rows).result()
+        self.open_browser()
+        admin_page = self.page(self.live_server_url, 1280)
+        self.login(admin_page, self.admin)
+        self.switch(admin_page, "en")
+        admin_page.locator("nav [href='#admin']").click()
+        admin_page.locator(".page-head a[href='#feedback']").click()
+        self.expect(admin_page.locator("h1")).to_have_text("User feedback")
+        self.expect(admin_page.locator(".fb-card")).to_have_count(2)
+        from . import feedback as feedback_mod
+
+        real_nickname = feedback_mod.nickname
+
+        def slow_resolved_by(user):
+            # Only the status response names the admin (resolved_by), so the
+            # reply is delayed while everything else stays fast.
+            if user.pk == self.admin.pk:
+                time.sleep(1.5)
+            return real_nickname(user)
+
+        with patch("arena.feedback.nickname", slow_resolved_by):
+            admin_page.locator("[data-toggle]").first.click()
+            # While the status reply is in flight, apply the Grading filter.
+            admin_page.locator(".searchbar select[name=category]").select_option(
+                "grading"
+            )
+            with admin_page.expect_response(
+                lambda r: "category=grading" in r.url and r.request.method == "GET"
+            ):
+                admin_page.locator(".searchbar button").click()
+            self.assertEqual(
+                admin_page.locator(".searchbar select[name=category]").input_value(),
+                "grading",
+            )
+            self.expect(admin_page.locator(".intro .meta")).to_have_text("1 / 1")
+        # The delayed status reply must refresh the latest user query (the
+        # grading filter), never the older unfiltered one.
+        self.expect(admin_page.locator(".intro .meta")).to_have_text(
+            "1 / 1", timeout=6000
+        )
+        self.assertEqual(
+            admin_page.locator(".searchbar select[name=category]").input_value(),
+            "grading",
+        )
+        self.expect(admin_page.locator(".fb-card")).to_have_count(1)
+        self.expect(admin_page.locator(".fb-card.resolved")).to_have_count(1)
