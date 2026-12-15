@@ -984,12 +984,11 @@ button.full {
   border-radius: 9px;
   background: #f4f6f2;
   color: var(--muted);
-  font-size: 0.9rem;
+  font-size: 16px;
+  font-weight: 400;
 }
 .timer-bar #clock {
   margin-left: auto;
-  font-weight: 600;
-  color: var(--ink);
   white-space: nowrap;
 }
 .timer-bar.paused {
@@ -1000,6 +999,7 @@ button.full {
 .timer-bar.paused #clock,
 .timer-bar.resuming #clock {
   color: inherit;
+  font-weight: 600;
 }
 .timer-bar.resuming {
   background: #ebf5ef;

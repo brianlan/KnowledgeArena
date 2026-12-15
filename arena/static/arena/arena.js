@@ -421,6 +421,12 @@ export async function room(root, id, signal) {
   function revealNote() {
     return partialNote(d.status, d.opponent_status, d.point);
   }
+  function generationHint() {
+    const required = d.required ?? Math.min(2, d.size);
+    if (d.size === 1) return msg('Both players can get ready once the question is generated.');
+    if (d.size === 2) return msg('Both players can get ready once both questions are generated.');
+    return msg('Ready after {count} questions; the rest generate during play.', { count: required });
+  }
   async function refresh() {
     if (reading || signal.aborted) return;
     reading = true;
@@ -457,6 +463,8 @@ export async function room(root, id, signal) {
       d.ready_b,
       d.outcome,
       d.generated,
+      d.pending,
+      d.waiting_for_question,
       pending,
       recorder.recording,
       starting,
@@ -489,9 +497,9 @@ export async function room(root, id, signal) {
       body = `<h2>${msg(d.b.id === state.user.id ? 'Duel invitation' : 'Invitation sent')}</h2><p>${esc(d.collections.join(' · '))} · ${msg('Questions: {count}', { count: d.size })}</p><div class="actions">${d.b.id === state.user.id ? btn('accept', 'Accept invitation') : ''}${btn('cancel', d.a.id === state.user.id ? 'Cancel invitation' : 'Decline', 'outline')}</div>`;
     else if (d.state === 'generating') {
       const percent = Math.round((d.generated / d.size) * 100);
-      body = `<div class="stack"><h2 data-msg>Preparing the match</h2><div class="row-between" role="status"><p id="generation-status">${msg('{count} of {total} fresh questions ready.', { count: d.generated, total: d.size })}</p><strong>${percent}%</strong></div><div class="progress-track" role="progressbar" aria-labelledby="generation-status" aria-valuemin="0" aria-valuemax="${d.size}" aria-valuenow="${d.generated}"><i style="width:${percent}%"></i></div><p class="muted" data-msg>Both players can get ready when all questions are complete.</p></div>`;
+      body = `<div class="stack"><h2 data-msg>Preparing the match</h2><div class="row-between" role="status"><p id="generation-status">${msg('{count} of {total} fresh questions ready.', { count: d.generated, total: d.size })}</p><strong>${percent}%</strong></div><div class="progress-track" role="progressbar" aria-labelledby="generation-status" aria-valuemin="0" aria-valuemax="${d.size}" aria-valuenow="${d.generated}"><i style="width:${percent}%"></i></div><p class="muted">${generationHint()}</p></div>`;
     } else if (d.state === 'ready')
-      body = `<h2 data-msg>Ready check</h2><p>${esc(d.a.name)} · ${msg(d.ready_a ? 'Ready' : 'Waiting')}<br>${esc(d.b.name)} · ${msg(d.ready_b ? 'Ready' : 'Waiting')}</p><div class="actions">${myReady ? msg('Waiting for your opponent…') : btn('ready', 'Enable mic & ready up')}</div>`;
+      body = `<h2 data-msg>Ready check</h2><p>${esc(d.a.name)} · ${msg(d.ready_a ? 'Ready' : 'Waiting')}<br>${esc(d.b.name)} · ${msg(d.ready_b ? 'Ready' : 'Waiting')}</p><div class="actions">${myReady ? msg('Waiting for your opponent…') : btn('ready', 'Enable mic & ready up')}</div>${d.pending ? `<p class="muted">${msg('{count} of {total} fresh questions ready.', { count: d.generated, total: d.size })}</p>` : ''}`;
     else if (d.state === 'playing' && !d.prompt)
       body = '<h2 data-msg>Get ready</h2><p class="timer" id="clock"></p>';
     else if (d.state === 'playing')
@@ -561,10 +569,19 @@ export async function room(root, id, signal) {
           '</details>'
         );
       });
-      body = `<p class="eyebrow" data-msg>Final score</p><h2>${d.winner === null ? msg('Match tied') : d.winner === state.user.id ? msg('You won a medal!') : msg('{name} wins', { name: d.winner === d.a.id ? d.a.name : d.b.name })}</h2><div class="actions"><a class="btn accent" href="#arena" data-msg>Back to arena</a><a class="btn secondary" href="#leaderboard" data-msg>Leaderboard</a></div><div class="round-list">${rounds.join('')}</div>`;
+      const shortened =
+        d.played < d.requested
+          ? `<p class="muted">${msg('Planned {requested} questions; {failed} failed to generate, so the match settled on the {played} played.', { requested: d.requested, failed: d.failed, played: d.played })}</p>`
+          : '';
+      body = `<p class="eyebrow" data-msg>Final score</p><h2>${d.winner === null ? msg('Match tied') : d.winner === state.user.id ? msg('You won a medal!') : msg('{name} wins', { name: d.winner === d.a.id ? d.a.name : d.b.name })}</h2>${shortened}<div class="actions"><a class="btn accent" href="#arena" data-msg>Back to arena</a><a class="btn secondary" href="#leaderboard" data-msg>Leaderboard</a></div><div class="round-list">${rounds.join('')}</div>`;
     }
-    else
-      body = `<h2 data-msg>Match closed</h2><p>${msg(d.message)}</p><div class="actions"><a class="btn secondary" href="#arena" data-msg>Back to arena</a></div>`;
+    else {
+      const threshold =
+        d.message === 'Question generation failed. Start a new match to try again.'
+          ? `<p class="muted">${msg('A match needs {count} generated questions before it can start.', { count: d.required })}</p>`
+          : '';
+      body = `<h2 data-msg>Match closed</h2><p>${msg(d.message)}</p>${threshold}<div class="actions"><a class="btn secondary" href="#arena" data-msg>Back to arena</a></div>`;
+    }
     render(
       root,
       heading('Match room', '<a class="btn outline" href="#arena" data-msg>Arena lobby</a>') +
@@ -721,7 +738,8 @@ export async function room(root, id, signal) {
         const note = root.querySelector('#timer-note');
         if (p.me_paused || p.opponent_paused) {
           bar.classList.add('paused');
-          bar.classList.remove('resuming');
+          bar.classList.remove('resuming', 'waiting');
+          if (status) status.classList.remove('badge');
           setMessage(status, '⏸ Paused');
           setMessage(
             note,
@@ -733,13 +751,30 @@ export async function room(root, id, signal) {
           );
           const left = p.cap_at ? remainingMs(p.cap_at) : 0;
           if (el) setMessage(el, 'Feedback pause ends in {n}s', { n: Math.ceil(left / 1000) });
+        } else if (p.resuming) {
+          bar.classList.remove('paused', 'waiting');
+          if (status) status.classList.remove('badge');
+          bar.classList.add('resuming');
+          setMessage(status, '');
+          setMessage(note, '');
+          if (el) setMessage(el, 'Resuming in {n}s', { n: Math.ceil(remaining / 1000) });
+        } else if (d.waiting_for_question) {
+          bar.classList.remove('paused', 'resuming');
+          bar.classList.add('waiting');
+          if (status) status.classList.add('badge');
+          setMessage(status, 'Generating the next question…');
+          setMessage(
+            note,
+            'Continues automatically when the question is ready; the answer window is still 30 seconds.'
+          );
+          if (el) setMessage(el, '');
         } else {
-          bar.classList.remove('paused');
-          bar.classList.toggle('resuming', Boolean(p.resuming));
+          bar.classList.remove('paused', 'waiting', 'resuming');
+          if (status) status.classList.remove('badge');
           setMessage(status, '');
           setMessage(note, '');
           if (el)
-            setMessage(el, p.resuming ? 'Resuming in {n}s' : 'Next question in {n}s', {
+            setMessage(el, d.last_round ? 'Settling in {n}s' : 'Continuing in {n}s', {
               n: Math.ceil(remaining / 1000)
             });
         }
