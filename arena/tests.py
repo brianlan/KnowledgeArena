@@ -3,6 +3,8 @@ import io
 import json
 import sqlite3
 import tempfile
+import threading
+import time
 import wave
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
@@ -15,7 +17,8 @@ from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.test import Client, SimpleTestCase, TestCase, override_settings
+from django.db import OperationalError, connections
+from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
 from . import ai, jobs
@@ -4547,3 +4550,265 @@ class ExportFeedbackTests(TestCase):
             self.assertEqual(stderr.getvalue().count("Warning"), 2)
             self.assertIn("Audio files copied: 1", stdout.getvalue())
             self.assertIn("missing on disk", stdout.getvalue())
+
+
+class ArenaConcurrencyTests(TransactionTestCase):
+    """Real competing connections at the publication/advance seam (issue #31).
+
+    The stale-instance checks in ArenaTests cover sequential interleavings on
+    one connection. This class races actual `jobs.work_one()` publication
+    against two room requests and worker maintenance over committed
+    transactions on a dedicated file-backed SQLite database with the
+    production IMMEDIATE transaction setting, so a poll can never observe a
+    published question that was not advanced atomically with it.
+    """
+
+    def setUp(self):
+        self.a, self.b = [
+            User.objects.create_user(n, first_name=n) for n in ("Alice", "Bea")
+        ]
+        self.collection = Collection.objects.create(name="Science", tags=["Chemistry"])
+        self.items = []
+        for n in range(5):
+            item = Item.objects.create(
+                collection=self.collection, kind="knowledge", text=f"Item {n}"
+            )
+            Card.objects.create(item=item, content=CONTENT)
+            self.items.append(item)
+        self.clients = []
+        for user in (self.a, self.b):
+            client = Client()
+            client.force_login(user)
+            self.clients.append(client)
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        connection = connections["default"]
+        cls._original_name = connection.settings_dict["NAME"]
+        cls._tmp_dir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._tmp_dir.cleanup)
+        connection.settings_dict["NAME"] = str(Path(cls._tmp_dir.name) / "race.sqlite3")
+        connection.close()
+        try:
+            call_command("migrate", verbosity=0, interactive=False)
+        except Exception:
+            connection.settings_dict["NAME"] = cls._original_name
+            connection.close()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        connection = connections["default"]
+        connection.close()
+        connection.settings_dict["NAME"] = cls._original_name
+        # Leave the shared test database clean for the classes that follow.
+        call_command("flush", verbosity=0, interactive=False, database="default")
+        super().tearDownClass()
+
+    def parse(self, value):
+        return timezone.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    def build_room(self, *, pre_observed_wait, terminal, t_pub):
+        duel = Duel.objects.create(
+            a=self.a,
+            b=self.b,
+            scope=[self.collection.pk],
+            size=5,
+            mode="invite",
+            state="reveal",
+            number=1,
+            clock=t_pub - timedelta(seconds=20),
+            waiting=pre_observed_wait,
+        )
+        rounds = []
+        for number, item in enumerate(self.items, 1):
+            turn = Round.objects.create(duel=duel, number=number, item=item)
+            Job.objects.create(item=item, round=turn, revision=item.revision)
+            rounds.append(turn)
+        # Round 1 is already played and revealed; its reveal expired 20s ago
+        # and the round 2 question is not published yet.
+        Round.objects.filter(pk=rounds[0].pk).update(content=CONTENT, outcome="no_point")
+        Job.objects.filter(round=rounds[0]).update(state="done", attempts=1)
+        if terminal:
+            # Every remaining question is terminal: this job's final failure
+            # settles the room on the rounds actually played.
+            Job.objects.filter(round__duel=duel, round__number__gt=2).update(
+                state="failed", attempts=3
+            )
+            Job.objects.filter(round__duel=duel, round__number=2).update(attempts=2)
+        else:
+            # Only the racing job is due; the rest stay scheduled for later.
+            Job.objects.filter(round__duel=duel, round__number__gt=2).update(
+                available=t_pub + timedelta(hours=1)
+            )
+        Job.objects.filter(round__duel=duel, round__number=2).update(
+            available=t_pub - timedelta(seconds=1)
+        )
+        return duel, rounds
+
+    def race(self, *, pre_observed_wait, publish_success):
+        # One fixed mocked clock for every connection makes the outcome
+        # deterministic: whatever thread performs the advance, the resumed
+        # window must start at this availability instant.
+        t_pub = timezone.now().replace(microsecond=0)
+        duel, rounds = self.build_room(
+            pre_observed_wait=pre_observed_wait,
+            terminal=not publish_success,
+            t_pub=t_pub,
+        )
+        start = threading.Barrier(5, timeout=30)
+        results = {}
+        errors = []
+
+        def work(index):
+            try:
+                start.wait()
+                results[f"worker{index}"] = jobs.work_one()
+            except Exception as exc:
+                errors.append(("worker", index, repr(exc)))
+            finally:
+                connections.close_all()
+
+        def poll(index, client):
+            try:
+                start.wait()
+                for _ in range(100):
+                    try:
+                        results[f"poll{index}"] = client.get(f"/api/arena/{duel.pk}")
+                        break
+                    except OperationalError:
+                        time.sleep(0.01)
+                else:
+                    raise OperationalError("room request kept hitting locks")
+            except Exception as exc:
+                errors.append(("poll", index, repr(exc)))
+            finally:
+                connections.close_all()
+
+        def maintain():
+            try:
+                start.wait()
+                for _ in range(100):
+                    try:
+                        maintain_rooms()
+                        break
+                    except OperationalError:
+                        time.sleep(0.01)
+                else:
+                    raise OperationalError("maintenance kept hitting locks")
+            except Exception as exc:
+                errors.append(("maintain", repr(exc)))
+            finally:
+                connections.close_all()
+
+        threads = [
+            threading.Thread(target=work, args=(0,)),
+            threading.Thread(target=work, args=(1,)),
+            threading.Thread(target=poll, args=(0, self.clients[0])),
+            threading.Thread(target=poll, args=(1, self.clients[1])),
+            threading.Thread(target=maintain),
+        ]
+        # One shared mock for both workers: two threads patching the same
+        # target concurrently would leak one mock into later tests.
+        with patch("django.utils.timezone.now", side_effect=lambda: t_pub), patch(
+            "arena.ai.generate",
+            **(
+                {"return_value": dict(CONTENT)}
+                if publish_success
+                else {"side_effect": ai.ModelError("temporary")}
+            ),
+        ):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(errors, [])
+        return duel, rounds, results, t_pub
+
+    def assert_shared_rounds(self, duel, rounds):
+        self.assertEqual(
+            list(duel.rounds.order_by("number").values_list("number", flat=True)),
+            [1, 2, 3, 4, 5],
+        )
+        pks = list(duel.rounds.order_by("number").values_list("pk", flat=True))
+        self.assertEqual(len(set(pks)), 5)
+        played = list(duel.rounds.exclude(outcome="").order_by("number"))
+        self.assertEqual([r.number for r in played], [1])
+
+    def test_publication_races_with_polls_and_maintenance(self):
+        # Eight bounded real-connection races: three without a pre-observed
+        # wait and three with the generation wait already observed, plus two
+        # settlement races in the next test.
+        for pre_observed_wait in (False, True):
+            for _ in range(3):
+                duel, rounds, results, t_pub = self.race(
+                    pre_observed_wait=pre_observed_wait, publish_success=True
+                )
+                duel.refresh_from_db()
+                job2 = Job.objects.get(round=rounds[1])
+                # Exactly one worker claimed and published the single due job.
+                self.assertEqual(
+                    sorted(results[key] for key in ("worker0", "worker1")),
+                    [False, True],
+                )
+                self.assertEqual((job2.state, job2.attempts), ("done", 1))
+                self.assertEqual(Round.objects.get(pk=rounds[1].pk).content, CONTENT)
+                # One advance: the question starts at actual availability with
+                # a full 30-second window, never from the expired reveal clock.
+                self.assertEqual((duel.state, duel.number), ("playing", 2))
+                self.assertFalse(duel.waiting)
+                self.assertEqual(duel.clock, t_pub)
+                self.assertEqual(duel.message, "")
+                self.assertIsNone(duel.winner_id)
+                self.assert_shared_rounds(duel, rounds)
+                # Both room requests agree on the shared stable deadline and
+                # observe one round advance with no early disclosure.
+                for key in ("poll0", "poll1"):
+                    response = results[key]
+                    self.assertEqual(response.status_code, 200)
+                    data = response.json()
+                    if data["state"] == "playing":
+                        self.assertEqual(data["number"], 2)
+                        self.assertFalse(data["waiting_for_question"])
+                        self.assertEqual(
+                            self.parse(data["deadline"]),
+                            t_pub + timedelta(seconds=30),
+                        )
+                        self.assertEqual(data["prompt"], CONTENT["prompt"])
+                    else:
+                        self.assertEqual(data["state"], "reveal")
+                        self.assertTrue(data["waiting_for_question"])
+
+    def test_terminal_failure_settlement_race(self):
+        for pre_observed_wait in (False, True):
+            duel, rounds, results, t_pub = self.race(
+                pre_observed_wait=pre_observed_wait, publish_success=False
+            )
+            duel.refresh_from_db()
+            job2 = Job.objects.get(round=rounds[1])
+            self.assertEqual(
+                sorted(results[key] for key in ("worker0", "worker1")),
+                [False, True],
+            )
+            self.assertEqual((job2.state, job2.attempts), ("failed", 3))
+            # A single settlement on the played rounds: finished with no
+            # phantom round, no medal, and stable settlement counts.
+            self.assertEqual(duel.state, "finished")
+            self.assertIsNone(duel.winner_id)
+            self.assertEqual(duel.message, "")
+            self.assert_shared_rounds(duel, rounds)
+            for key in ("poll0", "poll1"):
+                response = results[key]
+                self.assertEqual(response.status_code, 200)
+                data = response.json()
+                if data["state"] == "finished":
+                    self.assertEqual(
+                        (data["requested"], data["played"], data["failed"]),
+                        (5, 1, 4),
+                    )
+                    self.assertEqual([r["number"] for r in data["rounds"]], [1])
+                    self.assertIsNone(data["winner"])
+                else:
+                    self.assertEqual(data["state"], "reveal")
+                    self.assertTrue(data["waiting_for_question"])

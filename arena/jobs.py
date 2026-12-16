@@ -22,51 +22,43 @@ def live(job):
 
 def work_one():
     now = timezone.now()
-    candidates = list(
-        Job.objects.filter(
-            state__in=["queued", "running"], available__lte=now
+    with transaction.atomic():
+        job = (
+            Job.objects.select_related("round__duel", "item")
+            .filter(state__in=["queued", "running"], available__lte=now)
+            .order_by("available", "id")
+            .first()
         )
-        .order_by("available", "id")
-        .values_list("pk", flat=True)
-    )
-    if not candidates:
-        return False
-    for pk in candidates:
-        with transaction.atomic():
-            job = Job.objects.select_related("round__duel", "item").filter(pk=pk).first()
-            if not job or job.state not in ("queued", "running") or job.available > now:
-                continue
-            if not live(job):
-                job.state = "obsolete"
-                job.save(update_fields=["state"])
-                return True
-            token = uuid.uuid4().hex
-            claimed = Job.objects.filter(
-                pk=job.pk,
-                state=job.state,
-                lease=job.lease,
-                attempts=job.attempts,
-            ).update(
-                state="running",
-                lease=token,
-                attempts=job.attempts + 1,
-                available=now + timedelta(minutes=3),
-            )
-            if not claimed:
-                # Another worker claimed this job first; try the next one.
-                continue
-            job.lease = token
-            job.attempts += 1
-            job.state = "running"
-            source = job.source or material(job.item)
-            last = (
-                None
-                if job.round_id
-                else Card.objects.filter(item_id=job.item_id, active=True).first()
-            )
-            break
-    else:
-        return False
+        if not job:
+            return False
+        if not live(job):
+            job.state = "obsolete"
+            job.save(update_fields=["state"])
+            return True
+        token = uuid.uuid4().hex
+        claimed = Job.objects.filter(
+            pk=job.pk,
+            state=job.state,
+            lease=job.lease,
+            attempts=job.attempts,
+        ).update(
+            state="running",
+            lease=token,
+            attempts=job.attempts + 1,
+            available=now + timedelta(minutes=3),
+        )
+        if not claimed:
+            # Another worker claimed this job first; retry on the next pass.
+            return False
+        job.lease = token
+        job.attempts += 1
+        job.state = "running"
+        source = job.source or material(job.item)
+        last = (
+            None
+            if job.round_id
+            else Card.objects.filter(item_id=job.item_id, active=True).first()
+        )
     try:
         content, meta = ai.generate_with_meta(
             source, last.content["prompt"] if last else None, duel=bool(job.round_id)

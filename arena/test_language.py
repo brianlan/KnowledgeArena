@@ -2774,6 +2774,12 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(second.locator("#timer-note")).to_have_text(
             "Opponent is submitting feedback"
         )
+        # Feedback-specific states keep their original 0.9rem typography;
+        # only the ordinary reveal footer moved to 16px.
+        self.assertEqual(
+            first.locator(".timer-bar").evaluate("el => getComputedStyle(el).fontSize"),
+            "14.4px",
+        )
         self.assertGreater(shared_seconds(second), 50)
         # Bea pauses too: both banners show the shared state and both
         # countdowns track the same server clock.
@@ -2992,6 +2998,16 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(second.locator("#timer-status")).to_have_text(
             "Generating the next question…"
         )
+        # The localized waiting badge wraps inside the timer-bar border at
+        # 320px instead of overflowing it.
+        overflow = first.locator(".timer-bar").evaluate(
+            """el => {
+              const b = el.getBoundingClientRect();
+              const s = el.querySelector('#timer-status').getBoundingClientRect();
+              return s.right - b.right;
+            }"""
+        )
+        self.assertLessEqual(overflow, 0.5)
         self.assertLessEqual(first.evaluate("document.documentElement.scrollWidth"), 320)
         first.locator(".ghost-feedback").click()
         self.expect(first.locator(".feedback-panel")).to_be_visible()
