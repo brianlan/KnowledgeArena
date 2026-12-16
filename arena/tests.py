@@ -17,7 +17,7 @@ from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import OperationalError, connections
+from django.db import OperationalError, connections, transaction
 from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
@@ -4552,6 +4552,65 @@ class ExportFeedbackTests(TestCase):
             self.assertIn("missing on disk", stdout.getvalue())
 
 
+class _GatedBlock:
+    """Context manager wrapper that parks the worker after commit."""
+
+    def __init__(self, inner, gate, park):
+        self._inner = inner
+        self._gate = gate
+        self._park = park
+
+    def __enter__(self):
+        return self._inner.__enter__()
+
+    def __exit__(self, *exc):
+        result = self._inner.__exit__(*exc)
+        self._gate.depth -= 1
+        if self._park:
+            # The worker's publication transaction has committed and released
+            # the write lock; it holds no transaction here.
+            self._gate.parked.set()
+            if not self._gate.release.wait(timeout=30):
+                raise RuntimeError("publication handoff release timed out")
+        return result
+
+
+class _PublicationGate:
+    """Test-only proxy for ``arena.jobs.transaction`` (review B1 handoff).
+
+    For the worker thread only, it wraps ``atomic()`` so the worker parks
+    right after its second transaction — the publication write — commits and
+    releases the write lock, letting room requests and maintenance run against
+    the committed state before the worker resumes. If publication and
+    advancement are ever split into separate transactions, the polls
+    deterministically land in the gap instead of racing scheduler luck. Every
+    other thread and module keeps the real ``transaction`` module untouched,
+    and no production hook is added.
+    """
+
+    def __init__(self, real):
+        self._real = real
+        self._holder = {}
+        self.parked = threading.Event()
+        self.release = threading.Event()
+        self.depth = 0
+        self.outer = 0
+
+    def atomic(self, *args, **kwargs):
+        if threading.get_ident() != self._holder.get("id"):
+            return self._real.atomic(*args, **kwargs)
+        park = False
+        if self.depth == 0:
+            self.outer += 1
+            park = self.outer == 2
+        self.depth += 1
+        inner = self._real.atomic(*args, **kwargs)
+        return _GatedBlock(inner, self, park)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
 class ArenaConcurrencyTests(TransactionTestCase):
     """Real competing connections at the publication/advance seam (issue #31).
 
@@ -4812,3 +4871,72 @@ class ArenaConcurrencyTests(TransactionTestCase):
                 else:
                     self.assertEqual(data["state"], "reveal")
                     self.assertTrue(data["waiting_for_question"])
+
+    def test_publication_handoff_runs_polls_after_commit(self):
+        # Deterministic publication handoff (review B1): launch-only barrier
+        # races depend on scheduling, so polls and maintenance can finish
+        # before the worker publishes and hide a split publication/advance
+        # regression. Here a test-only wrapper parks the worker immediately
+        # after its publication transaction commits and releases the write
+        # lock; both room requests and maintenance then run against the
+        # committed state before the worker resumes. With publication and
+        # advancement split into separate transactions, the polls land in the
+        # gap and anchor the window at the expired reveal clock, failing the
+        # unconditional deadline assertions below.
+        t_pub = timezone.now().replace(microsecond=0)
+        duel, rounds = self.build_room(
+            pre_observed_wait=False, terminal=False, t_pub=t_pub
+        )
+        gate = _PublicationGate(transaction)
+        errors = []
+
+        def work():
+            gate._holder["id"] = threading.get_ident()
+            try:
+                gate.result = jobs.work_one()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(("worker", repr(exc)))
+            finally:
+                connections.close_all()
+
+        worker = threading.Thread(target=work)
+        with patch("django.utils.timezone.now", side_effect=lambda: t_pub), patch(
+            "arena.jobs.transaction", gate
+        ), patch("arena.ai.generate", return_value=dict(CONTENT)):
+            worker.start()
+            self.assertTrue(gate.parked.wait(timeout=30))
+            # The worker is parked outside its committed publication
+            # transaction; run both room requests and maintenance now.
+            response_a = self.clients[0].get(f"/api/arena/{duel.pk}")
+            response_b = self.clients[1].get(f"/api/arena/{duel.pk}")
+            maintain_rooms()
+            gate.release.set()
+            worker.join(timeout=30)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertIs(getattr(gate, "result", None), True)
+        duel.refresh_from_db()
+        job2 = Job.objects.get(round=rounds[1])
+        self.assertEqual((job2.state, job2.attempts), ("done", 1))
+        self.assertEqual(Round.objects.get(pk=rounds[1].pk).content, CONTENT)
+        # The question started at actual availability with a full 30-second
+        # window, never from the 20-second-expired reveal clock.
+        self.assertEqual((duel.state, duel.number), ("playing", 2))
+        self.assertFalse(duel.waiting)
+        self.assertEqual(duel.clock, t_pub)
+        self.assertEqual(duel.message, "")
+        self.assertIsNone(duel.winner_id)
+        self.assert_shared_rounds(duel, rounds)
+        # Both room requests unconditionally observe the same round with the
+        # same full shared deadline and no early disclosure.
+        for response in (response_a, response_b):
+            self.assertEqual(response.status_code, 200)
+            data = response.json()
+            self.assertEqual(data["state"], "playing")
+            self.assertEqual(data["number"], 2)
+            self.assertFalse(data["waiting_for_question"])
+            self.assertEqual(
+                self.parse(data["deadline"]),
+                t_pub + timedelta(seconds=30),
+            )
+            self.assertEqual(data["prompt"], CONTENT["prompt"])
