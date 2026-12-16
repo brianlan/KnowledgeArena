@@ -3,6 +3,8 @@ import io
 import json
 import sqlite3
 import tempfile
+import threading
+import time
 import wave
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
@@ -15,7 +17,8 @@ from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.test import Client, SimpleTestCase, TestCase, override_settings
+from django.db import OperationalError, connections, transaction
+from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
 from . import ai, jobs
@@ -1196,38 +1199,896 @@ class ArenaTests(TestCase):
         self.assertFalse(Ticket.objects.exists())
         self.assertEqual(duel.rounds.count(), 1)
 
-    @patch("arena.ai.generate", return_value=CONTENT)
-    def test_multi_round_match_waits_for_all_questions(self, generate):
-        for n in range(4):
+    def extra_items(self, count):
+        for n in range(count):
             item = Item.objects.create(
                 collection=self.collection, kind="knowledge", text=f"Extra item {n}"
             )
             Card.objects.create(item=item, content=CONTENT)
+
+    def invite_duel(self, size):
         pk = post(
             self.ca,
             "arena/enter",
-            {**self.scope, "mode": "invite", "player": self.b.pk, "size": 5},
+            {**self.scope, "mode": "invite", "player": self.b.pk, "size": size},
         ).json()["room"]
         post(self.cb, f"arena/{pk}/act", {"action": "accept"})
-        for generated in range(5):
+        return pk
+
+    def generated_content(self, source, previous=None, duel=False):
+        return {
+            "prompt": f"Prompt [{source['text']}] ___",
+            "answers": ["answer"],
+            "explanation": f"Explanation [{source['text']}].",
+        }
+
+    def run_job(self, job_id, error=None):
+        """Run the worker on exactly one job, regardless of scheduling order."""
+        now = timezone.now()
+        Job.objects.exclude(pk=job_id).filter(available__lte=now).update(
+            available=now + timedelta(hours=1)
+        )
+        Job.objects.filter(pk=job_id).update(
+            available=now - timedelta(seconds=1)
+        )
+        if error:
+            with patch("arena.ai.generate", side_effect=ai.ModelError(error)):
+                return jobs.work_one()
+        with patch("arena.ai.generate", side_effect=self.generated_content):
+            return jobs.work_one()
+
+    def parse_dt(self, value):
+        return timezone.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    def ms(self, value):
+        return value.replace(microsecond=(value.microsecond // 1000) * 1000)
+
+    def jobs_by_number(self, duel):
+        return {
+            j.round.number: j
+            for j in Job.objects.filter(round__duel=duel).select_related("round")
+        }
+
+    def test_early_readiness_out_of_order_generation_and_round_selection(self):
+        self.extra_items(4)
+        pk = self.invite_duel(5)
+        duel = Duel.objects.get(pk=pk)
+        jobs = self.jobs_by_number(duel)
+        original = {r.number: r for r in Round.objects.filter(duel=duel)}
+        data = self.ca.get(f"/api/arena/{pk}").json()
+        self.assertEqual(
+            (data["state"], data["required"], data["generated"], data["pending"]),
+            ("generating", 2, 0, 5),
+        )
+        self.assertNotIn("prompt", data)
+        self.assertNotIn("rounds", data)
+
+        # Out-of-order generation: rounds 2 and 3 finish first.
+        self.assertTrue(self.run_job(jobs[2].pk))
+        data = self.ca.get(f"/api/arena/{pk}").json()
+        self.assertEqual(
+            (data["state"], data["generated"], data["pending"]),
+            ("generating", 1, 4),
+        )
+        self.assertNotIn("prompt", data)
+        self.assertTrue(self.run_job(jobs[3].pk))
+        data = self.ca.get(f"/api/arena/{pk}").json()
+        self.assertEqual(
+            (data["state"], data["generated"], data["pending"]),
+            ("ready", 2, 3),
+        )
+        self.assertNotIn("prompt", data)
+        self.assertNotIn("rounds", data)
+        ready_clock = data["clock"]
+        self.assertIsNotNone(ready_clock)
+
+        # A later completion preserves the ready state and five-minute deadline.
+        self.assertTrue(self.run_job(jobs[4].pk))
+        data = self.ca.get(f"/api/arena/{pk}").json()
+        self.assertEqual(
+            (data["state"], data["clock"], data["generated"], data["pending"]),
+            ("ready", ready_clock, 3, 2),
+        )
+
+        for c in (self.ca, self.cb):
+            post(c, f"arena/{pk}/act", {"action": "ready"})
+        # The lowest available unplayed round (originally 2) moves to play
+        # number 1; the unplayed round 1 moves to 2 with item and job intact.
+        first = Round.objects.get(duel=duel, number=1)
+        moved = Round.objects.get(duel=duel, number=2)
+        self.assertEqual(first.pk, original[2].pk)
+        self.assertEqual(moved.pk, original[1].pk)
+        self.assertEqual(Job.objects.get(round=first).pk, jobs[2].pk)
+        self.assertEqual(Job.objects.get(round=moved).pk, jobs[1].pk)
+        self.assertEqual(Job.objects.get(round=moved).state, "queued")
+        self.assertEqual(first.item_id, original[2].item_id)
+        self.assertEqual(
+            sorted(Round.objects.filter(duel=duel).values_list("number", flat=True)),
+            [1, 2, 3, 4, 5],
+        )
+        data = self.ca.get(f"/api/arena/{pk}").json()
+        self.assertEqual((data["state"], data["number"]), ("playing", 1))
+        # The shared 3-second countdown still hides the prompt and future rounds.
+        self.assertNotIn("prompt", data)
+        self.assertNotIn("rounds", data)
+        self.assertNotIn("back", data)
+
+    def test_threshold_for_one_two_and_five_question_matches(self):
+        pk = self.invite_duel(1)
+        job = Job.objects.get(round__duel_id=pk)
+        self.assertTrue(self.run_job(job.pk))
+        data = self.ca.get(f"/api/arena/{pk}").json()
+        self.assertEqual((data["state"], data["required"]), ("ready", 1))
+
+        users = [User.objects.create_user(n, first_name=n) for n in ("U1", "U2")]
+        c1, c2 = Client(), Client()
+        for c, u in zip((c1, c2), users):
+            c.force_login(u)
+        self.extra_items(4)
+        pk2 = post(
+            c1,
+            "arena/enter",
+            {**self.scope, "mode": "invite", "player": users[1].pk, "size": 2},
+        ).json()["room"]
+        post(c2, f"arena/{pk2}/act", {"action": "accept"})
+        jobs = self.jobs_by_number(Duel.objects.get(pk=pk2))
+        self.assertTrue(self.run_job(jobs[1].pk))
+        data = c1.get(f"/api/arena/{pk2}").json()
+        self.assertEqual(
+            (data["state"], data["required"], data["generated"]),
+            ("generating", 2, 1),
+        )
+        self.assertTrue(self.run_job(jobs[2].pk))
+        self.assertEqual(c1.get(f"/api/arena/{pk2}").json()["state"], "ready")
+
+        # Matchmaking reaches the same size-5 early threshold.
+        users = [User.objects.create_user(n, first_name=n) for n in ("U3", "U4")]
+        c3, c4 = Client(), Client()
+        for c, u in zip((c3, c4), users):
+            c.force_login(u)
+        body = {**self.scope, "mode": "match", "minimum": 5, "maximum": 5}
+        self.assertTrue(post(c3, "arena/enter", body).json()["queued"])
+        pk3 = post(c4, "arena/enter", body).json()["room"]
+        self.assertEqual(Duel.objects.get(pk=pk3).size, 5)
+        jobs = list(Job.objects.filter(round__duel_id=pk3).order_by("id"))
+        self.assertTrue(self.run_job(jobs[4].pk))
+        self.assertEqual(c3.get(f"/api/arena/{pk3}").json()["state"], "generating")
+        self.assertTrue(self.run_job(jobs[0].pk))
+        data = c3.get(f"/api/arena/{pk3}").json()
+        self.assertEqual(
+            (data["state"], data["generated"], data["required"]),
+            ("ready", 2, 2),
+        )
+
+    def test_seven_second_reveal_boundary_and_ready_next_round(self):
+        self.extra_items(1)
+        pk = self.invite_duel(2)
+        jobs = list(Job.objects.filter(round__duel_id=pk).order_by("id"))
+        for job in jobs:
+            self.assertTrue(self.run_job(job.pk))
+        for c in (self.ca, self.cb):
+            post(c, f"arena/{pk}/act", {"action": "ready"})
+        base = Duel.objects.get(pk=pk).clock
+        now_ref = [base]
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
             data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual(data["state"], "generating")
-            self.assertEqual(data["generated"], generated)
-            self.assertIsNone(data["clock"])
+            self.assertEqual(data["state"], "playing")
+            self.assertIn("prompt", data)
+            self.assertNotIn("back", data)
+            self.assertNotIn("rounds", data)
+            self.assertEqual(self.parse_dt(data["deadline"]), self.ms(base + timedelta(seconds=30)))
+            round_ids = []
+            now_ref[0] = base + timedelta(seconds=29, milliseconds=900)
+            maintain_rooms()
+            self.assertEqual(Duel.objects.get(pk=pk).state, "playing")
+            now_ref[0] = base + timedelta(seconds=30)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["number"]), ("reveal", 1))
+            self.assertEqual(self.parse_dt(data["clock"]), self.ms(base + timedelta(seconds=37)))
+            self.assertFalse(data["last_round"])
+            round_ids.append(data["round_id"])
+            # Still the same reveal just before the 7-second boundary.
+            now_ref[0] = base + timedelta(seconds=36, milliseconds=900)
+            maintain_rooms()
+            duel = Duel.objects.get(pk=pk)
+            self.assertEqual((duel.state, duel.number), ("reveal", 1))
+            # At exactly 7 seconds the ready next round starts immediately at
+            # expiry with a fresh 30-second window (no extra countdown).
+            now_ref[0] = base + timedelta(seconds=37)
+            data = self.cb.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["number"]), ("playing", 2))
+            self.assertEqual(self.parse_dt(data["deadline"]), self.ms(base + timedelta(seconds=67)))
+            self.assertIn("prompt", data)
+            self.assertNotIn("back", data)
+            now_ref[0] = base + timedelta(seconds=67)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["last_round"]), ("reveal", True))
+            self.assertEqual(self.parse_dt(data["clock"]), self.ms(base + timedelta(seconds=74)))
+            round_ids.append(data["round_id"])
+            self.assertEqual(len(set(round_ids)), 2)
+            now_ref[0] = base + timedelta(seconds=74)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(data["state"], "finished")
+            self.assertEqual(
+                (data["requested"], data["played"], data["failed"]), (2, 2, 0)
+            )
+            self.assertEqual([r["number"] for r in data["rounds"]], [1, 2])
+
+    def test_waiting_reveal_starts_full_window_at_availability(self):
+        self.extra_items(4)
+        pk = self.invite_duel(5)
+        jobs = self.jobs_by_number(Duel.objects.get(pk=pk))
+        now_ref = [timezone.now()]
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
+            self.assertTrue(self.run_job(jobs[1].pk))
+            self.assertTrue(self.run_job(jobs[2].pk))
+            for c in (self.ca, self.cb):
+                post(c, f"arena/{pk}/act", {"action": "ready"})
+            base = Duel.objects.get(pk=pk).clock
+
+            def at(seconds):
+                now_ref[0] = base + timedelta(seconds=seconds)
+
+            at(30)
+            self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["state"], "reveal")
+            at(37)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["number"]), ("playing", 2))
+            at(67)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["last_round"]), ("reveal", False))
+            reveal_clock = data["clock"]
+            same_round = data["round_id"]
+            at(74)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(data["state"], "reveal")
+            self.assertTrue(data["waiting_for_question"])
+            self.assertEqual(data["number"], 2)
+            self.assertEqual(data["round_id"], same_round)
+            self.assertIsNone(data["deadline"])
+            self.assertEqual(data["clock"], reveal_clock)
+            self.assertIn("back", data)
+            self.assertIn("prompt", data)
+            self.assertEqual(data["pause"]["me_remaining_ms"], 60000)
+            self.assertNotIn("rounds", data)
+            # Staying in the wait adds no countdown and consumes no pause budget.
+            at(90)
+            other = self.cb.get(f"/api/arena/{pk}").json()
+            self.assertTrue(other["waiting_for_question"])
+            self.assertEqual(other["clock"], reveal_clock)
+            self.assertEqual(other["pause"]["me_remaining_ms"], 60000)
+            # 20 seconds after expiry the next question arrives: both players
+            # get the same full 30-second window anchored at availability.
+            arrival = base + timedelta(seconds=94)
+            now_ref[0] = arrival
+            self.assertTrue(self.run_job(jobs[3].pk))
+            duel = Duel.objects.get(pk=pk)
+            self.assertEqual(
+                (duel.state, duel.number, duel.waiting, duel.clock),
+                ("playing", 3, False, arrival),
+            )
+            a = self.ca.get(f"/api/arena/{pk}").json()
+            b = self.cb.get(f"/api/arena/{pk}").json()
+            self.assertFalse(a["waiting_for_question"])
+            self.assertEqual(a["deadline"], b["deadline"])
+            self.assertEqual(
+                self.parse_dt(a["deadline"]), self.ms(arrival + timedelta(seconds=30))
+            )
+            self.assertEqual(a["prompt"], b["prompt"])
+            self.assertNotIn("rounds", a)
+            now_ref[0] = arrival + timedelta(seconds=5)
+            later = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(later["deadline"], a["deadline"])
+
+    def test_question_arriving_before_first_post_expiry_poll(self):
+        self.extra_items(4)
+        pk = self.invite_duel(5)
+        jobs = self.jobs_by_number(Duel.objects.get(pk=pk))
+        now_ref = [timezone.now()]
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
+            self.assertTrue(self.run_job(jobs[1].pk))
+            self.assertTrue(self.run_job(jobs[2].pk))
+            for c in (self.ca, self.cb):
+                post(c, f"arena/{pk}/act", {"action": "ready"})
+            base = Duel.objects.get(pk=pk).clock
+            now_ref[0] = base + timedelta(seconds=30)
+            self.ca.get(f"/api/arena/{pk}")
+            now_ref[0] = base + timedelta(seconds=37)
+            self.ca.get(f"/api/arena/{pk}")
+            now_ref[0] = base + timedelta(seconds=67)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(data["state"], "reveal")
+            self.assertEqual(self.parse_dt(data["clock"]), self.ms(base + timedelta(seconds=74)))
+            # No poll or maintenance runs at the reveal expiry; the job finishes
+            # first, so the resumed clock must start at actual availability.
+            arrival = base + timedelta(seconds=90)
+            now_ref[0] = arrival
+            self.assertTrue(self.run_job(jobs[3].pk))
+            duel = Duel.objects.get(pk=pk)
+            self.assertEqual(
+                (duel.state, duel.number, duel.waiting, duel.clock),
+                ("playing", 3, False, arrival),
+            )
+            now_ref[0] = arrival + timedelta(seconds=20)
+            data = self.cb.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["number"]), ("playing", 3))
+            self.assertEqual(
+                self.parse_dt(data["deadline"]), self.ms(arrival + timedelta(seconds=30))
+            )
+            self.assertIn("prompt", data)
+
+    def test_retries_terminal_failure_shortened_settlement_and_threshold_cancel(self):
+        self.extra_items(4)
+        now_ref = [timezone.now()]
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
+            pk = self.invite_duel(5)
+            jobs = self.jobs_by_number(Duel.objects.get(pk=pk))
+            # Round 4 fails all three attempts and is skipped.
+            for attempt in (1, 2, 3):
+                self.assertTrue(self.run_job(jobs[4].pk, error="temporary"))
+                job = Job.objects.get(pk=jobs[4].pk)
+                if attempt < 3:
+                    self.assertEqual((job.state, job.attempts), ("queued", attempt))
+                    self.assertGreater(job.available, now_ref[0])
+                    now_ref[0] = job.available
+                else:
+                    self.assertEqual((job.state, job.attempts), ("failed", 3))
+            self.assertEqual(
+                self.ca.get(f"/api/arena/{pk}").json()["state"], "generating"
+            )
+            # Round 1 fails twice with backoff and succeeds on the third attempt.
+            for attempt in (1, 2):
+                self.assertTrue(self.run_job(jobs[1].pk, error="temporary"))
+                job = Job.objects.get(pk=jobs[1].pk)
+                self.assertEqual((job.state, job.attempts), ("queued", attempt))
+                now_ref[0] = job.available
+            self.assertTrue(self.run_job(jobs[1].pk))
+            job = Job.objects.get(pk=jobs[1].pk)
+            self.assertEqual((job.state, job.attempts), ("done", 3))
+            self.assertEqual(
+                self.ca.get(f"/api/arena/{pk}").json()["state"], "generating"
+            )
+            for number in (2, 3, 5):
+                self.assertTrue(self.run_job(jobs[number].pk))
+            self.assertEqual(
+                self.ca.get(f"/api/arena/{pk}").json()["state"], "ready"
+            )
+            for c in (self.ca, self.cb):
+                post(c, f"arena/{pk}/act", {"action": "ready"})
+            base = Duel.objects.get(pk=pk).clock
+            now_ref[0] = base
+            first = Round.objects.get(duel_id=pk, number=1)
+            Submission.objects.create(
+                round=first,
+                user=self.a,
+                stopped=base + timedelta(seconds=5),
+                expires=base + timedelta(seconds=25),
+                status="correct",
+            )
+            now_ref[0] = base + timedelta(seconds=30)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["outcome"]), ("reveal", "point"))
+            self.assertEqual(data["point"], self.a.pk)
+            now_ref[0] = base + timedelta(seconds=37)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["number"]), ("playing", 2))
+            second = Round.objects.get(duel_id=pk, number=2)
+            Submission.objects.create(
+                round=second,
+                user=self.a,
+                stopped=base + timedelta(seconds=40),
+                expires=base + timedelta(seconds=60),
+                status="correct",
+            )
+            now_ref[0] = base + timedelta(seconds=67)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["point"]), ("reveal", self.a.pk))
+            now_ref[0] = base + timedelta(seconds=74)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["number"]), ("playing", 3))
+            now_ref[0] = base + timedelta(seconds=104)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["outcome"]), ("reveal", "no_point"))
+            # The failed round 4 is skipped: the remaining question (round 5)
+            # is exchanged into play number 4 with its round, item and job.
+            skipped_before = Round.objects.get(duel_id=pk, number=5)
+            failed_before = Round.objects.get(duel_id=pk, number=4)
+            now_ref[0] = base + timedelta(seconds=111)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["number"]), ("playing", 4))
+            self.assertEqual(Round.objects.get(duel_id=pk, number=4).pk, skipped_before.pk)
+            self.assertEqual(Round.objects.get(duel_id=pk, number=5).pk, failed_before.pk)
+            self.assertEqual(Job.objects.get(round_id=skipped_before.pk).state, "done")
+            now_ref[0] = base + timedelta(seconds=141)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(data["state"], "reveal")
+            self.assertTrue(data["last_round"])
+            now_ref[0] = base + timedelta(seconds=148)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(data["state"], "finished")
+            self.assertEqual(
+                (data["requested"], data["played"], data["failed"]), (5, 4, 1)
+            )
+            self.assertEqual(data["winner"], self.a.pk)
+            self.assertEqual((data["score_a"], data["score_b"]), (2, 0))
+            self.assertEqual([r["number"] for r in data["rounds"]], [1, 2, 3, 4])
+            self.assertTrue(all(r["back"] for r in data["rounds"]))
+            self.assertEqual(data["outcome"], "no_point")
+            self.assertEqual(data["back"]["prompt"], data["rounds"][-1]["back"]["prompt"])
+            self.assertEqual(
+                self.ca.get("/api/leaderboard").json()["players"][0]["medals"], 1
+            )
+            # Re-settling never awards a second medal.
+            self.ca.get(f"/api/arena/{pk}")
+            self.assertEqual(
+                self.ca.get("/api/leaderboard").json()["players"][0]["medals"], 1
+            )
+
+            # One success out of five after all jobs terminate cancels without a medal.
+            users = [User.objects.create_user(n, first_name=n) for n in ("T1", "T2")]
+            c1, c2 = Client(), Client()
+            for c, u in zip((c1, c2), users):
+                c.force_login(u)
+            pk2 = post(
+                c1,
+                "arena/enter",
+                {**self.scope, "mode": "invite", "player": users[1].pk, "size": 5},
+            ).json()["room"]
+            post(c2, f"arena/{pk2}/act", {"action": "accept"})
+            jobs2 = self.jobs_by_number(Duel.objects.get(pk=pk2))
+            self.assertTrue(self.run_job(jobs2[1].pk))
+            for number in sorted(jobs2):
+                if number == 1:
+                    continue
+                Job.objects.filter(pk=jobs2[number].pk).update(attempts=2)
+                self.assertTrue(self.run_job(jobs2[number].pk, error="temporary"))
+                state = Duel.objects.get(pk=pk2).state
+                self.assertEqual(state, "cancelled" if number == 5 else "generating")
+            duel = Duel.objects.get(pk=pk2)
+            self.assertEqual(duel.state, "cancelled")
+            self.assertEqual(
+                duel.message, "Question generation failed. Start a new match to try again."
+            )
+            self.assertIsNone(duel.winner_id)
+            data = c1.get(f"/api/arena/{pk2}").json()
+            self.assertEqual(
+                (data["state"], data["required"], data["played"], data["failed"]),
+                ("cancelled", 2, 0, 4),
+            )
+            self.assertEqual(
+                data["message"], "Question generation failed. Start a new match to try again."
+            )
+            self.assertFalse(
+                Duel.objects.filter(pk=pk2, winner__isnull=False).exists()
+            )
+
+    def test_all_void_cancels_and_stale_or_late_worker_results_are_ignored(self):
+        pk = self.invite_duel(1)
+        with patch("arena.ai.generate", side_effect=self.generated_content):
             self.assertTrue(jobs.work_one())
-        self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["state"], "ready")
-        self.assertEqual(generate.call_count, 5)
-        for client in (self.ca, self.cb):
-            post(client, f"arena/{pk}/act", {"action": "ready"})
-        for number in range(1, 6):
-            Duel.objects.filter(pk=pk).update(clock=timezone.now() - timedelta(seconds=1))
+        for c in (self.ca, self.cb):
+            post(c, f"arena/{pk}/act", {"action": "ready"})
+        base = Duel.objects.get(pk=pk).clock
+        turn = Round.objects.get(duel_id=pk, number=1)
+        Submission.objects.create(
+            round=turn,
+            user=self.a,
+            stopped=base + timedelta(seconds=5),
+            expires=base + timedelta(seconds=25),
+            status="error",
+        )
+        now_ref = [base + timedelta(seconds=30)]
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
             data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual((data["state"], data["number"]), ("playing", number))
-            self.assertEqual(data["prompt"], CONTENT["prompt"])
-            Duel.objects.filter(pk=pk).update(clock=timezone.now() - timedelta(seconds=31))
-            self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["back"], CONTENT)
-            self.settle(pk)
-        self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["state"], "finished")
+            self.assertEqual((data["state"], data["outcome"]), ("reveal", "void"))
+            now_ref[0] = base + timedelta(seconds=37)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+        self.assertEqual(data["state"], "cancelled")
+        self.assertEqual(data["message"], "All rounds were void. No medal was awarded.")
+        self.assertIsNone(data["winner"])
+        self.assertEqual((data["requested"], data["played"], data["failed"]), (1, 1, 0))
+        self.assertFalse(Duel.objects.filter(pk=pk, winner__isnull=False).exists())
+
+        # A stale lease result is dropped: only the current lease publishes.
+        stale_duel = Duel.objects.create(
+            a=self.a,
+            b=self.b,
+            scope=[self.collection.pk],
+            size=1,
+            mode="invite",
+            state="generating",
+        )
+        stale_turn = Round.objects.create(duel=stale_duel, number=1, item=self.item)
+        stale_job = Job.objects.create(
+            item=self.item, round=stale_turn, revision=self.item.revision
+        )
+
+        def stolen(source, previous=None, duel=False):
+            Job.objects.filter(pk=stale_job.pk).update(
+                lease="other-token", attempts=2
+            )
+            return self.generated_content(source, previous, duel)
+
+        with patch("arena.ai.generate", side_effect=stolen):
+            self.assertTrue(jobs.work_one())
+        stale_job.refresh_from_db()
+        stale_turn.refresh_from_db()
+        stale_duel.refresh_from_db()
+        self.assertEqual((stale_job.state, stale_job.lease), ("running", "other-token"))
+        self.assertIsNone(stale_turn.content)
+        self.assertEqual(stale_duel.state, "generating")
+        # The worker reclaims the expired lease and publishes the question once.
+        Job.objects.filter(pk=stale_job.pk).update(
+            available=timezone.now() - timedelta(seconds=1)
+        )
+        with patch("arena.ai.generate", side_effect=self.generated_content):
+            self.assertTrue(jobs.work_one())
+        stale_job.refresh_from_db()
+        stale_turn.refresh_from_db()
+        stale_duel.refresh_from_db()
+        self.assertEqual((stale_job.state, stale_job.attempts), ("done", 3))
+        self.assertIsNotNone(stale_turn.content)
+        self.assertEqual(stale_duel.state, "ready")
+
+        # Late completions after a room closes are ignored without a medal.
+        late_duel = Duel.objects.create(
+            a=self.a,
+            b=self.b,
+            scope=[self.collection.pk],
+            size=1,
+            mode="invite",
+            state="generating",
+        )
+        late_turn = Round.objects.create(duel=late_duel, number=1, item=self.item)
+        late_job = Job.objects.create(
+            item=self.item, round=late_turn, revision=self.item.revision
+        )
+
+        def cancelled_midway(source, previous=None, duel=False):
+            Duel.objects.filter(pk=late_duel.pk).update(
+                state="cancelled", message="Cancelled."
+            )
+            return self.generated_content(source, previous, duel)
+
+        with patch("arena.ai.generate", side_effect=cancelled_midway):
+            self.assertTrue(jobs.work_one())
+        late_job.refresh_from_db()
+        late_turn.refresh_from_db()
+        late_duel.refresh_from_db()
+        self.assertEqual(late_job.state, "obsolete")
+        self.assertIsNone(late_turn.content)
+        self.assertEqual(late_duel.state, "cancelled")
+        self.assertIsNone(late_duel.winner_id)
+
+    def test_ready_expiry_and_unattended_worker_advancement(self):
+        self.extra_items(4)
+        pk = self.invite_duel(5)
+        jobs = self.jobs_by_number(Duel.objects.get(pk=pk))
+        now_ref = [timezone.now()]
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
+            self.assertTrue(self.run_job(jobs[1].pk))
+            self.assertTrue(self.run_job(jobs[2].pk))
+            duel = Duel.objects.get(pk=pk)
+            self.assertEqual(duel.state, "ready")
+            ready_clock = duel.clock
+            post(self.ca, f"arena/{pk}/act", {"action": "ready"})
+            self.assertTrue(self.run_job(jobs[3].pk))
+            duel.refresh_from_db()
+            self.assertEqual(
+                (duel.state, duel.ready_a, duel.ready_b, duel.clock),
+                ("ready", True, False, ready_clock),
+            )
+            now_ref[0] = ready_clock
+            maintain_rooms()
+            duel.refresh_from_db()
+            self.assertEqual(
+                (duel.state, duel.message), ("cancelled", "The ready check expired.")
+            )
+
+            # The worker alone advances the match through reveals, the wait and
+            # settlement with no room requests from either client.
+            pk2 = self.invite_duel(5)
+            jobs2 = self.jobs_by_number(Duel.objects.get(pk=pk2))
+            self.assertTrue(self.run_job(jobs2[1].pk))
+            self.assertTrue(self.run_job(jobs2[2].pk))
+            for c in (self.ca, self.cb):
+                post(c, f"arena/{pk2}/act", {"action": "ready"})
+            base = Duel.objects.get(pk=pk2).clock
+
+            def at(seconds):
+                now_ref[0] = base + timedelta(seconds=seconds)
+
+            at(30)
+            maintain_rooms()
+            self.assertEqual(Duel.objects.get(pk=pk2).state, "reveal")
+            at(37)
+            maintain_rooms()
+            duel = Duel.objects.get(pk=pk2)
+            self.assertEqual(
+                (duel.state, duel.number, duel.clock),
+                ("playing", 2, base + timedelta(seconds=37)),
+            )
+            at(67)
+            maintain_rooms()
+            at(74)
+            maintain_rooms()
+            duel = Duel.objects.get(pk=pk2)
+            self.assertEqual((duel.state, duel.number, duel.waiting), ("reveal", 2, True))
+            at(94)
+            self.assertTrue(self.run_job(jobs2[3].pk))
+            duel.refresh_from_db()
+            self.assertEqual(
+                (duel.state, duel.number, duel.waiting, duel.clock),
+                ("playing", 3, False, base + timedelta(seconds=94)),
+            )
+            at(95)
+            self.assertTrue(self.run_job(jobs2[4].pk))
+            at(96)
+            self.assertTrue(self.run_job(jobs2[5].pk))
+            for offset in (124, 131, 161, 168, 198, 205):
+                at(offset)
+                maintain_rooms()
+            duel.refresh_from_db()
+            self.assertEqual(duel.state, "finished")
+
+    def test_generation_during_feedback_pause_and_resume_buffer(self):
+        self.extra_items(4)
+        pk = self.invite_duel(5)
+        jobs = self.jobs_by_number(Duel.objects.get(pk=pk))
+        now_ref = [timezone.now()]
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
+            self.assertTrue(self.run_job(jobs[1].pk))
+            self.assertTrue(self.run_job(jobs[2].pk))
+            for c in (self.ca, self.cb):
+                post(c, f"arena/{pk}/act", {"action": "ready"})
+            base = Duel.objects.get(pk=pk).clock
+
+            def at(seconds):
+                now_ref[0] = base + timedelta(seconds=seconds)
+
+            at(30)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(data["state"], "reveal")
+            reveal_clock = self.parse_dt(data["clock"])
+            at(31)
+            post(self.ca, f"arena/{pk}/act", {"action": "feedback_pause", "number": 1})
+            paused = Duel.objects.get(pk=pk)
+            self.assertIsNotNone(paused.pause_a_since)
+            self.assertEqual(self.ms(paused.clock), reveal_clock)
+            # A job completes during the active feedback pause: publication
+            # must never override the pause or its clock.
+            at(40)
+            self.assertTrue(self.run_job(jobs[3].pk))
+            paused.refresh_from_db()
+            self.assertEqual(
+                (
+                    paused.state,
+                    paused.number,
+                    paused.waiting,
+                    self.ms(paused.clock),
+                    paused.pause_a_since,
+                    paused.reveal_resuming,
+                ),
+                ("reveal", 1, False, reveal_clock, paused.pause_a_since, False),
+            )
+            self.assertIsNotNone(
+                Round.objects.get(duel_id=pk, number=3).content
+            )
+            a = self.ca.get(f"/api/arena/{pk}").json()
+            b = self.cb.get(f"/api/arena/{pk}").json()
+            self.assertEqual((a["number"], a["pause"]["me_paused"]), (1, True))
+            self.assertEqual((b["number"], b["pause"]["opponent_paused"]), (1, True))
+            self.assertNotIn("rounds", a)
+            future_prompt = Round.objects.get(duel_id=pk, number=3).content["prompt"]
+            self.assertNotIn(future_prompt, a)
+            self.assertNotIn(future_prompt, b)
+            # Release schedules the shared 3s resume buffer; a job completing
+            # during the buffer must not cut it short.
+            at(41)
+            post(self.ca, f"arena/{pk}/act", {"action": "feedback_resume", "number": 1})
+            buffered = Duel.objects.get(pk=pk)
+            self.assertTrue(buffered.reveal_resuming)
+            self.assertEqual(buffered.clock, base + timedelta(seconds=44))
+            at(42)
+            self.assertTrue(self.run_job(jobs[4].pk))
+            buffered.refresh_from_db()
+            self.assertEqual(
+                (buffered.state, buffered.number, buffered.clock, buffered.reveal_resuming),
+                ("reveal", 1, base + timedelta(seconds=44), True),
+            )
+            # The buffer expires: round 2 starts immediately with a fresh 30s.
+            at(44)
+            maintain_rooms()
+            duel = Duel.objects.get(pk=pk)
+            self.assertEqual(
+                (duel.state, duel.number, duel.clock, duel.reveal_resuming),
+                ("playing", 2, base + timedelta(seconds=44), False),
+            )
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(
+                self.parse_dt(data["deadline"]), self.ms(base + timedelta(seconds=74))
+            )
+            # Rounds 2 and 3 play in order; round 4's reveal waits for the
+            # still-pending round 5 question.
+            at(74)
+            self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["state"], "reveal")
+            at(81)
+            self.assertEqual(
+                self.ca.get(f"/api/arena/{pk}").json()["state"], "playing"
+            )
+            at(111)
+            self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["state"], "reveal")
+            at(118)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["number"]), ("playing", 4))
+            at(148)
+            self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["state"], "reveal")
+            at(155)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["number"]), ("reveal", 4))
+            self.assertTrue(data["waiting_for_question"])
+            # Pausing during a waiting reveal consumes no pause budget by itself.
+            at(156)
+            post(self.ca, f"arena/{pk}/act", {"action": "feedback_pause", "number": 4})
+            waiting_paused = Duel.objects.get(pk=pk)
+            self.assertTrue(waiting_paused.waiting)
+            self.assertIsNotNone(waiting_paused.pause_a_since)
+            # The last question arrives during the wait + pause: it stays
+            # published but never overrides the active pause.
+            at(170)
+            self.assertTrue(self.run_job(jobs[5].pk))
+            waiting_paused.refresh_from_db()
+            self.assertEqual(
+                (waiting_paused.state, waiting_paused.number, waiting_paused.waiting),
+                ("reveal", 4, True),
+            )
+            self.assertIsNotNone(waiting_paused.pause_a_since)
+            self.assertIsNotNone(Round.objects.get(duel_id=pk, number=5).content)
+            at(171)
+            post(self.ca, f"arena/{pk}/act", {"action": "feedback_resume", "number": 4})
+            waiting_paused.refresh_from_db()
+            self.assertTrue(waiting_paused.reveal_resuming)
+            self.assertEqual(waiting_paused.clock, base + timedelta(seconds=174))
+            # The resume buffer expires at 174: the ready question starts at
+            # the buffer end (not at the earlier reveal expiry or a poll).
+            at(174)
+            maintain_rooms()
+            duel = Duel.objects.get(pk=pk)
+            self.assertEqual(
+                (duel.state, duel.number, duel.clock),
+                ("playing", 5, base + timedelta(seconds=174)),
+            )
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(
+                self.parse_dt(data["deadline"]), self.ms(base + timedelta(seconds=204))
+            )
+            at(204)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data["state"], data["last_round"]), ("reveal", True))
+            at(211)
+            data = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(data["state"], "finished")
+            self.assertEqual(
+                (data["requested"], data["played"], data["failed"]), (5, 5, 0)
+            )
+
+    def test_concurrent_polls_worker_and_maintenance_cannot_corrupt_room(self):
+        self.extra_items(4)
+        pk = self.invite_duel(5)
+        jobs = self.jobs_by_number(Duel.objects.get(pk=pk))
+        now_ref = [timezone.now()]
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
+            self.assertTrue(self.run_job(jobs[1].pk))
+            self.assertTrue(self.run_job(jobs[2].pk))
+            for c in (self.ca, self.cb):
+                post(c, f"arena/{pk}/act", {"action": "ready"})
+            base = Duel.objects.get(pk=pk).clock
+
+            def at(seconds):
+                now_ref[0] = base + timedelta(seconds=seconds)
+
+            at(5)
+            turn = Round.objects.get(duel_id=pk, number=1)
+            Submission.objects.create(
+                round=turn,
+                user=self.a,
+                stopped=base + timedelta(seconds=5),
+                expires=base + timedelta(seconds=25),
+                status="correct",
+            )
+            at(30)
+            data_a = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data_a["state"], data_a["point"]), ("reveal", self.a.pk))
+            prompts = [data_a["prompt"]]
+            stale_reveal = Duel.objects.get(pk=pk)
+            # Two polls at reveal expiry advance exactly one round, with the
+            # same deadline and prompt for both players.
+            at(37)
+            data_a = self.ca.get(f"/api/arena/{pk}").json()
+            data_b = self.cb.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data_a["state"], data_a["number"]), ("playing", 2))
+            self.assertEqual((data_b["state"], data_b["number"]), ("playing", 2))
+            self.assertEqual(data_a["deadline"], data_b["deadline"])
+            self.assertEqual(data_a["prompt"], data_b["prompt"])
+            prompts.append(data_a["prompt"])
+            self.assertEqual(
+                self.parse_dt(data_a["deadline"]), self.ms(base + timedelta(seconds=67))
+            )
+            # A stale reveal instance advanced mid-round cannot reset the clock.
+            advance(stale_reveal, base + timedelta(seconds=40))
+            duel = Duel.objects.get(pk=pk)
+            self.assertEqual(
+                (duel.state, duel.number, duel.clock),
+                ("playing", 2, base + timedelta(seconds=37)),
+            )
+            # Reveal expiry enters the wait; both clients see the same state.
+            at(67)
+            self.ca.get(f"/api/arena/{pk}")
+            at(74)
+            data_a = self.ca.get(f"/api/arena/{pk}").json()
+            data_b = self.cb.get(f"/api/arena/{pk}").json()
+            self.assertTrue(data_a["waiting_for_question"])
+            self.assertEqual(data_a["round_id"], data_b["round_id"])
+            stale_wait = Duel.objects.get(pk=pk)
+            # Job completion and worker maintenance race the waiting clients.
+            at(95)
+            self.assertTrue(self.run_job(jobs[3].pk))
+            maintain_rooms()
+            data_a = self.ca.get(f"/api/arena/{pk}").json()
+            data_b = self.cb.get(f"/api/arena/{pk}").json()
+            self.assertEqual((data_a["state"], data_a["number"]), ("playing", 3))
+            self.assertEqual(data_a["deadline"], data_b["deadline"])
+            self.assertEqual(
+                self.parse_dt(data_a["deadline"]), self.ms(base + timedelta(seconds=125))
+            )
+            prompts.append(data_a["prompt"])
+            # A stale waiting instance cannot reset the resumed clock.
+            advance(stale_wait, base + timedelta(seconds=96))
+            duel = Duel.objects.get(pk=pk)
+            self.assertEqual(
+                (duel.state, duel.number, duel.clock),
+                ("playing", 3, base + timedelta(seconds=95)),
+            )
+            at(96)
+            self.assertEqual(self.run_job(jobs[4].pk), True)
+            at(97)
+            self.assertEqual(self.run_job(jobs[5].pk), True)
+            for deadline_offset, reveal_offset, next_offset in (
+                (125, 132, 132),
+                (162, 169, 169),
+                (199, 206, None),
+            ):
+                at(deadline_offset)
+                data = self.ca.get(f"/api/arena/{pk}").json()
+                self.assertEqual(data["state"], "reveal")
+                at(reveal_offset)
+                data = self.ca.get(f"/api/arena/{pk}").json()
+                if next_offset is not None:
+                    self.assertEqual(data["state"], "playing")
+                    prompts.append(data["prompt"])
+                    at(next_offset)
+                else:
+                    self.assertEqual(data["state"], "finished")
+            self.assertEqual(len(prompts), 5)
+            self.assertEqual(len(set(prompts)), 5)
+            duel = Duel.objects.get(pk=pk)
+            self.assertEqual(
+                (duel.state, duel.winner_id, duel.number), ("finished", self.a.pk, 5)
+            )
+            final = self.ca.get(f"/api/arena/{pk}").json()
+            self.assertEqual(len(final["rounds"]), 5)
+            self.assertEqual(final["winner"], self.a.pk)
+            self.assertEqual((final["score_a"], final["score_b"]), (1, 0))
+            # Late stale advances can neither reopen the room nor add a medal.
+            advance(stale_reveal, base + timedelta(seconds=400))
+            advance(stale_wait, base + timedelta(seconds=401))
+            duel.refresh_from_db()
+            self.assertEqual(
+                (duel.state, duel.winner_id, duel.number), ("finished", self.a.pk, 5)
+            )
+            self.assertEqual(
+                self.ca.get("/api/leaderboard").json()["players"][0]["medals"], 1
+            )
 
     def test_reconnect_after_deadline_and_expired_upload(self):
         pk = self.round()
@@ -3689,3 +4550,393 @@ class ExportFeedbackTests(TestCase):
             self.assertEqual(stderr.getvalue().count("Warning"), 2)
             self.assertIn("Audio files copied: 1", stdout.getvalue())
             self.assertIn("missing on disk", stdout.getvalue())
+
+
+class _GatedBlock:
+    """Context manager wrapper that parks the worker after commit."""
+
+    def __init__(self, inner, gate, park):
+        self._inner = inner
+        self._gate = gate
+        self._park = park
+
+    def __enter__(self):
+        return self._inner.__enter__()
+
+    def __exit__(self, *exc):
+        result = self._inner.__exit__(*exc)
+        self._gate.depth -= 1
+        if self._park:
+            # The worker's publication transaction has committed and released
+            # the write lock; it holds no transaction here.
+            self._gate.parked.set()
+            if not self._gate.release.wait(timeout=30):
+                raise RuntimeError("publication handoff release timed out")
+        return result
+
+
+class _PublicationGate:
+    """Test-only proxy for ``arena.jobs.transaction`` (review B1 handoff).
+
+    For the worker thread only, it wraps ``atomic()`` so the worker parks
+    right after its second transaction — the publication write — commits and
+    releases the write lock, letting room requests and maintenance run against
+    the committed state before the worker resumes. If publication and
+    advancement are ever split into separate transactions, the polls
+    deterministically land in the gap instead of racing scheduler luck. Every
+    other thread and module keeps the real ``transaction`` module untouched,
+    and no production hook is added.
+    """
+
+    def __init__(self, real):
+        self._real = real
+        self._holder = {}
+        self.parked = threading.Event()
+        self.release = threading.Event()
+        self.depth = 0
+        self.outer = 0
+
+    def atomic(self, *args, **kwargs):
+        if threading.get_ident() != self._holder.get("id"):
+            return self._real.atomic(*args, **kwargs)
+        park = False
+        if self.depth == 0:
+            self.outer += 1
+            park = self.outer == 2
+        self.depth += 1
+        inner = self._real.atomic(*args, **kwargs)
+        return _GatedBlock(inner, self, park)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class ArenaConcurrencyTests(TransactionTestCase):
+    """Real competing connections at the publication/advance seam (issue #31).
+
+    The stale-instance checks in ArenaTests cover sequential interleavings on
+    one connection. This class races actual `jobs.work_one()` publication
+    against two room requests and worker maintenance over committed
+    transactions on a dedicated file-backed SQLite database with the
+    production IMMEDIATE transaction setting, so a poll can never observe a
+    published question that was not advanced atomically with it.
+    """
+
+    def setUp(self):
+        self.a, self.b = [
+            User.objects.create_user(n, first_name=n) for n in ("Alice", "Bea")
+        ]
+        self.collection = Collection.objects.create(name="Science", tags=["Chemistry"])
+        self.items = []
+        for n in range(5):
+            item = Item.objects.create(
+                collection=self.collection, kind="knowledge", text=f"Item {n}"
+            )
+            Card.objects.create(item=item, content=CONTENT)
+            self.items.append(item)
+        self.clients = []
+        for user in (self.a, self.b):
+            client = Client()
+            client.force_login(user)
+            self.clients.append(client)
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        connection = connections["default"]
+        cls._original_name = connection.settings_dict["NAME"]
+        cls._tmp_dir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._tmp_dir.cleanup)
+        connection.settings_dict["NAME"] = str(Path(cls._tmp_dir.name) / "race.sqlite3")
+        connection.close()
+        try:
+            call_command("migrate", verbosity=0, interactive=False)
+        except Exception:
+            connection.settings_dict["NAME"] = cls._original_name
+            connection.close()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        connection = connections["default"]
+        connection.close()
+        connection.settings_dict["NAME"] = cls._original_name
+        # Leave the shared test database clean for the classes that follow.
+        call_command("flush", verbosity=0, interactive=False, database="default")
+        super().tearDownClass()
+
+    def parse(self, value):
+        return timezone.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    def build_room(self, *, pre_observed_wait, terminal, t_pub):
+        duel = Duel.objects.create(
+            a=self.a,
+            b=self.b,
+            scope=[self.collection.pk],
+            size=5,
+            mode="invite",
+            state="reveal",
+            number=1,
+            clock=t_pub - timedelta(seconds=20),
+            waiting=pre_observed_wait,
+        )
+        rounds = []
+        for number, item in enumerate(self.items, 1):
+            turn = Round.objects.create(duel=duel, number=number, item=item)
+            Job.objects.create(item=item, round=turn, revision=item.revision)
+            rounds.append(turn)
+        # Round 1 is already played and revealed; its reveal expired 20s ago
+        # and the round 2 question is not published yet.
+        Round.objects.filter(pk=rounds[0].pk).update(content=CONTENT, outcome="no_point")
+        Job.objects.filter(round=rounds[0]).update(state="done", attempts=1)
+        if terminal:
+            # Every remaining question is terminal: this job's final failure
+            # settles the room on the rounds actually played.
+            Job.objects.filter(round__duel=duel, round__number__gt=2).update(
+                state="failed", attempts=3
+            )
+            Job.objects.filter(round__duel=duel, round__number=2).update(attempts=2)
+        else:
+            # Only the racing job is due; the rest stay scheduled for later.
+            Job.objects.filter(round__duel=duel, round__number__gt=2).update(
+                available=t_pub + timedelta(hours=1)
+            )
+        Job.objects.filter(round__duel=duel, round__number=2).update(
+            available=t_pub - timedelta(seconds=1)
+        )
+        return duel, rounds
+
+    def race(self, *, pre_observed_wait, publish_success):
+        # One fixed mocked clock for every connection makes the outcome
+        # deterministic: whatever thread performs the advance, the resumed
+        # window must start at this availability instant.
+        t_pub = timezone.now().replace(microsecond=0)
+        duel, rounds = self.build_room(
+            pre_observed_wait=pre_observed_wait,
+            terminal=not publish_success,
+            t_pub=t_pub,
+        )
+        start = threading.Barrier(5, timeout=30)
+        results = {}
+        errors = []
+
+        def work(index):
+            try:
+                start.wait()
+                results[f"worker{index}"] = jobs.work_one()
+            except Exception as exc:
+                errors.append(("worker", index, repr(exc)))
+            finally:
+                connections.close_all()
+
+        def poll(index, client):
+            try:
+                start.wait()
+                for _ in range(100):
+                    try:
+                        results[f"poll{index}"] = client.get(f"/api/arena/{duel.pk}")
+                        break
+                    except OperationalError:
+                        time.sleep(0.01)
+                else:
+                    raise OperationalError("room request kept hitting locks")
+            except Exception as exc:
+                errors.append(("poll", index, repr(exc)))
+            finally:
+                connections.close_all()
+
+        def maintain():
+            try:
+                start.wait()
+                for _ in range(100):
+                    try:
+                        maintain_rooms()
+                        break
+                    except OperationalError:
+                        time.sleep(0.01)
+                else:
+                    raise OperationalError("maintenance kept hitting locks")
+            except Exception as exc:
+                errors.append(("maintain", repr(exc)))
+            finally:
+                connections.close_all()
+
+        threads = [
+            threading.Thread(target=work, args=(0,)),
+            threading.Thread(target=work, args=(1,)),
+            threading.Thread(target=poll, args=(0, self.clients[0])),
+            threading.Thread(target=poll, args=(1, self.clients[1])),
+            threading.Thread(target=maintain),
+        ]
+        # One shared mock for both workers: two threads patching the same
+        # target concurrently would leak one mock into later tests.
+        with patch("django.utils.timezone.now", side_effect=lambda: t_pub), patch(
+            "arena.ai.generate",
+            **(
+                {"return_value": dict(CONTENT)}
+                if publish_success
+                else {"side_effect": ai.ModelError("temporary")}
+            ),
+        ):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(errors, [])
+        return duel, rounds, results, t_pub
+
+    def assert_shared_rounds(self, duel, rounds):
+        self.assertEqual(
+            list(duel.rounds.order_by("number").values_list("number", flat=True)),
+            [1, 2, 3, 4, 5],
+        )
+        pks = list(duel.rounds.order_by("number").values_list("pk", flat=True))
+        self.assertEqual(len(set(pks)), 5)
+        played = list(duel.rounds.exclude(outcome="").order_by("number"))
+        self.assertEqual([r.number for r in played], [1])
+
+    def test_publication_races_with_polls_and_maintenance(self):
+        # Eight bounded real-connection races: three without a pre-observed
+        # wait and three with the generation wait already observed, plus two
+        # settlement races in the next test.
+        for pre_observed_wait in (False, True):
+            for _ in range(3):
+                duel, rounds, results, t_pub = self.race(
+                    pre_observed_wait=pre_observed_wait, publish_success=True
+                )
+                duel.refresh_from_db()
+                job2 = Job.objects.get(round=rounds[1])
+                # Exactly one worker claimed and published the single due job.
+                self.assertEqual(
+                    sorted(results[key] for key in ("worker0", "worker1")),
+                    [False, True],
+                )
+                self.assertEqual((job2.state, job2.attempts), ("done", 1))
+                self.assertEqual(Round.objects.get(pk=rounds[1].pk).content, CONTENT)
+                # One advance: the question starts at actual availability with
+                # a full 30-second window, never from the expired reveal clock.
+                self.assertEqual((duel.state, duel.number), ("playing", 2))
+                self.assertFalse(duel.waiting)
+                self.assertEqual(duel.clock, t_pub)
+                self.assertEqual(duel.message, "")
+                self.assertIsNone(duel.winner_id)
+                self.assert_shared_rounds(duel, rounds)
+                # Both room requests agree on the shared stable deadline and
+                # observe one round advance with no early disclosure.
+                for key in ("poll0", "poll1"):
+                    response = results[key]
+                    self.assertEqual(response.status_code, 200)
+                    data = response.json()
+                    if data["state"] == "playing":
+                        self.assertEqual(data["number"], 2)
+                        self.assertFalse(data["waiting_for_question"])
+                        self.assertEqual(
+                            self.parse(data["deadline"]),
+                            t_pub + timedelta(seconds=30),
+                        )
+                        self.assertEqual(data["prompt"], CONTENT["prompt"])
+                    else:
+                        self.assertEqual(data["state"], "reveal")
+                        self.assertTrue(data["waiting_for_question"])
+
+    def test_terminal_failure_settlement_race(self):
+        for pre_observed_wait in (False, True):
+            duel, rounds, results, t_pub = self.race(
+                pre_observed_wait=pre_observed_wait, publish_success=False
+            )
+            duel.refresh_from_db()
+            job2 = Job.objects.get(round=rounds[1])
+            self.assertEqual(
+                sorted(results[key] for key in ("worker0", "worker1")),
+                [False, True],
+            )
+            self.assertEqual((job2.state, job2.attempts), ("failed", 3))
+            # A single settlement on the played rounds: finished with no
+            # phantom round, no medal, and stable settlement counts.
+            self.assertEqual(duel.state, "finished")
+            self.assertIsNone(duel.winner_id)
+            self.assertEqual(duel.message, "")
+            self.assert_shared_rounds(duel, rounds)
+            for key in ("poll0", "poll1"):
+                response = results[key]
+                self.assertEqual(response.status_code, 200)
+                data = response.json()
+                if data["state"] == "finished":
+                    self.assertEqual(
+                        (data["requested"], data["played"], data["failed"]),
+                        (5, 1, 4),
+                    )
+                    self.assertEqual([r["number"] for r in data["rounds"]], [1])
+                    self.assertIsNone(data["winner"])
+                else:
+                    self.assertEqual(data["state"], "reveal")
+                    self.assertTrue(data["waiting_for_question"])
+
+    def test_publication_handoff_runs_polls_after_commit(self):
+        # Deterministic publication handoff (review B1): launch-only barrier
+        # races depend on scheduling, so polls and maintenance can finish
+        # before the worker publishes and hide a split publication/advance
+        # regression. Here a test-only wrapper parks the worker immediately
+        # after its publication transaction commits and releases the write
+        # lock; both room requests and maintenance then run against the
+        # committed state before the worker resumes. With publication and
+        # advancement split into separate transactions, the polls land in the
+        # gap and anchor the window at the expired reveal clock, failing the
+        # unconditional deadline assertions below.
+        t_pub = timezone.now().replace(microsecond=0)
+        duel, rounds = self.build_room(
+            pre_observed_wait=False, terminal=False, t_pub=t_pub
+        )
+        gate = _PublicationGate(transaction)
+        errors = []
+
+        def work():
+            gate._holder["id"] = threading.get_ident()
+            try:
+                gate.result = jobs.work_one()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(("worker", repr(exc)))
+            finally:
+                connections.close_all()
+
+        worker = threading.Thread(target=work)
+        with patch("django.utils.timezone.now", side_effect=lambda: t_pub), patch(
+            "arena.jobs.transaction", gate
+        ), patch("arena.ai.generate", return_value=dict(CONTENT)):
+            worker.start()
+            self.assertTrue(gate.parked.wait(timeout=30))
+            # The worker is parked outside its committed publication
+            # transaction; run both room requests and maintenance now.
+            response_a = self.clients[0].get(f"/api/arena/{duel.pk}")
+            response_b = self.clients[1].get(f"/api/arena/{duel.pk}")
+            maintain_rooms()
+            gate.release.set()
+            worker.join(timeout=30)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertIs(getattr(gate, "result", None), True)
+        duel.refresh_from_db()
+        job2 = Job.objects.get(round=rounds[1])
+        self.assertEqual((job2.state, job2.attempts), ("done", 1))
+        self.assertEqual(Round.objects.get(pk=rounds[1].pk).content, CONTENT)
+        # The question started at actual availability with a full 30-second
+        # window, never from the 20-second-expired reveal clock.
+        self.assertEqual((duel.state, duel.number), ("playing", 2))
+        self.assertFalse(duel.waiting)
+        self.assertEqual(duel.clock, t_pub)
+        self.assertEqual(duel.message, "")
+        self.assertIsNone(duel.winner_id)
+        self.assert_shared_rounds(duel, rounds)
+        # Both room requests unconditionally observe the same round with the
+        # same full shared deadline and no early disclosure.
+        for response in (response_a, response_b):
+            self.assertEqual(response.status_code, 200)
+            data = response.json()
+            self.assertEqual(data["state"], "playing")
+            self.assertEqual(data["number"], 2)
+            self.assertFalse(data["waiting_for_question"])
+            self.assertEqual(
+                self.parse(data["deadline"]),
+                t_pub + timedelta(seconds=30),
+            )
+            self.assertEqual(data["prompt"], CONTENT["prompt"])

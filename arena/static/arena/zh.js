@@ -206,8 +206,12 @@ export const zh = {
   Decline: '拒绝',
   'Preparing the match': '正在准备对战',
   '{count} of {total} fresh questions ready.': '已生成 {count} / {total} 道题',
-  'Both players can get ready when all questions are complete.':
-    '题目全部生成后，双方即可准备开始对战。',
+  'Both players can get ready once the question is generated.':
+    '生成 1 道题后即可准备。',
+  'Both players can get ready once both questions are generated.':
+    '生成 2 道题后即可准备。',
+  'Ready after {count} questions; the rest generate during play.':
+    '生成 {count} 道题后即可准备，其余题目会在对战中继续生成。',
   'Ready check': '赛前准备',
   Waiting: '等待中',
   'Waiting for your opponent…': '正在等待对手…',
@@ -378,7 +382,15 @@ export const zh = {
   'Review {n}': '评分 {n}',
   'Duel {n}': '对战 {n}',
   'Round {n}': '第 {n} 题',
-  'Next question in {n}s': '即将进入下一题 {n} 秒',
+  'Continuing in {n}s': '距离继续还有 {n} 秒',
+  'Settling in {n}s': '距离结算还有 {n} 秒',
+  'Generating the next question…': '正在生成下一题…',
+  'Continues automatically when the question is ready; the answer window is still 30 seconds.':
+    '题目生成后自动继续，答题时间仍为 30 秒。',
+  'Planned {requested} questions; {failed} failed to generate, so the match settled on the {played} played.':
+    '原定 {requested} 题，{failed} 题生成失败，本场按实际完成的 {played} 题结算。',
+  'A match needs {count} generated questions before it can start.':
+    '需要生成 {count} 道题才能开始对战。',
   '⏸ Paused': '⏸ 暂停中',
   'You are submitting feedback': '你正在提交反馈',
   'Opponent is submitting feedback': '对方正在提交反馈',

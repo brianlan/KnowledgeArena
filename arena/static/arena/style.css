@@ -984,31 +984,37 @@ button.full {
   border-radius: 9px;
   background: #f4f6f2;
   color: var(--muted);
-  font-size: 0.9rem;
+  font-size: 16px;
+  font-weight: 400;
 }
 .timer-bar #clock {
   margin-left: auto;
-  font-weight: 600;
-  color: var(--ink);
   white-space: nowrap;
 }
 .timer-bar.paused {
   background: #fff3eb;
   border-color: var(--accent);
   color: var(--rust);
+  font-size: 0.9rem;
 }
 .timer-bar.paused #clock,
 .timer-bar.resuming #clock {
   color: inherit;
+  font-weight: 600;
 }
 .timer-bar.resuming {
   background: #ebf5ef;
   border-color: #bfe0cd;
   color: var(--green);
+  font-size: 0.9rem;
 }
 .timer-status {
   font-weight: 700;
   white-space: nowrap;
+}
+.timer-bar.waiting .timer-status {
+  white-space: normal;
+  min-width: 0;
 }
 .timer-note {
   min-width: 0;

@@ -16,11 +16,70 @@ from .models import Duel, Feedback, Item, Job, Round, Submission, Ticket
 
 LIVE = ("generating", "ready", "playing", "reveal")
 ROUND_SECONDS = 30
-REVEAL_SECONDS = 6
+REVEAL_SECONDS = 7
 PARTIAL_PENALTY_SECONDS = 3
 FEEDBACK_PAUSE_MAX_SECONDS = 60
 FEEDBACK_RESUME_SECONDS = 3
 PAUSE_MS = FEEDBACK_PAUSE_MAX_SECONDS * 1000
+READY_THRESHOLD = 2
+
+
+def ready_threshold(size):
+    """Questions needed before both players can ready up."""
+    return min(READY_THRESHOLD, size)
+
+
+def _pending_jobs(duel):
+    """Queued, running or retryable work that can still produce a question."""
+    return Job.objects.filter(
+        round__duel=duel,
+        round__content__isnull=True,
+        state__in=["queued", "running"],
+    )
+
+
+def _select_round(duel, target):
+    """Make the lowest generated unplayed round occupy play number `target`.
+
+    Only two unplayed round numbers are exchanged through a free temporary
+    number so `number_in_duel` holds; round IDs, items, jobs and generated
+    content stay together. Rounds already presented (below `target`) are
+    never renumbered.
+    """
+    turn = (
+        duel.rounds.filter(content__isnull=False, number__gte=target)
+        .order_by("number")
+        .first()
+    )
+    if turn is None or turn.number == target:
+        return turn
+    other = duel.rounds.filter(number=target).first()
+    temp = max(duel.rounds.values_list("number", flat=True)) + 1
+    Round.objects.filter(pk=turn.pk).update(number=temp)
+    if other is not None:
+        Round.objects.filter(pk=other.pk).update(number=turn.number)
+    Round.objects.filter(pk=turn.pk).update(number=target)
+    turn.number = target
+    return turn
+
+
+def _last_round(duel):
+    """True when the current reveal is known to be the match's last round."""
+    return (
+        not duel.rounds.filter(content__isnull=False, number__gt=duel.number).exists()
+        and not _pending_jobs(duel).exists()
+    )
+
+
+def _settlement_counts(duel):
+    played = duel.rounds.exclude(outcome="").count()
+    failed = (
+        Job.objects.filter(round__duel=duel, state="failed")
+        .values("round_id")
+        .distinct()
+        .count()
+    )
+    return {"requested": duel.size, "played": played, "failed": failed}
 
 
 def involving(user):
@@ -170,10 +229,24 @@ def release_pause(duel, user, round_number=None):
     duel.refresh_from_db()
 
 
-def advance(duel, now):
+def advance(duel, now, published_round=None):
+    # Re-read the room so a stale request instance can never advance from an
+    # old snapshot, skip a round, reset a live clock or reopen a closed room.
+    duel.refresh_from_db()
     if duel.state == "ready" and duel.clock and duel.clock <= now:
         duel.state, duel.message = "cancelled", "The ready check expired."
         duel.save(update_fields=["state", "message"])
+    if duel.state == "generating":
+        if duel.rounds.exclude(content=None).count() >= ready_threshold(duel.size):
+            duel.state = "ready"
+            duel.clock = now + timedelta(minutes=5)
+            duel.save(update_fields=["state", "clock"])
+        elif not _pending_jobs(duel).exists():
+            duel.state, duel.message = (
+                "cancelled",
+                "Question generation failed. Start a new match to try again.",
+            )
+            duel.save(update_fields=["state", "message"])
     if duel.state == "reveal":
         # Settle pauses whose 60s per-round cap expired, even for players who
         # disconnected or went AFK, so a room can never stay stuck.
@@ -200,8 +273,8 @@ def advance(duel, now):
             duel.reveal_resuming = True
             duel.save(update_fields=["clock", "reveal_resuming"])
     while duel.state in ("playing", "reveal"):
-        turn = duel.rounds.get(number=duel.number)
         if duel.state == "playing":
+            turn = duel.rounds.get(number=duel.number)
             deadline = duel.clock + timedelta(seconds=ROUND_SECONDS)
             outcome, winner = resolve(turn, deadline, now)
             if not outcome:
@@ -209,27 +282,57 @@ def advance(duel, now):
             turn.outcome, turn.winner_id = outcome, winner
             turn.save(update_fields=["outcome", "winner"])
             duel.state = "reveal"
+            duel.waiting = False
             # A room with no connected players still follows its original timetable.
             settled = now if turn.submissions.exists() else deadline
             duel.clock = settled + timedelta(seconds=REVEAL_SECONDS)
         elif duel.clock > now:
             return
-        elif duel.number < duel.size:
-            duel.number += 1
-            duel.state = "playing"
         else:
-            sa = duel.rounds.filter(winner_id=duel.a_id).count()
-            sb = duel.rounds.filter(winner_id=duel.b_id).count()
-            if not duel.rounds.exclude(outcome="void").exists():
-                duel.state, duel.message = (
-                    "cancelled",
-                    "All rounds were void. No medal was awarded.",
-                )
+            turn = _select_round(duel, duel.number + 1)
+            if turn is not None:
+                duel.number += 1
+                duel.state = "playing"
+                if duel.waiting and not duel.reveal_resuming:
+                    # The next question arrived during a generation wait: the
+                    # resumed 30-second window starts at actual availability.
+                    duel.clock = now
+                elif (
+                    published_round is not None
+                    and turn.pk == published_round
+                    and duel.clock <= now
+                ):
+                    # The question arrived after reveal expiry before the room
+                    # was observed waiting: start at actual availability too.
+                    duel.clock = now
+                duel.waiting = False
+            elif _pending_jobs(duel).exists():
+                if not duel.waiting:
+                    duel.waiting = True
+                    duel.reveal_resuming = False
+                    duel.save(update_fields=["waiting", "reveal_resuming"])
+                elif duel.reveal_resuming:
+                    # The feedback resume buffer ended while still waiting.
+                    duel.reveal_resuming = False
+                    duel.save(update_fields=["reveal_resuming"])
+                return
             else:
-                duel.state = "finished"
-                duel.winner_id = (
-                    duel.a_id if sa > sb else duel.b_id if sb > sa else None
-                )
+                # Work is exhausted: settle on the rounds actually played.
+                duel.waiting = False
+                played = duel.rounds.exclude(outcome="")
+                sa = played.filter(winner_id=duel.a_id).count()
+                sb = played.filter(winner_id=duel.b_id).count()
+                if not played.exclude(outcome="void").exists():
+                    duel.state, duel.message = (
+                        "cancelled",
+                        "All rounds were void. No medal was awarded.",
+                    )
+                    duel.winner_id = None
+                else:
+                    duel.state = "finished"
+                    duel.winner_id = (
+                        duel.a_id if sa > sb else duel.b_id if sb > sa else None
+                    )
         if duel.state != "reveal":
             # Leaving a reveal clears all per-round pause state.
             duel.pause_a_since = duel.pause_b_since = None
@@ -242,6 +345,7 @@ def advance(duel, now):
                 "number",
                 "message",
                 "winner",
+                "waiting",
                 "pause_a_since",
                 "pause_b_since",
                 "pause_a_used_ms",
@@ -256,7 +360,8 @@ def maintain_rooms():
     expire_invites(now)
     paused = Q(pause_a_since__isnull=False) | Q(pause_b_since__isnull=False)
     ids = Duel.objects.filter(
-        Q(state__in=["ready", "playing"], clock__lte=now)
+        Q(state="generating")
+        | Q(state__in=["ready", "playing"], clock__lte=now)
         | Q(state="reveal")
         & (Q(clock__lte=now) | paused)
     ).values_list("pk", flat=True)
@@ -429,9 +534,14 @@ def room_data(duel, user):
         "collections": list(duel_collections(duel)),
         "score_a": duel.rounds.filter(winner_id=duel.a_id).count(),
         "score_b": duel.rounds.filter(winner_id=duel.b_id).count(),
+        "required": ready_threshold(duel.size),
+        "waiting_for_question": duel.waiting,
     }
-    if duel.state == "generating":
+    if duel.state in ("generating", "ready"):
         data["generated"] = duel.rounds.exclude(content=None).count()
+        data["pending"] = _pending_jobs(duel).count()
+    if duel.state in ("finished", "cancelled"):
+        data.update(_settlement_counts(duel))
     if duel.state in ("playing", "reveal", "finished"):
         turn = duel.rounds.select_related("item__collection").get(number=duel.number)
         data["deadline"] = (
@@ -458,6 +568,7 @@ def room_data(duel, user):
             )
             data["winner_status"] = winner_sub.status if winner_sub else None
         if duel.state == "reveal":
+            data["last_round"] = _last_round(duel)
             side = _pause_side(duel, user)
             other = "b" if side == "a" else "a"
             since = getattr(duel, f"pause_{side}_since")
@@ -501,7 +612,7 @@ def room_data(duel, user):
             # per-round ordering and participant scoping are preserved.
             reported = _reported_map(user, duel)
             rounds = []
-            for r in duel.rounds.order_by("number"):
+            for r in duel.rounds.exclude(outcome="").order_by("number"):
                 win = None
                 if r.winner_id:
                     win = mine.get(r.pk) if r.winner_id == user.id else theirs.get(r.pk)
@@ -563,7 +674,9 @@ def command(request, pk):
         else:
             duel.ready_b = True
         if duel.ready_a and duel.ready_b:
+            _select_round(duel, duel.number)
             duel.state, duel.clock = "playing", timezone.now() + timedelta(seconds=3)
+            duel.waiting = False
         duel.save()
     elif action == "stop":
         n = integer(request.payload.get("number"))

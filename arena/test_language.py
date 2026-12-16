@@ -11,16 +11,18 @@ from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
+from django.db import OperationalError, transaction
 from django.test import Client, TestCase, override_settings
 from django.utils import timezone
 
-from . import ai
+from . import ai, duels
 from .models import (
     Card,
     Collection,
     Duel,
     Feedback,
     Item,
+    Job,
     LanguagePreference,
     Round,
     Submission,
@@ -505,15 +507,22 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             a=self.admin,
             b=self.student,
             scope=[self.collection.pk],
-            size=2,
+            size=5,
             mode="invite",
             state="generating",
         )
-        first = Round.objects.create(duel=duel, number=1, item=self.item)
-        item = Item.objects.create(
-            collection=self.collection, kind="knowledge", text="Another fact"
-        )
-        last = Round.objects.create(duel=duel, number=2, item=item)
+        items = [self.item]
+        for i in range(4):
+            item = Item.objects.create(
+                collection=self.collection, kind="knowledge", text=f"Extra {i}"
+            )
+            Card.objects.create(item=item, content=self.content)
+            items.append(item)
+        rounds = []
+        for number, item in enumerate(items, 1):
+            turn = Round.objects.create(duel=duel, number=number, item=item)
+            Job.objects.create(item=item, round=turn, revision=item.revision)
+            rounds.append(turn)
         # Playwright runs an event loop in this thread; ORM writes need another thread.
         writer = ThreadPoolExecutor(max_workers=1)
         self.addCleanup(writer.shutdown)
@@ -523,23 +532,79 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         page.evaluate("id => location.hash = 'room/' + id", duel.pk)
         progress = page.get_by_role("progressbar")
         percentage = page.locator(".study-card strong")
-        self.expect(progress).to_have_accessible_name("已生成 0 / 2 道题")
+        self.expect(progress).to_have_accessible_name("已生成 0 / 5 道题")
         self.expect(progress).to_have_attribute("aria-valuenow", "0")
-        self.expect(progress).to_have_attribute("aria-valuemax", "2")
+        self.expect(progress).to_have_attribute("aria-valuemax", "5")
         self.expect(percentage).to_have_text("0%")
-        writer.submit(Round.objects.filter(pk=first.pk).update, content=self.content).result()
-        self.expect(progress).to_have_accessible_name("已生成 1 / 2 道题")
+        self.expect(page.locator(".study-card .muted")).to_have_text(
+            "生成 2 道题后即可准备，其余题目会在对战中继续生成。"
+        )
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
+        writer.submit(
+            Round.objects.filter(pk=rounds[1].pk).update, content=self.content
+        ).result()
+        self.expect(progress).to_have_accessible_name("已生成 1 / 5 道题")
         self.expect(progress).to_have_attribute("aria-valuenow", "1")
-        self.expect(percentage).to_have_text("50%")
+        self.expect(percentage).to_have_text("20%")
         page.reload()
         self.expect(progress).to_have_attribute("aria-valuenow", "1")
         self.switch(page, "en")
-        self.expect(progress).to_have_accessible_name("1 of 2 fresh questions ready.")
+        self.expect(progress).to_have_accessible_name("1 of 5 fresh questions ready.")
+        self.expect(page.locator(".study-card .muted")).to_have_text(
+            "Ready after 2 questions; the rest generate during play."
+        )
         self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
-        writer.submit(Round.objects.filter(pk=last.pk).update, content=self.content).result()
-        writer.submit(Duel.objects.filter(pk=duel.pk).update, state="ready").result()
+        # Reaching the threshold replaces the bar with ready controls and a
+        # muted progress line while more questions are still generating.
+        writer.submit(
+            Round.objects.filter(pk=rounds[2].pk).update, content=self.content
+        ).result()
         self.expect(page.locator("#ready")).to_be_visible()
         self.expect(progress).to_have_count(0)
+        self.expect(page.locator(".study-card .muted")).to_contain_text(
+            "2 of 5 fresh questions ready."
+        )
+        self.assertEqual(
+            writer.submit(lambda: duel.rounds.exclude(content=None).count()).result(),
+            2,
+        )
+        self.switch(page, "zh-CN")
+        self.expect(page.locator(".study-card .muted")).to_contain_text(
+            "已生成 2 / 5 道题"
+        )
+        self.expect(page.locator("#ready")).to_be_visible()
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
+        # One- and two-question matches adapt the early-readiness hint.
+        for size, text in (
+            (1, "生成 1 道题后即可准备。"),
+            (2, "生成 2 道题后即可准备。"),
+        ):
+
+            def make_short(size=size):
+                shorter = Duel.objects.create(
+                    a=self.admin,
+                    b=self.student,
+                    scope=[self.collection.pk],
+                    size=size,
+                    mode="invite",
+                    state="generating",
+                )
+                for number in range(1, size + 1):
+                    item = items[number - 1]
+                    turn = Round.objects.create(
+                        duel=shorter, number=number, item=item
+                    )
+                    Job.objects.create(
+                        item=item, round=turn, revision=item.revision
+                    )
+                return shorter.pk
+
+            short_pk = writer.submit(make_short).result()
+            page.evaluate("id => location.hash = 'room/' + id", short_pk)
+            self.expect(page.locator(".study-card .muted")).to_have_text(text)
+            self.assertLessEqual(
+                page.evaluate("document.documentElement.scrollWidth"), 320
+            )
 
     def test_each_player_can_switch_during_a_duel(self):
         duel = Duel.objects.create(
@@ -2678,6 +2743,29 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             first.locator("#finish").click()
             self.expect(first.locator(".timer-bar")).to_be_visible()
         self.expect(second.locator(".timer-bar")).to_be_visible()
+        # The normal reveal footer is one muted 16px regular line; the digits
+        # inherit the surrounding text style with no separate timer styling.
+        self.expect(first.locator("#timer-status")).to_have_text("")
+        self.expect(first.locator("#timer-note")).to_have_text("")
+        self.expect(first.locator("#clock")).to_have_text(
+            re.compile(r"Continuing in [67]s")
+        )
+        normal = first.locator(".timer-bar").evaluate(
+            """el => {
+              const clock = el.querySelector('#clock');
+              const cs = getComputedStyle(clock);
+              const bar = getComputedStyle(el);
+              return [cs.fontSize, cs.fontWeight, cs.color,
+                      bar.fontSize, bar.fontWeight, bar.color];
+            }"""
+        )
+        self.assertEqual(normal, ["16px", "400", "rgb(81, 96, 86)"] * 2)
+        # The footer localizes while keeping the same shared countdown.
+        self.switch(second, "zh-CN")
+        self.expect(second.locator("#clock")).to_have_text(
+            re.compile(r"距离继续还有 [67] 秒")
+        )
+        self.switch(second, "en")
         # Alice pauses: Bea (not paused) still sees Alice's real shared
         # countdown instead of 0s.
         first.locator(".ghost-feedback").click()
@@ -2685,6 +2773,12 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(second.locator(".timer-bar.paused")).to_be_visible()
         self.expect(second.locator("#timer-note")).to_have_text(
             "Opponent is submitting feedback"
+        )
+        # Feedback-specific states keep their original 0.9rem typography;
+        # only the ordinary reveal footer moved to 16px.
+        self.assertEqual(
+            first.locator(".timer-bar").evaluate("el => getComputedStyle(el).fontSize"),
+            "14.4px",
         )
         self.assertGreater(shared_seconds(second), 50)
         # Bea pauses too: both banners show the shared state and both
@@ -2722,6 +2816,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             first.wait_for_timeout(400)
             first.locator("#finish").click()
             self.expect(first.locator(".timer-bar")).to_be_visible()
+        # Round 2's reveal is the known last round: settling copy, same style.
+        self.expect(first.locator("#clock")).to_have_text(
+            re.compile(r"Settling in [67]s")
+        )
         # No further feedback: the reveal expires into the finished review.
         self.expect(first.locator(".round-item")).to_have_count(2, timeout=20000)
         self.expect(second.locator(".round-item")).to_have_count(2)
@@ -2786,6 +2884,204 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(panel_b).to_have_count(0)
         self.expect(rounds_b.nth(1).locator(".tag.reported")).to_have_text("⚑ 1")
         self.expect(rounds.nth(1).locator(".tag.reported")).to_have_count(0)
+
+    def test_duel_waiting_resumption_shortened_review_and_mobile_layout(self):
+        items = [self.item]
+        for i in range(3):
+            item = Item.objects.create(
+                collection=self.collection, kind="knowledge", text=f"Extra {i}"
+            )
+            Card.objects.create(item=item, content=self.content)
+            items.append(item)
+        duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=4,
+            mode="invite",
+            state="generating",
+        )
+        rounds = []
+        for number, item in enumerate(items, 1):
+            turn = Round.objects.create(duel=duel, number=number, item=item)
+            Job.objects.create(item=item, round=turn, revision=item.revision)
+            rounds.append(turn)
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+
+        def write(fn):
+            def call():
+                for _ in range(60):
+                    try:
+                        with transaction.atomic():
+                            return fn()
+                    except OperationalError:
+                        time.sleep(0.05)
+                raise OperationalError("database remained locked")
+
+            return writer.submit(call).result()
+
+        def expire(seconds_ago):
+            write(
+                lambda: Duel.objects.filter(pk=duel.pk).update(
+                    clock=timezone.now() - timedelta(seconds=seconds_ago)
+                )
+            )
+
+        # Only the first two questions are generated: enough to ready up.
+        write(
+            lambda: Round.objects.filter(pk=rounds[0].pk).update(
+                content=self.content
+            )
+        )
+        write(
+            lambda: Round.objects.filter(pk=rounds[1].pk).update(
+                content=self.content
+            )
+        )
+        self.open_browser()
+        first = self.page(self.live_server_url, 320)
+        self.login(first, self.admin)
+        second = self.page(self.live_server_url, 1280)
+        self.login(second, self.student)
+        self.switch(second, "en")
+        first.evaluate("id => location.hash = 'room/' + id", duel.pk)
+        second.evaluate("id => location.hash = 'room/' + id", duel.pk)
+        self.expect(first.locator("#ready")).to_be_visible()
+        first.locator("#ready").click()
+        self.expect(second.locator("#ready")).to_be_visible()
+        second.locator("#ready").click()
+        self.expect(first.locator(".study-card h2")).to_have_text("即将开始")
+        self.expect(second.locator(".study-card h2")).to_have_text("Get ready")
+
+        # Round 1 answer window opens, then lapses into its reveal.
+        expire(1)
+        self.expect(first.locator("#speak")).to_be_visible()
+        self.expect(second.locator(".question")).to_be_visible()
+        expire(31)
+        self.expect(first.locator(".timer-bar")).to_be_visible()
+        self.expect(first.locator(".eyebrow")).to_have_text("第 1 题，共 4 题")
+        # Round 2 is ready, so it starts immediately at round 1's reveal expiry.
+        expire(1)
+        self.expect(second.locator(".eyebrow")).to_have_text("Round 2 / 4")
+        self.expect(second.locator("#speak")).to_be_visible()
+        # Round 2's reveal then waits for the remaining questions.
+        expire(31)
+        self.expect(first.locator(".eyebrow")).to_have_text("第 2 题，共 4 题")
+        self.expect(first.locator("#clock")).to_have_text(
+            re.compile(r"距离继续还有 [67] 秒")
+        )
+        expire(1)
+        self.expect(first.locator(".timer-bar.waiting")).to_be_visible()
+        self.expect(first.locator("#timer-status")).to_have_text("正在生成下一题…")
+        self.expect(first.locator("#timer-note")).to_have_text(
+            "题目生成后自动继续，答题时间仍为 30 秒。"
+        )
+        self.expect(first.locator("#clock")).to_have_text("")
+        self.expect(first.locator(".answers")).to_be_visible()
+        self.expect(first.locator(".feedback-panel")).to_have_count(0)
+        self.expect(first.locator(".ghost-feedback")).to_be_visible()
+        self.assertEqual(first.locator("#speak").count(), 0)
+        self.assertEqual(first.locator("#finish").count(), 0)
+        self.assertEqual(first.locator("#cancel-recording").count(), 0)
+        self.assertLessEqual(first.evaluate("document.documentElement.scrollWidth"), 320)
+        # Both languages render the waiting badge without a timer, and the
+        # feedback drawer still opens during a generation wait.
+        self.switch(first, "en")
+        self.expect(first.locator("#timer-status")).to_have_text(
+            "Generating the next question…"
+        )
+        self.expect(first.locator("#timer-note")).to_have_text(
+            "Continues automatically when the question is ready; the answer window is still 30 seconds."
+        )
+        self.expect(second.locator(".timer-bar.waiting")).to_be_visible()
+        self.expect(second.locator("#timer-status")).to_have_text(
+            "Generating the next question…"
+        )
+        # The localized waiting badge wraps inside the timer-bar border at
+        # 320px instead of overflowing it.
+        overflow = first.locator(".timer-bar").evaluate(
+            """el => {
+              const b = el.getBoundingClientRect();
+              const s = el.querySelector('#timer-status').getBoundingClientRect();
+              return s.right - b.right;
+            }"""
+        )
+        self.assertLessEqual(overflow, 0.5)
+        self.assertLessEqual(first.evaluate("document.documentElement.scrollWidth"), 320)
+        first.locator(".ghost-feedback").click()
+        self.expect(first.locator(".feedback-panel")).to_be_visible()
+        first.locator("[data-feedback-cancel]").click()
+        self.expect(first.locator(".feedback-panel")).to_have_count(0)
+        self.expect(first.locator(".timer-bar.resuming")).to_be_visible()
+        # After the 3s resume buffer the room returns to the waiting badge.
+        self.expect(first.locator(".timer-bar.waiting")).to_be_visible(timeout=6000)
+        self.expect(first.locator("#timer-status")).to_have_text(
+            "Generating the next question…"
+        )
+        # A reload restores the waiting state and its answers.
+        first.reload()
+        self.expect(first.locator(".timer-bar.waiting")).to_be_visible()
+        self.expect(first.locator("#timer-status")).to_have_text(
+            "Generating the next question…"
+        )
+        self.expect(first.locator(".answers")).to_be_visible()
+        self.assertLessEqual(first.evaluate("document.documentElement.scrollWidth"), 320)
+
+        def publish_round3():
+            Round.objects.filter(pk=rounds[2].pk).update(content=self.content)
+            Job.objects.filter(round_id=rounds[2].pk).update(state="done")
+
+        write(publish_round3)
+        # The ready question resumes the room directly with a full 30 seconds
+        # and no extra countdown or new question prompt.
+        for page in (first, second):
+            self.expect(page.locator(".question")).to_be_visible()
+            self.expect(page.locator("#speak")).to_be_visible()
+            self.expect(page.locator(".eyebrow")).to_have_text("Round 3 / 4")
+            match = re.search(
+                r"(\d+)s$", page.locator("#clock").inner_text().strip()
+            )
+            self.assertIsNotNone(match)
+            self.assertGreaterEqual(int(match.group(1)), 27)
+        self.assertLessEqual(first.evaluate("document.documentElement.scrollWidth"), 320)
+        second.reload()
+        self.expect(second.locator(".question")).to_be_visible()
+        self.expect(second.locator(".eyebrow")).to_have_text("Round 3 / 4")
+        self.expect(second.locator("#speak")).to_be_visible()
+
+        # Round 3 lapses into its reveal, then waits for the final question,
+        # which fails all three attempts and settles the shortened match.
+        expire(31)
+        self.expect(first.locator(".eyebrow")).to_have_text("Round 3 / 4")
+        self.expect(first.locator(".timer-bar")).to_be_visible()
+        expire(1)
+        self.expect(first.locator(".timer-bar.waiting")).to_be_visible()
+        self.expect(first.locator(".eyebrow")).to_have_text("Round 3 / 4")
+
+        def fail_last():
+            Job.objects.filter(round_id=rounds[3].pk).update(
+                state="failed", attempts=3
+            )
+            duels.advance(Duel.objects.get(pk=duel.pk), timezone.now())
+
+        write(fail_last)
+        self.expect(first.locator(".round-item")).to_have_count(3)
+        self.expect(second.locator(".round-item")).to_have_count(3)
+        self.expect(first.locator("h2")).to_have_text("Match tied")
+        self.expect(first.locator(".study-card .muted")).to_contain_text(
+            "Planned 4 questions; 1 failed to generate, so the match settled on the 3 played."
+        )
+        self.switch(second, "zh-CN")
+        self.expect(second.locator(".study-card .muted")).to_contain_text(
+            "原定 4 题，1 题生成失败，本场按实际完成的 3 题结算。"
+        )
+        summaries = second.locator(".round-item summary")
+        self.expect(summaries.nth(0)).to_contain_text("第 1 题")
+        self.expect(summaries.nth(1)).to_contain_text("第 2 题")
+        self.expect(summaries.nth(2)).to_contain_text("第 3 题")
+        self.assertLessEqual(first.evaluate("document.documentElement.scrollWidth"), 320)
+        self.assertLessEqual(second.evaluate("document.documentElement.scrollWidth"), 1280)
 
     def test_duel_late_cancel_reply_cannot_replace_finished_room(self):
         duel = Duel.objects.create(

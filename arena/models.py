@@ -116,6 +116,7 @@ class Duel(models.Model):
     pause_a_used_ms = models.PositiveIntegerField(default=0)
     pause_b_used_ms = models.PositiveIntegerField(default=0)
     reveal_resuming = models.BooleanField(default=False)
+    waiting = models.BooleanField(default=False)
 
 
 class Round(models.Model):
