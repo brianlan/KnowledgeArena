@@ -224,6 +224,8 @@ class ContentStrategyTests(SimpleTestCase):
 
         plan = content.plan_targets(parsed)
         self.assertFalse(plan.async_plan)
+        keys = [t.key for t in plan.targets]
+        self.assertEqual(len(keys), len(set(keys)))
         by_key = {t.key: t for t in plan.targets}
         expected_keys = {
             "gloss:u1:但",
@@ -237,8 +239,14 @@ class ContentStrategyTests(SimpleTestCase):
             "misconception:0",
         }
         self.assertEqual(set(by_key), expected_keys)
-        # structure, takeaways, title_translation, context_note are excluded in v1.
-        for excluded in ("structure", "takeaways", "title_translation", "context_note"):
+        # structure, takeaways, title_translation, context_note, full_translation are excluded in v1.
+        for excluded in (
+            "structure",
+            "takeaways",
+            "title_translation",
+            "context_note",
+            "full_translation",
+        ):
             self.assertFalse(any(excluded in k for k in by_key))
 
         # Gloss with pinyin & note tests meaning only and surfaces pinyin/note on back.
@@ -262,16 +270,30 @@ class ContentStrategyTests(SimpleTestCase):
             self.assertTrue(t.card["reference"])
         self.assertEqual(by_key["character:0"].card["key_points"], ["坚定爱国", "至死不渝"])
 
+        # Unit translation back surfaces supplied context_note and full_translation,
+        # while spoken grading reference stays scoped to the current unit.
+        u1_trans = by_key["unit_trans:u1"].card
+        self.assertEqual(
+            u1_trans["reference"],
+            "（我）本来就知道死后万事皆空，只是悲痛没能看见全国统一。",
+        )
+        self.assertNotIn("临终绝笔", u1_trans["reference"])
+        self.assertNotIn("我本来就知道死后万事皆空……", u1_trans["reference"])
+        self.assertIn("南宋诗人陆游临终绝笔。", u1_trans["explanation"])
+        self.assertIn("我本来就知道死后万事皆空……", u1_trans["explanation"])
+
         # Only misconception (and notes when present) requires LLM rendering.
         mis = by_key["misconception:0"]
         self.assertTrue(mis.needs_llm)
         self.assertIsNone(mis.card)
         self.assertEqual(len(mis.spec["evidence_quotes"]), 2)
 
-    def test_classical_prose_handles_polysemy_duplicate_terms_and_positional_clues(self):
+    def test_classical_prose_handles_polysemy_duplicate_terms_and_disambiguation(self):
         parsed = content.parse_item(PROSE_FIXTURE)
         self.assertEqual(parsed.payload["genre"], "文言文")
         plan = content.plan_targets(parsed)
+        keys = [t.key for t in plan.targets]
+        self.assertEqual(len(keys), len(set(keys)))
         by_key = {t.key: t for t in plan.targets}
 
         # Same term across units gets distinct keys via unit_id.
@@ -280,21 +302,105 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertEqual(by_key["gloss:u2:敏"].card["answers"], ["聪敏"])
         self.assertEqual(by_key["gloss:u4:敏"].card["answers"], ["勤勉"])
 
-        # Same term listed twice in one unit gets #2 suffix cleanly.
+        # Same term listed twice in one unit gets distinct keys AND distinct prompts.
         self.assertIn("gloss:u1:知", by_key)
         self.assertIn("gloss:u1:知#2", by_key)
-        # Positional clue from note disambiguates repeated "知" without leaking meaning.
-        zhi_prompt = by_key["gloss:u1:知"].card["prompt"]
-        self.assertIn("最后一个“知”", zhi_prompt)
-        self.assertNotIn("智慧", zhi_prompt)
-        self.assertIn("zhì", by_key["gloss:u1:知"].card["explanation"])
+        zhi1 = by_key["gloss:u1:知"]
+        zhi2 = by_key["gloss:u1:知#2"]
+        self.assertNotEqual(zhi1.card["prompt"], zhi2.card["prompt"])
+        self.assertIn("最后一个“知”", zhi1.card["prompt"])
+        self.assertNotIn("智慧", zhi1.card["prompt"])
+        self.assertIn("zhì", zhi1.card["explanation"])
+        self.assertIn("第一个“知”", zhi2.card["prompt"])
+        self.assertEqual(zhi2.card["answers"], ["知道"])
+        self.assertIn("zhī", zhi2.card["explanation"])
+
+        # Contextual quote in note (e.g. “是知也”中作通假) + no-note fallback + delimiter escaping.
+        disambig_raw = {
+            "type": "classical",
+            "source_id": "PROSE_DISAMBIG",
+            "genre": "文言文",
+            "title": "论语节选",
+            "translation": {
+                "units": [
+                    {
+                        "id": 1,
+                        "original": "知之为知之，不知为不知，是知也。",
+                        "glosses": [
+                            {
+                                "term": "知",
+                                "pinyin": "zhì",
+                                "meaning": "智慧。",
+                                "note": "“是知也”中作通假。",
+                            },
+                            {
+                                "term": "知",
+                                "pinyin": "zhī",
+                                "meaning": "知道。",
+                            },
+                            {
+                                "term": "知#2",
+                                "meaning": "字面含井号词条。",
+                            },
+                        ],
+                    }
+                ]
+            },
+            "comprehension": {},
+        }
+        d_plan = content.plan_targets(content.parse_item(disambig_raw))
+        d_keys = [t.key for t in d_plan.targets]
+        self.assertEqual(len(d_keys), 3)
+        self.assertEqual(len(d_keys), len(set(d_keys)))
+        self.assertEqual(d_keys, ["gloss:u1:知", "gloss:u1:知#2", "gloss:u1:知%232"])
+        d_by_key = {t.key: t for t in d_plan.targets}
+        self.assertIn("“是知也”里的“知”", d_by_key["gloss:u1:知"].card["prompt"])
+        self.assertIn("第一个“知”", d_by_key["gloss:u1:知#2"].card["prompt"])
+        self.assertNotEqual(
+            d_by_key["gloss:u1:知"].card["prompt"],
+            d_by_key["gloss:u1:知#2"].card["prompt"],
+        )
+
+        # Two repeated glosses with no notes at all still get distinct prompts.
+        no_notes_raw = {
+            "type": "classical",
+            "source_id": "PROSE_NO_NOTES",
+            "genre": "文言文",
+            "title": "读书",
+            "translation": {
+                "units": [
+                    {
+                        "id": 1,
+                        "original": "余尝谓读书有三到，谓心到、眼到、口到。",
+                        "glosses": [
+                            {"term": "谓", "meaning": "说。"},
+                            {"term": "谓", "meaning": "指的是。"},
+                        ],
+                    }
+                ]
+            },
+            "comprehension": {},
+        }
+        nn_plan = content.plan_targets(content.parse_item(no_notes_raw))
+        nn_keys = [t.key for t in nn_plan.targets]
+        self.assertEqual(len(nn_keys), len(set(nn_keys)))
+        self.assertNotEqual(
+            nn_plan.targets[0].card["prompt"], nn_plan.targets[1].card["prompt"]
+        )
+        self.assertIn("第一个“谓”", nn_plan.targets[0].card["prompt"])
+        self.assertIn("第二个“谓”", nn_plan.targets[1].card["prompt"])
 
         # Notes and misconceptions are marked needs_llm=True.
         self.assertTrue(by_key["note:u1:0"].needs_llm)
         self.assertIsNone(by_key["note:u1:0"].card)
         self.assertTrue(by_key["misconception:0"].needs_llm)
 
-    def test_classical_parse_rejects_malformed_payloads(self):
+    def test_parse_and_plan_reject_malformed_raw_fields_with_problem(self):
+        # Unhashable type raises Problem, not TypeError.
+        for bad_type in (["passage"], {"kind": "passage"}, 123, []):
+            with self.assertRaises(Problem):
+                content.parse_item({"type": bad_type, "text": "第一句。\n第二句。"})
+
         # Missing source_id
         bad_no_id = {**PROSE_FIXTURE, "source_id": ""}
         with self.assertRaises(Problem):
@@ -312,6 +418,56 @@ class ContentStrategyTests(SimpleTestCase):
         }
         with self.assertRaises(Problem):
             content.parse_item(bad_units)
+
+        # Falsy wrong-type containers (e.g. notes: {}, glosses: {}, key_details: {}) raise Problem.
+        bad_notes_dict = {
+            "type": "classical",
+            "source_id": "BAD_NOTES",
+            "genre": "文言文",
+            "title": "篇",
+            "translation": {
+                "units": [
+                    {"id": 1, "original": "学而时习之。", "translation": "学习。", "notes": {}}
+                ]
+            },
+            "comprehension": {},
+        }
+        with self.assertRaises(Problem):
+            content.parse_item(bad_notes_dict)
+
+        bad_comp_dict = {
+            "type": "classical",
+            "source_id": "BAD_COMP",
+            "genre": "文言文",
+            "title": "篇",
+            "translation": {
+                "units": [{"id": 1, "original": "学而时习之。", "translation": "学习。"}]
+            },
+            "comprehension": {"key_details": {}},
+        }
+        with self.assertRaises(Problem):
+            content.parse_item(bad_comp_dict)
+
+        # Literal ___ in passage or classical source text raises Problem instead of ValueError.
+        with self.assertRaises(Problem):
+            content.parse_item({"type": "passage", "text": "第一句___。\n第二句。"})
+        with self.assertRaises(Problem):
+            content.plan_targets({"type": "passage", "text": "第一句___。\n第二句。"})
+
+        classical_with_blanks = {
+            "type": "classical",
+            "source_id": "HAS_BLANK",
+            "genre": "文言文",
+            "title": "篇",
+            "translation": {
+                "units": [
+                    {"id": 1, "original": "学而___习之。", "translation": "学习并温习。"}
+                ]
+            },
+            "comprehension": {},
+        }
+        with self.assertRaises(Problem):
+            content.parse_item(classical_with_blanks)
 
         # Mismatched source_id between translation & comprehension
         bad_mismatch = {
@@ -364,6 +520,36 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertEqual(attr_card["answers"], ["宋", "陆游"])
         self.assertEqual(attr_card["prompt"], "《示儿》的作者是___代的___。")
 
+        # Quoted sentences keep closing punctuation attached and produce 1 card per sentence.
+        quoted = content.parse_item(
+            {"type": "passage", "text": "“学而时习之！”\n“温故而知新！”"}
+        )
+        quoted_plan = content.plan_targets(quoted)
+        self.assertEqual([t.key for t in quoted_plan.targets], ["line:1", "line:2"])
+        self.assertEqual(quoted_plan.targets[0].card["answers"], ["学而时习之"])
+        self.assertEqual(quoted_plan.targets[0].card["prompt"], "“___！”\n“温故而知新！”")
+        self.assertEqual(quoted_plan.targets[1].card["answers"], ["温故而知新"])
+        self.assertEqual(quoted_plan.targets[1].card["prompt"], "“学而时习之！”\n“___！”")
+
+        # Repeated lines with trailing space before punctuation get distinct masks and synced offsets.
+        repeated = content.parse_item({"type": "passage", "text": "微风 !\n微风 !"})
+        rep_plan = content.plan_targets(repeated)
+        self.assertEqual([t.key for t in rep_plan.targets], ["line:1", "line:2"])
+        self.assertEqual(rep_plan.targets[0].card["answers"], ["微风"])
+        self.assertEqual(rep_plan.targets[0].card["prompt"], "___ !\n微风 !")
+        self.assertEqual(rep_plan.targets[1].card["answers"], ["微风"])
+        self.assertEqual(rep_plan.targets[1].card["prompt"], "微风 !\n___ !")
+        for t in rep_plan.targets:
+            s, e = t.spec["start"], t.spec["end"]
+            self.assertEqual(repeated.text[s:e], t.spec["span"])
+
+        # Punctuation-only passage text is rejected with Problem rather than empty plan.
+        for punct_only in ("。！？", "“！”", "……", "   !!!  "):
+            with self.assertRaises(Problem):
+                content.parse_item({"type": "passage", "text": punct_only})
+            with self.assertRaises(Problem):
+                content.plan_targets({"type": "passage", "text": punct_only})
+
         # Period already ending with 朝 avoids duplicate 代
         tang = content.parse_item(
             {
@@ -390,7 +576,21 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertEqual(analects_attr["prompt"], "《古人谈读书（一）》出自___。")
         self.assertEqual(analects_attr["answers"], ["《论语》"])
 
-        # All three fields -> 3 blanks
+        # Overlapping title and source switches to a non-leaking text cue.
+        overlap = content.parse_item(
+            {
+                "type": "passage",
+                "title": "论语",
+                "text": "学而时习之，不亦说乎？\n有朋自远方来，不亦乐乎？",
+                "attribution": {"source": "《论语》"},
+            }
+        )
+        overlap_attr = content.plan_targets(overlap).targets[-1].card
+        self.assertEqual(overlap_attr["answers"], ["《论语》"])
+        self.assertNotIn("论语", overlap_attr["prompt"])
+        self.assertIn("学而时习之", overlap_attr["prompt"])
+
+        # All three fields -> prefers 2 blanks (period + author), keeps source in explanation.
         triple = content.parse_item(
             {
                 "type": "passage",
@@ -399,8 +599,24 @@ class ContentStrategyTests(SimpleTestCase):
                 "attribution": {"author": "朱熹", "period": "宋", "source": "《训学斋规》"},
             }
         )
-        triple_attr = content.plan_targets(triple).targets[-1].card
-        self.assertEqual(triple_attr["answers"], ["《训学斋规》", "宋", "朱熹"])
+        triple_target = content.plan_targets(triple).targets[-1]
+        self.assertEqual(triple_target.card["answers"], ["宋", "朱熹"])
+        self.assertEqual(triple_target.card["prompt"].count("___"), 2)
+        self.assertIn("《训学斋规》", triple_target.card["explanation"])
+        self.assertEqual(triple_target.spec["tested_fields"], ["period", "author"])
+
+        # Period-only attribution -> 1 blank
+        period_only = content.parse_item(
+            {
+                "type": "passage",
+                "title": "敕勒歌",
+                "text": "天苍苍，野茫茫。\n风吹草低见牛羊。",
+                "attribution": {"period": "北朝"},
+            }
+        )
+        period_attr = content.plan_targets(period_only).targets[-1].card
+        self.assertEqual(period_attr["answers"], ["北朝"])
+        self.assertEqual(period_attr["prompt"].count("___"), 1)
 
         # No attribution -> recitation targets only; preserves leading whitespace
         plain = content.parse_item(
@@ -445,7 +661,31 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertTrue(deferred.async_plan)
         self.assertEqual(deferred.targets, [])
 
-        # Multi-target decomposition via mocked ai.request_json.
+        # Single-concept decomposition succeeds in 1 LLM call and does not tell the
+        # model to pick only a single best concept from the whole source.
+        single_response = {
+            "ignored_examples": [],
+            "targets": [
+                {
+                    "key": "builder",
+                    "core_focus": "都江堰修建者",
+                    "concept_type": "single",
+                    "prompt": "战国时期主持修建都江堰水利工程的是___。",
+                    "answers": ["李冰"],
+                    "explanation": "秦国蜀郡太守李冰主持修建都江堰。",
+                }
+            ],
+        }
+        with patch("arena.ai.request_json", return_value=single_response) as mock_single:
+            single_plan = content.plan_targets(item, llm=ai)
+        mock_single.assert_called_once()
+        sys_msg = mock_single.call_args[0][1][0]["content"]
+        self.assertNotIn("single most valuable", sys_msg)
+        self.assertFalse(single_plan.async_plan)
+        self.assertEqual([t.key for t in single_plan.targets], ["core:builder"])
+        self.assertEqual(single_plan.targets[0].card["answers"], ["李冰"])
+
+        # Multi-target decomposition with distinct focuses allows slug collision dedup in 1 call.
         mocked_response = {
             "ignored_examples": [],
             "targets": [
@@ -458,7 +698,7 @@ class ContentStrategyTests(SimpleTestCase):
                     "explanation": "秦国蜀郡太守李冰主持修建都江堰。",
                 },
                 {
-                    "key": "builder",  # duplicate key should be deduplicated cleanly
+                    "key": "builder",
                     "core_focus": "都江堰受益地区",
                     "concept_type": "single",
                     "prompt": "都江堰水利工程使___成为天府之国。",
@@ -467,28 +707,114 @@ class ContentStrategyTests(SimpleTestCase):
                 },
             ],
         }
-        with patch("arena.ai.request_json", return_value=mocked_response):
+        with patch("arena.ai.request_json", return_value=mocked_response) as mock_multi:
             plan = content.plan_targets(item, llm=ai)
+        mock_multi.assert_called_once()
         self.assertFalse(plan.async_plan)
         self.assertEqual([t.key for t in plan.targets], ["core:builder", "core:builder_2"])
         self.assertEqual(plan.targets[0].card["answers"], ["李冰"])
         self.assertEqual(plan.targets[1].card["answers"], ["成都平原"])
 
-        # Malformed LLM decomposition (empty / >4 / mismatched blanks) raises ModelError.
-        for bad in (
+        # Malformed or non-atomic LLM decomposition raises ModelError.
+        bad_cases = (
             {"targets": []},
             {"targets": [mocked_response["targets"][0]] * 5},
+            # Missing / empty core_focus
+            {
+                "targets": [
+                    {
+                        "key": "nofocus",
+                        "core_focus": "   ",
+                        "concept_type": "single",
+                        "prompt": "修建者是___。",
+                        "answers": ["李冰"],
+                        "explanation": "解析。",
+                    }
+                ]
+            },
+            # single concept_type with 2 blanks
+            {
+                "targets": [
+                    {
+                        "key": "two_blanks",
+                        "core_focus": "都江堰修建者与地区",
+                        "concept_type": "single",
+                        "prompt": "___修建了都江堰，受益的是___。",
+                        "answers": ["李冰", "成都平原"],
+                        "explanation": "解析。",
+                    }
+                ]
+            },
+            # group concept_type with only 1 blank
+            {
+                "targets": [
+                    {
+                        "key": "one_blank_group",
+                        "core_focus": "都江堰修建者",
+                        "concept_type": "group",
+                        "prompt": "修建者是___。",
+                        "answers": ["李冰"],
+                        "explanation": "解析。",
+                    }
+                ]
+            },
+            # Duplicate normalized core_focus with different keys
+            {
+                "targets": [
+                    {
+                        "key": "k1",
+                        "core_focus": "都江堰修建者",
+                        "concept_type": "single",
+                        "prompt": "主持修建都江堰的是___。",
+                        "answers": ["李冰"],
+                        "explanation": "解析1。",
+                    },
+                    {
+                        "key": "k2",
+                        "core_focus": "都江堰修建者。",
+                        "concept_type": "single",
+                        "prompt": "谁主持修建了都江堰水利工程？___。",
+                        "answers": ["李冰"],
+                        "explanation": "解析2。",
+                    },
+                ]
+            },
+            # Duplicate normalized card with different keys and different focus wording
+            {
+                "targets": [
+                    {
+                        "key": "k1",
+                        "core_focus": "都江堰修建者",
+                        "concept_type": "single",
+                        "prompt": "主持修建都江堰的是___。",
+                        "answers": ["李冰"],
+                        "explanation": "解析1。",
+                    },
+                    {
+                        "key": "k2",
+                        "core_focus": "蜀郡太守姓名",
+                        "concept_type": "single",
+                        "prompt": "主持修建都江堰的是___",
+                        "answers": ["李冰"],
+                        "explanation": "解析2。",
+                    },
+                ]
+            },
+            # Mismatched blank count
             {
                 "targets": [
                     {
                         "key": "bad",
+                        "core_focus": "修建者",
+                        "concept_type": "single",
                         "prompt": "No blanks here.",
                         "answers": ["李冰"],
                         "explanation": "oops",
                     }
                 ]
             },
-        ):
+        )
+        for bad in bad_cases:
             with patch("arena.ai.request_json", return_value=bad):
                 with self.assertRaises(ai.ModelError):
                     content.plan_targets(item, llm=ai)
@@ -548,6 +874,78 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertEqual(note_card["key_points"], ["判断句", "“也”表判断"])
         self.assertEqual(note_meta["dimension"], "note")
 
+        # Note prompt leaking note_type or missing/empty key_points raises ModelError.
+        for bad_note in (
+            {
+                "prompt": "这是判断句，请指出它的句式。",
+                "reference": "判断句。",
+                "key_points": ["判断句"],
+                "explanation": "用“也”表判断。",
+            },
+            {
+                "prompt": "《古人谈读书（一）》中“是知也”是什么句式？",
+                "reference": "判断句。",
+                "explanation": "用“也”表判断。",
+            },
+            {
+                "prompt": "《古人谈读书（一）》中“是知也”是什么句式？",
+                "reference": "判断句。",
+                "key_points": [],
+                "explanation": "用“也”表判断。",
+            },
+        ):
+            with patch("arena.ai.request_json", return_value=bad_note):
+                with self.assertRaises(ai.ModelError):
+                    content.render_card(parsed, by_key["note:u1:0"], llm=ai)
+
+        # Successful classical misconception rendering passes full spec and validates output.
+        llm_mis = {
+            "prompt": "《古人谈读书（一）》中，有人把“敏而好学，不耻下问”里的“不耻下问”理解成“不要觉得问问题丢脸”，这样理解准确吗？为什么？",
+            "reference": "不准确，“下问”特指向地位或学问不如自己的人请教。",
+            "key_points": ["不准确", "“下问”指地位或学问不如自己的人"],
+            "explanation": "“下问”特指向地位、学问不如自己的人请教。",
+        }
+        with patch("arena.ai.request_json", return_value=llm_mis) as mock_mis:
+            mis_card, mis_meta = content.render_card(
+                parsed, by_key["misconception:0"], llm=ai
+            )
+        mock_mis.assert_called_once()
+        sent_user = json.loads(mock_mis.call_args[0][1][1]["content"])
+        self.assertEqual(sent_user["target"]["dimension"], "misconception")
+        self.assertEqual(
+            sent_user["target"]["spec"]["myth"],
+            "把“不耻下问”理解成不要觉得问问题丢脸。",
+        )
+        self.assertEqual(
+            sent_user["target"]["spec"]["correction"],
+            "“下问”特指向地位、学问不如自己的人请教。",
+        )
+        self.assertEqual(
+            sent_user["target"]["spec"]["evidence_quotes"],
+            ["敏而好学，不耻下问。"],
+        )
+        self.assertEqual(mis_card["format"], "open_qa")
+        self.assertEqual(mis_card["key_points"], llm_mis["key_points"])
+        self.assertEqual(mis_meta["dimension"], "misconception")
+
+        # Misconception prompt leaking correction or omitting key_points raises ModelError.
+        for bad_mis in (
+            {
+                "prompt": "把“不耻下问”理解成不要觉得问问题丢脸，其实“下问”特指向地位、学问不如自己的人请教，对吗？",
+                "reference": "不对。",
+                "key_points": ["不对"],
+                "explanation": "解析。",
+            },
+            {
+                "prompt": "有人把“不耻下问”理解成不要觉得问问题丢脸，对吗？",
+                "reference": "不对，“下问”指请教不如自己的人。",
+                "explanation": "解析。",
+            },
+        ):
+            with patch("arena.ai.request_json", return_value=bad_mis):
+                with self.assertRaises(ai.ModelError):
+                    content.render_card(parsed, by_key["misconception:0"], llm=ai)
+
         # Explicit rephrase (previous set) delegates even template targets to llm.
         rephrased_cloze = {
             "prompt": "在“敏而好学”这句话中，“敏”的含义是___。",
@@ -565,18 +963,97 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertEqual(card2["prompt"], rephrased_cloze["prompt"])
         self.assertEqual(meta2["previous_prompt"], by_key["gloss:u2:敏"].card["prompt"])
 
-        # Passage recitation rephrase reconstructs prompt from item text and validates span.
+        # Passage recitation refresh MUST preserve line:1's target span and reject out-of-target answers.
         poem = content.parse_item(
             {"type": "passage", "title": "诗", "text": "第一句。\n第二句。"}
         )
         line1 = content.plan_targets(poem).targets[0]
         with patch(
             "arena.ai.request_json",
-            return_value={"prompt": "ignored", "answers": ["第二句"], "explanation": "ok"},
+            return_value={
+                "prompt": "第一句。\n___。",
+                "answers": ["第二句"],
+                "explanation": "wrong target",
+            },
         ):
-            p_card, _ = content.render_card(poem, line1, previous="old", llm=ai)
-        self.assertEqual(p_card["prompt"], "第一句。\n___。")
-        self.assertEqual(p_card["answers"], ["第二句"])
+            with self.assertRaises(ai.ModelError):
+                content.render_card(poem, line1, previous=line1.card["prompt"], llm=ai)
+
+        # Same-target recitation rephrase preserves span while changing prompt wording.
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "请根据下句“第二句。”补全上句：___。",
+                "answers": ["第一句"],
+                "explanation": "上句原文为「第一句」。",
+            },
+        ) as mock_recite:
+            p_card, _ = content.render_card(
+                poem, line1, previous=line1.card["prompt"], llm=ai
+            )
+        sent_recite = json.loads(mock_recite.call_args[0][1][1]["content"])
+        self.assertEqual(sent_recite["anchored_prompt"], "___。\n第二句。")
+        self.assertEqual(p_card["answers"], ["第一句"])
+        self.assertNotEqual(p_card["prompt"], line1.card["prompt"])
+        self.assertEqual(p_card["prompt"], "请根据下句“第二句。”补全上句：___。")
+
+        # Repeated-line recitation refresh rejects blanking the wrong occurrence.
+        repeated = content.parse_item({"type": "passage", "text": "微风。\n微风。"})
+        rep_line2 = content.plan_targets(repeated).targets[1]
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "___。\n微风。",
+                "answers": ["微风"],
+                "explanation": "wrong occurrence",
+            },
+        ):
+            with self.assertRaises(ai.ModelError):
+                content.render_card(
+                    repeated, rep_line2, previous=rep_line2.card["prompt"], llm=ai
+                )
+
+        # Passage attribution rephrase preserves tested fields and rejects leaking/changed fields.
+        attr_item = content.parse_item(
+            {
+                "type": "passage",
+                "title": "论语",
+                "text": "学而时习之，不亦说乎？\n有朋自远方来，不亦乐乎？",
+                "attribution": {"source": "《论语》"},
+            }
+        )
+        attr_target = content.plan_targets(attr_item).targets[-1]
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "名句「学而时习之」出自典籍___。",
+                "answers": ["《论语》"],
+                "explanation": "出自《论语》。",
+            },
+        ):
+            rephrased_attr, _ = content.render_card(
+                attr_item, attr_target, previous=attr_target.card["prompt"], llm=ai
+            )
+        self.assertEqual(rephrased_attr["answers"], ["《论语》"])
+        self.assertNotIn("论语", rephrased_attr["prompt"])
+
+        for bad_attr in (
+            {
+                "prompt": "《论语》出自___。",
+                "answers": ["《论语》"],
+                "explanation": "leaks answer",
+            },
+            {
+                "prompt": "「学而时习之」的作者是___。",
+                "answers": ["孔子"],
+                "explanation": "changed field",
+            },
+        ):
+            with patch("arena.ai.request_json", return_value=bad_attr):
+                with self.assertRaises(ai.ModelError):
+                    content.render_card(
+                        attr_item, attr_target, previous=attr_target.card["prompt"], llm=ai
+                    )
 
     @override_settings(QUICK_SECONDS=10.0, EXTRA_BLANK_SECONDS=5.0, OPEN_QA_QUICK_SECONDS=18.0)
     def test_grading_policy_matrix_and_quick_seconds(self):
@@ -615,7 +1092,7 @@ class ContentStrategyTests(SimpleTestCase):
         with self.assertRaises(ValueError):
             content.policy_for("classical", "mcq")
 
-    def test_ai_judge_audio_open_qa_and_cloze_modes(self):
+    def test_ai_judge_audio_open_qa_and_all_cloze_rubrics(self):
         wav = _sample_wav()
         open_policy = content.policy_for("classical", "open_qa")
         open_card = {
@@ -643,6 +1120,9 @@ class ContentStrategyTests(SimpleTestCase):
             {"voice_model": "test-voice-model", "kind": "classical", "judge_mode": "open_qa"},
         )
         self.assertEqual(captured["role"], "voice")
+        open_inst = captured["messages"][0]["content"]
+        self.assertIn("all listed key_points", open_inst)
+        self.assertIn("retains the core meaning", open_inst)
         sent_payload = json.loads(captured["messages"][1]["content"][0]["text"])
         self.assertEqual(sent_payload["reference"], open_card["reference"])
         self.assertEqual(sent_payload["key_points"], open_card["key_points"])
@@ -653,7 +1133,51 @@ class ContentStrategyTests(SimpleTestCase):
                 with self.assertRaises(ai.ModelError):
                     ai.judge_audio(open_policy, open_card, wav)
 
-        # Cloze modes enforce len(units) == len(answers).
+        # Verbatim cloze rubric: verify original-order and homophone rules.
+        verbatim_policy = content.policy_for("passage", "cloze")
+        verbatim_card = {
+            "format": "cloze",
+            "prompt": "___，\n但悲不见九州同。",
+            "answers": ["死去元知万事空"],
+            "explanation": "原文。",
+        }
+        v_captured = {}
+
+        def capture_verbatim(role, messages):
+            v_captured["instruction"] = messages[0]["content"]
+            return {"units": ["complete"]}
+
+        with patch("arena.ai.request_json", side_effect=capture_verbatim):
+            v_units, v_meta = ai.judge_audio(verbatim_policy, verbatim_card, wav)
+        self.assertEqual(v_units, ["complete"])
+        self.assertEqual(v_meta["judge_mode"], "verbatim")
+        self.assertIn("original words in order", v_captured["instruction"])
+        self.assertIn("homophones", v_captured["instruction"])
+        self.assertIn("in original order", v_captured["instruction"])
+
+        # Semantic cloze rubric with multi-blank card: verify rubric and distinct verdict order.
+        sem_policy = content.policy_for("knowledge", "cloze")
+        sem_card = {
+            "format": "cloze",
+            "prompt": "战国时期___修建的___灌溉了___。",
+            "answers": ["李冰", "都江堰", "成都平原"],
+            "explanation": "解析。",
+        }
+        s_captured = {}
+
+        def capture_semantic(role, messages):
+            s_captured["instruction"] = messages[0]["content"]
+            return {"units": ["complete", "partial", "incorrect"]}
+
+        with patch("arena.ai.request_json", side_effect=capture_semantic):
+            s_units, s_meta = ai.judge_audio(sem_policy, sem_card, wav)
+        self.assertEqual(s_units, ["complete", "partial", "incorrect"])
+        self.assertEqual(s_meta["judge_mode"], "semantic_cloze")
+        self.assertIn("equivalent meanings", s_captured["instruction"])
+        self.assertIn("homophones", s_captured["instruction"])
+        self.assertIn("in original order", s_captured["instruction"])
+
+        # Exact-term cloze rubric with distinct per-blank verdicts and length enforcement.
         attr_policy = content.policy_for("passage", "cloze", dimension="attribution")
         attr_card = {
             "format": "cloze",
@@ -661,9 +1185,11 @@ class ContentStrategyTests(SimpleTestCase):
             "answers": ["宋", "陆游"],
             "explanation": "宋代陆游。",
         }
-        with patch("arena.ai.request_json", return_value={"units": ["complete", "complete"]}):
+        with patch(
+            "arena.ai.request_json", return_value={"units": ["incorrect", "complete"]}
+        ):
             units2, meta2 = ai.judge_audio(attr_policy, attr_card, wav)
-        self.assertEqual(units2, ["complete", "complete"])
+        self.assertEqual(units2, ["incorrect", "complete"])
         self.assertEqual(meta2["judge_mode"], "exact_term")
 
         with patch("arena.ai.request_json", return_value={"units": ["complete"]}):
