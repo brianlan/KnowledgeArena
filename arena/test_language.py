@@ -5252,6 +5252,73 @@ comprehension:
                 "请输入有效的释义内容（最多 1000 个字符）。",
                 "Enter a valid gloss meaning (up to 1000 characters).",
             ),
+            (
+                {
+                    "type": "classical",
+                    "source_id": "bad_notes_list_37",
+                    "translation": {
+                        "source_id": "bad_notes_list_37",
+                        "category": "古诗词",
+                        "title": "X",
+                        "units": [
+                            {
+                                "id": 1,
+                                "original": "x",
+                                "translation": "y",
+                                "notes": {"type": "典故", "explanation": "e"},
+                            }
+                        ],
+                    },
+                    "comprehension": {
+                        "source_id": "bad_notes_list_37",
+                        "category": "古诗词",
+                        "title": "X",
+                        "theme": {"core": "c"},
+                    },
+                },
+                "古诗文单元 1 notes 必须是列表。",
+                "Classical unit 1 notes must be a list.",
+            ),
+            (
+                {
+                    "type": "classical",
+                    "source_id": "bad_traits_list_37",
+                    "translation": {
+                        "source_id": "bad_traits_list_37",
+                        "category": "古诗词",
+                        "title": "X",
+                        "units": [{"id": 1, "original": "x", "translation": "y"}],
+                    },
+                    "comprehension": {
+                        "source_id": "bad_traits_list_37",
+                        "category": "古诗词",
+                        "title": "X",
+                        "characters": [{"name": "甲", "traits": "勇敢"}],
+                    },
+                },
+                "人物 traits 必须是列表。",
+                "Character traits must be a list.",
+            ),
+            (
+                {
+                    "type": "classical",
+                    "source_id": "bad_title_blank_37",
+                    "translation": {
+                        "source_id": "bad_title_blank_37",
+                        "category": "古诗词",
+                        "title": "乞巧___",
+                        "units": [{"id": 1, "original": "x", "translation": "y"}],
+                    },
+                    "comprehension": {
+                        "source_id": "bad_title_blank_37",
+                        "category": "古诗词",
+                        "title": "乞巧___",
+                        "theme": {"core": "c"},
+                    },
+                },
+                "古诗文标题不能包含「___」填空占位符。",
+                "Classical title must not contain '___' blank placeholders.",
+            ),
         ):
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
                 json.dump(payload_obj, tmp, ensure_ascii=False)

@@ -132,10 +132,6 @@ export function bindScopePicker(form) {
   }
   return {
     async preselectItem(itemId) {
-      for (const details of detailsList) {
-        const colId = details.dataset.collection;
-        loadSeq.set(colId, (loadSeq.get(colId) || 0) + 1);
-      }
       let data;
       try {
         data = await api('scope/items');
