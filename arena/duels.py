@@ -654,8 +654,22 @@ def command(request, pk):
         else:
             duel.ready_b = True
         if duel.ready_a and duel.ready_b:
-            duel.state, duel.clock = "playing", timezone.now() + timedelta(seconds=3)
-            duel.waiting = False
+            first_ready = (
+                duel.rounds.filter(content__isnull=False, number__gte=duel.number)
+                .order_by("number")
+                .first()
+            )
+            if first_ready is None:
+                duel.state, duel.message = (
+                    "cancelled",
+                    "Question generation failed. Start a new match to try again.",
+                )
+            else:
+                duel.number = first_ready.number
+                duel.state, duel.clock = "playing", timezone.now() + timedelta(
+                    seconds=3
+                )
+                duel.waiting = False
         duel.save()
     elif action == "stop":
         n = integer(request.payload.get("number"))
@@ -728,7 +742,9 @@ def submit_audio(request, pk):
     units, meta = [], {}
     kind = sub.round.target.item.kind
     card_format = (sub.round.content or {}).get("format", "cloze")
-    policy = content.policy_for(kind, card_format)
+    policy = content.policy_for(
+        kind, card_format, dimension=sub.round.target.dimension
+    )
     for attempt in range(2):
         try:
             units, meta = ai.judge_audio(policy, sub.round.content, audio)

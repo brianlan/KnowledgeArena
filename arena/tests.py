@@ -6410,3 +6410,155 @@ class TargetStudyDuelFeedbackTests(TestCase):
         self.assertEqual(fin["rounds"][0]["format"], "cloze")
         can = self.ca.get(f"/api/arena/{legacy_cancelled.pk}").json()
         self.assertEqual((can["state"], can["message"]), ("cancelled", "Legacy cancelled."))
+
+    def test_passage_attribution_and_recitation_use_exact_term_and_verbatim_modes(self):
+        p_col = Collection.objects.create(name="PassageModes")
+        p_item = Item.objects.create(
+            collection=p_col,
+            kind="passage",
+            title="静夜思",
+            text="床前明月光，\n疑是地上霜。",
+            payload={"attribution": {"author": "李白", "period": "唐"}},
+        )
+        plan = content.plan_targets(p_item)
+        selection.sync_targets(p_item, plan.targets)
+        t_rec = (
+            Target.objects.filter(item=p_item, dimension="recitation")
+            .order_by("order")
+            .first()
+        )
+        t_attr = (
+            Target.objects.filter(item=p_item, dimension="attribution")
+            .order_by("order")
+            .first()
+        )
+        self.assertIsNotNone(t_rec)
+        self.assertIsNotNone(t_attr)
+        c_rec = Card.objects.get(target=t_rec, active=True)
+        c_attr = Card.objects.get(target=t_attr, active=True)
+
+        digest = hashlib.sha256(wav_file().read()).hexdigest()
+        for target, card, expected_mode in (
+            (t_attr, c_attr, "exact_term"),
+            (t_rec, c_rec, "verbatim"),
+        ):
+            mock_units = ["partial"] * len(card.content["answers"])
+            Study.objects.filter(user=self.a).delete()
+            study_row = Study.objects.create(user=self.a, cards=[card.pk])
+            with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
+                "arena.ai.request_json", return_value={"units": mock_units}
+            ):
+                resp = self.ca.post(
+                    "/api/study/act",
+                    {
+                        "id": study_row.pk,
+                        "position": 0,
+                        "action": "speak",
+                        "elapsed": 3000,
+                        "audio": wav_file(),
+                    },
+                )
+            self.assertEqual(resp.status_code, 200)
+            review = Review.objects.filter(user=self.a, card=card).order_by("-id").first()
+            self.assertEqual(review.meta["judge_mode"], expected_mode)
+            self.assertEqual(review.grade, "C")
+
+            duel = Duel.objects.create(
+                a=self.a,
+                b=self.b,
+                scope=[p_col.pk],
+                size=1,
+                mode="invite",
+                state="playing",
+                ready_a=True,
+                ready_b=True,
+                clock=timezone.now() - timedelta(seconds=1),
+            )
+            Round.objects.create(
+                duel=duel, number=1, target=target, card=card, content=card.content
+            )
+            sub_id = post(
+                self.ca,
+                f"arena/{duel.pk}/act",
+                {"number": 1, "action": "stop", "digest": digest},
+            ).json()["submission"]
+            with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
+                "arena.ai.request_json", return_value={"units": mock_units}
+            ):
+                audio_resp = self.ca.post(
+                    f"/api/arena/{duel.pk}/audio",
+                    {"submission": sub_id, "audio": wav_file()},
+                )
+            self.assertEqual(audio_resp.status_code, 200)
+            sub = Submission.objects.get(pk=sub_id)
+            self.assertEqual(sub.meta["judge_mode"], expected_mode)
+            self.assertEqual(sub.status, "incorrect")
+            Duel.objects.filter(pk=duel.pk).update(state="finished")
+
+    def test_legacy_ready_room_skips_blank_first_round_and_cancels_when_empty(self):
+        now = timezone.now()
+        duel = Duel.objects.create(
+            a=self.a,
+            b=self.b,
+            scope=[self.col.pk],
+            size=3,
+            mode="invite",
+            state="ready",
+            clock=now + timedelta(minutes=5),
+        )
+        Round.objects.create(duel=duel, number=1, target=self.t_gloss, content=None)
+        Round.objects.create(duel=duel, number=2, target=self.t_theme, content=self.open_qa_card)
+        Round.objects.create(duel=duel, number=3, target=self.t_char, content=self.cloze_card)
+
+        now_ref = [now]
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
+            for client in (self.ca, self.cb):
+                post(client, f"arena/{duel.pk}/act", {"action": "ready"})
+            duel.refresh_from_db()
+            self.assertEqual((duel.state, duel.number), ("playing", 2))
+            self.assertEqual(Round.objects.get(duel=duel, number=1).outcome, "")
+
+            # Round 2 plays cleanly (no prompt: null).
+            base = duel.clock
+            now_ref[0] = base
+            playing2 = self.ca.get(f"/api/arena/{duel.pk}").json()
+            self.assertEqual((playing2["state"], playing2["number"]), ("playing", 2))
+            self.assertEqual(playing2["prompt"], self.open_qa_card["prompt"])
+
+            # Round 2 reveal -> round 3 playing -> round 3 reveal -> finished (2 played, 1 failed).
+            now_ref[0] = base + timedelta(seconds=30)
+            self.assertEqual(self.ca.get(f"/api/arena/{duel.pk}").json()["state"], "reveal")
+            now_ref[0] = base + timedelta(seconds=37)
+            playing3 = self.ca.get(f"/api/arena/{duel.pk}").json()
+            self.assertEqual((playing3["state"], playing3["number"]), ("playing", 3))
+            self.assertEqual(playing3["prompt"], self.cloze_card["prompt"])
+            now_ref[0] = base + timedelta(seconds=67)
+            self.assertEqual(self.ca.get(f"/api/arena/{duel.pk}").json()["state"], "reveal")
+            now_ref[0] = base + timedelta(seconds=74)
+            fin = self.ca.get(f"/api/arena/{duel.pk}").json()
+            self.assertEqual(
+                (fin["state"], fin["requested"], fin["played"], fin["failed"]),
+                ("finished", 3, 2, 1),
+            )
+            self.assertEqual([r["number"] for r in fin["rounds"]], [2, 3])
+            self.assertEqual(Round.objects.get(duel=duel, number=1).outcome, "")
+
+        # Legacy ready room where every round is blank cancels cleanly instead of playing null.
+        empty_duel = Duel.objects.create(
+            a=self.a,
+            b=self.b,
+            scope=[self.col.pk],
+            size=1,
+            mode="invite",
+            state="ready",
+            clock=now + timedelta(minutes=5),
+        )
+        Round.objects.create(duel=empty_duel, number=1, target=self.t_gloss, content=None)
+        for client in (self.ca, self.cb):
+            post(client, f"arena/{empty_duel.pk}/act", {"action": "ready"})
+        empty_duel.refresh_from_db()
+        self.assertEqual(empty_duel.state, "cancelled")
+        self.assertEqual(
+            empty_duel.message,
+            "Question generation failed. Start a new match to try again.",
+        )

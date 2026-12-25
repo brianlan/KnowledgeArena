@@ -250,7 +250,9 @@ def submit(request):
         target = {"round": turn}
 
     card_format = (card_content or {}).get("format", "cloze")
-    policy = content.policy_for(target_obj.item.kind, card_format)
+    policy = content.policy_for(
+        target_obj.item.kind, card_format, dimension=target_obj.dimension
+    )
     allowed_question = set(policy.feedback_question_reasons)
     if any(
         REASON_CATEGORY[r] == "question" and r not in allowed_question

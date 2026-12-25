@@ -57,7 +57,9 @@ def snapshot(study):
         item = card.target.item
         if (not item.archived and not card.target.archived) or study.result:
             card_format = (card.content or {}).get("format", "cloze")
-            policy = content.policy_for(item.kind, card_format)
+            policy = content.policy_for(
+                item.kind, card_format, dimension=card.target.dimension
+            )
             data = {
                 "id": study.pk,
                 "position": study.position,
@@ -206,7 +208,9 @@ def act(request):
         study.claimed_at = timezone.now()
         study.save(update_fields=["claim", "claimed_at"])
     card_format = (card.content or {}).get("format", "cloze")
-    policy = content.policy_for(item.kind, card_format)
+    policy = content.policy_for(
+        item.kind, card_format, dimension=card.target.dimension
+    )
     try:
         units, meta = ai.judge_audio(policy, card.content, audio)
     except ai.ModelError:
