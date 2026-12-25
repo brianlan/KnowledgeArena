@@ -255,9 +255,15 @@ def _is_single_classical_mapping(data) -> bool:
 
 
 def _classical_render_changed(existing: Item, parsed: content.ParsedItem) -> bool:
-    return existing.title != parsed.title or (existing.payload or {}).get(
-        "genre", ""
-    ) != (parsed.payload or {}).get("genre", "")
+    return selection.canonical_json(
+        content._item_context(
+            existing.kind, existing.title, existing.text, existing.payload or {}
+        )
+    ) != selection.canonical_json(
+        content._item_context(
+            parsed.kind, parsed.title, parsed.text, parsed.payload or {}
+        )
+    )
 
 
 def upsert_classical_item(

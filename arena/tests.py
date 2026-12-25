@@ -5892,6 +5892,102 @@ class SelectionImportWorkerCLITests(TestCase):
         self.assertNotIn("诗句", ut_card_after.content["prompt"])
         self.assertEqual(Progress.objects.get(pk=p_ut.pk).memory, {"s": 4})
 
+        # Changing only attribution or source.text with an already-active LLM-rendered target
+        # (note:u1:0) must refresh that target with updated item context and preserve Progress.
+        t_note = item.targets.get(key="note:u1:0")
+        old_note_card = Card.objects.create(
+            target=t_note,
+            content={
+                "format": "open_qa",
+                "prompt": "旧版用典问题：请结合原句说明依据？",
+                "reference": "化用牛郎织女传说。",
+                "key_points": ["用典"],
+                "explanation": "旧版解析。",
+            },
+            active=True,
+        )
+        p_note = Progress.objects.create(
+            user=self.a, target=t_note, memory={"s": 5}, due=due
+        )
+        seen_contexts = []
+
+        def fake_note_render(kind, item_ctx, target_spec, *, previous=None):
+            seen_contexts.append(dict(item_ctx))
+            period = item_ctx.get("attribution", {}).get("period", "")
+            text_len = len(item_ctx.get("text", ""))
+            return (
+                {
+                    "format": "open_qa",
+                    "prompt": f"手法问题（{period}·{text_len}字）：请说明《乞巧》前两句运用了什么表达手法及判断依据？",
+                    "reference": "化用牛郎织女七夕鹊桥相会的传说。",
+                    "key_points": ["用典", "牛郎织女鹊桥相会"],
+                    "explanation": "新版解析。",
+                },
+                {"card_model": "test-card", "dimension": "note"},
+            )
+
+        for variant_doc, expected_period, expected_text in (
+            (
+                {**doc_v3, "attribution": {"author": "林杰", "period": "晚唐"}},
+                "晚唐",
+                doc_v3["source"]["text"],
+            ),
+            (
+                {
+                    **doc_v3,
+                    "attribution": {"author": "林杰", "period": "晚唐"},
+                    "source": {
+                        "text": doc_v3["source"]["text"] + "\n（修订校注版）"
+                    },
+                },
+                "晚唐",
+                doc_v3["source"]["text"] + "\n（修订校注版）",
+            ),
+        ):
+            rev_before = t_note.revision
+            seen_contexts.clear()
+            dry_s, dry_sum = catalog.upsert_classical_item(
+                self.col1.pk,
+                content.parse_item({**variant_doc, "type": "classical"}),
+                dry_run=True,
+            )
+            self.assertEqual(dry_s, "updated")
+            self.assertGreaterEqual(dry_sum.jobs_queued, 1)
+
+            resp = self.staff.post(
+                f"/api/admin/import?collection={self.col1.pk}",
+                data=yaml.safe_dump(variant_doc, allow_unicode=True).encode("utf-8"),
+                content_type="application/yaml",
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.json()["updated"], 1)
+            t_note.refresh_from_db()
+            self.assertEqual(t_note.revision, rev_before + 1)
+            self.assertTrue(
+                Job.objects.filter(
+                    item=item, target=t_note, kind="card", revision=t_note.revision
+                ).exists()
+            )
+            with patch("arena.ai.render_target_card", side_effect=fake_note_render):
+                while jobs.work_one():
+                    pass
+            self.assertEqual(
+                Job.objects.get(
+                    item=item, target=t_note, kind="card", revision=t_note.revision
+                ).state,
+                "done",
+            )
+            self.assertEqual(len(seen_contexts), 1)
+            self.assertEqual(seen_contexts[0]["attribution"]["period"], expected_period)
+            self.assertEqual(seen_contexts[0]["text"], expected_text)
+            self.assertEqual(Progress.objects.get(pk=p_note.pk).memory, {"s": 5})
+
+        old_note_card.refresh_from_db()
+        self.assertFalse(old_note_card.active)
+        self.assertIn(
+            "晚唐", Card.objects.get(target=t_note, active=True).content["prompt"]
+        )
+
     @patch.dict("os.environ", {"ARENA_IMPORT_TOKEN": "yaml-token"})
     def test_yaml_json_csv_import_api_and_web_uploads(self):
         c = Client(enforce_csrf_checks=True)
