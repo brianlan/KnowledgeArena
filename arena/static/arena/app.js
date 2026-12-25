@@ -120,7 +120,7 @@ async function route() {
   controller?.abort();
   controller = new AbortController();
   const signal = controller.signal;
-  let [page, id] = location.hash.slice(1).split('/');
+  let [page, id, extra] = location.hash.slice(1).split('/');
   if (!state.user) page = 'login';
   else if (!page || page === 'login') page = 'home';
   if (!state.user && location.hash !== '#login') {
@@ -133,7 +133,15 @@ async function route() {
   window.scrollTo(0, 0);
   try {
     if (page === 'login') login(root);
-    else if (page === 'study') await studySetup(root, id);
+    else if (page === 'study')
+      await studySetup(
+        root,
+        id === 'item' && /^\d+$/.test(extra)
+          ? { itemId: Number(extra) }
+          : /^\d+$/.test(id)
+            ? { collectionId: id }
+            : {}
+      );
     else if (page === 'practice') await practice(root, signal);
     else if (page === 'arena') await arena(root, signal);
     else if (page === 'room' && /^\d+$/.test(id)) await room(root, id, signal);

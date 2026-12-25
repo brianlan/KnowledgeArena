@@ -4,13 +4,14 @@ import {
   go,
   heading,
   scopePicker,
-  selected,
+  bindScopePicker,
   field,
   action,
   formAction,
-  blank,
+  promptHtml,
   back,
   kind,
+  dimensionLabel,
   notify
 } from './core.js';
 import { render, msg, dateLabel, localize, setMessage } from './i18n.js';
@@ -23,23 +24,28 @@ import {
   submitFeedback
 } from './feedback.js';
 
-export async function studySetup(root, preselect) {
+export async function studySetup(root, preselect = {}) {
   const [lib, current] = await Promise.all([api('home'), api('study/current')]);
   render(
     root,
     heading('Study') +
-      `<div class="narrow panel"><h2 data-msg>Choose your practice set</h2><p class="muted" data-msg>Due reviews come first, filled randomly from new items and shuffled.</p><form id="setup">${scopePicker(lib.collections)}${lib.collections.length ? field('Questions', '<input type="number" min="1" max="100" name="count" value="20" required>') : ''}<div class="actions"><button class="accent" data-msg>Start studying</button>${current.prompt ? '<a class="btn secondary" href="#practice" data-msg>Resume session</a>' : ''}</div></form></div>`
+      `<div class="narrow panel"><h2 data-msg>Choose your practice set</h2><p class="muted" data-msg>Due reviews come first, filled randomly from new items and shuffled.</p><form id="setup">${scopePicker(lib.collections, { allowItems: true })}${lib.collections.length ? field('Questions', '<input type="number" min="1" max="100" name="count" value="20" required>') : ''}<div class="actions"><button class="accent" data-msg>Start studying</button>${current.prompt ? '<a class="btn secondary" href="#practice" data-msg>Resume session</a>' : ''}</div></form></div>`
   );
-  if (preselect) {
+  const form = root.querySelector('#setup');
+  const picker = bindScopePicker(form);
+  if (preselect?.itemId) {
+    await picker.preselectItem(preselect.itemId);
+  } else if (preselect?.collectionId) {
     const boxes = root.querySelectorAll('[name=collections]');
-    boxes.forEach((el) => (el.checked = el.value === preselect));
+    boxes.forEach((el) => (el.checked = el.value === String(preselect.collectionId)));
     boxes[0]?.dispatchEvent(new Event('change', { bubbles: true }));
   }
   formAction(
     '#setup',
     async (e) => {
+      const sc = await picker.payload();
       await api('study/start', {
-        collections: selected(e.target),
+        ...sc,
         count: Number(e.target.elements.count?.value ?? 20)
       });
       go('practice');
@@ -131,7 +137,8 @@ export async function practice(root, signal) {
         hasAudio: hasLocalAudio(),
         submitted: new Set(card.reported_reasons ?? []),
         selected: fbSelected,
-        submitting: fbSubmitting
+        submitting: fbSubmitting,
+        format: card.format || 'cloze'
       })
     );
     localize(cardBox.querySelector('.feedback-panel'));
@@ -207,10 +214,14 @@ export async function practice(root, signal) {
       );
       return;
     }
+    const dimTag =
+      card.dimension && !(card.type === 'knowledge' && card.dimension === 'core')
+        ? ' · ' + dimensionLabel(card.dimension)
+        : '';
     render(
       root,
       heading('Solo practice', '<a href="#study" class="btn outline" data-msg>Leave session</a>') +
-        `<div class="narrow"><div class="row-between"><strong>${esc(card.collection)}</strong><span class="meta">${msg('Card {n} / {total}', { n: card.position + 1, total: card.total })}</span></div><div class="progress-track"><i style="width:${((card.position + 1) / card.total) * 100}%"></i></div><article class="study-card"><div class="eyebrow row-between"><span>${kind(card.type)}${card.back && card.title ? ' · ' + esc(card.title) : ''}</span>${feedbackTrigger(card.reported_reasons?.length ?? 0)}</div><p class="question">${blank(card.prompt)}</p>${card.back ? `<div class="badge">${card.back.grade} · ${msg(card.back.label)}</div>${back(card.back, card.back.units)}<p class="muted">${msg('Next review')} · ${dateLabel(card.back.due, 'datetime')}</p><div class="actions"><button id="next" class="accent" data-msg>Next card</button></div>` : `<div class="actions"><button id="speak" class="accent" data-msg>Speak</button><button id="cancel-recording" class="outline" data-msg hidden>Cancel recording</button><button id="forgot" class="secondary" data-msg>Forgot</button><button id="skip" class="outline" data-msg>Skip</button></div><p class="muted" id="record-state" aria-live="polite"></p>`}</article></div>`
+        `<div class="narrow"><div class="row-between"><strong>${esc(card.collection)}</strong><span class="meta">${msg('Card {n} / {total}', { n: card.position + 1, total: card.total })}</span></div><div class="progress-track"><i style="width:${((card.position + 1) / card.total) * 100}%"></i></div><article class="study-card"><div class="eyebrow row-between"><span>${kind(card.type, card.genre)}${dimTag}${card.title ? ' · ' + esc(card.title) : ''}</span>${feedbackTrigger(card.reported_reasons?.length ?? 0)}</div><p class="question">${promptHtml(card)}</p>${card.back ? `<div class="badge">${card.back.grade} · ${msg(card.back.label)}</div>${back(card.back, card.back.units)}<p class="muted">${msg('Next review')} · ${dateLabel(card.back.due, 'datetime')}</p><div class="actions"><button id="next" class="accent" data-msg>Next card</button></div>` : `<div class="actions"><button id="speak" class="accent" data-msg>Speak</button><button id="cancel-recording" class="outline" data-msg hidden>Cancel recording</button><button id="forgot" class="secondary" data-msg>Forgot</button><button id="skip" class="outline" data-msg>Skip</button></div><p class="muted" id="record-state" aria-live="polite"></p>`}</article></div>`
     );
     for (const name of ['next', 'skip', 'forgot']) action('#' + name, () => send(name), root);
     action(
