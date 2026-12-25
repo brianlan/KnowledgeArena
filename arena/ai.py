@@ -257,6 +257,8 @@ DECOMPOSE_KNOWLEDGE_TASK = (
     "phrases, possibly empty), targets (array of 1–4 target objects)."
 )
 
+_UNICODE_MINUS_RE = re.compile(r"[\u2212\uff0d](?=\d)")
+_UNICODE_PLUS_RE = re.compile(r"\uff0b(?=\d)")
 _DEDUP_STRIP_RE = re.compile(
     r"(?:[\s，。！？；：、,;:!?\"'“”‘’「」『』（）()《》<>【】_]+|[+-](?!\d)|\.(?!\d))"
 )
@@ -296,6 +298,7 @@ _POLARITY_QUESTION_RE = re.compile(
     r"(?:对不对|是不是|正不正确|正确不正确|准不准确|准确不准确|合不合理|合理不合理)"
 )
 _PROMPT_QUOTE_RE = re.compile(r'“([^”]+)”|「([^」]+)」|『([^』]+)』|"([^"]+)"')
+_RUBRIC_QUOTE_RE = re.compile(r'“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"')
 _NOTE_BASIS_PROMPT_RE = re.compile(
     r"(?:依据|理由|为什么|为何|如何体现|怎么体现|怎样体现|如何看出|怎么看出|"
     r"说明理由|说明依据|结合.{0,10}说明|结合.{0,10}分析|请说明|请分析|请解释|"
@@ -304,18 +307,48 @@ _NOTE_BASIS_PROMPT_RE = re.compile(
 )
 _NOTE_TYPE_ONLY_ASK_RE = re.compile(r"(?:什么|哪[种一类]).{0,6}(?:句式|修辞|手法)")
 _MISCONCEPTION_REASON_RE = re.compile(
-    r"(?:为什么|为何|说明理由|说说理由|说出理由|请说明|请解释|请阐述|请分析|"
-    r"原因是什么|什么原因|怎么理解|怎样理解|正确.{0,4}理解|应该.{0,4}理解|"
-    r"错在哪|哪里不对|有何不妥|why|explain\s+why|give\s+a?\s*reason)",
+    r"(?:为什么|为何|说明理由|说说理由|说出理由|说明原因|说说原因|"
+    r"请说明|请解释|请阐述|请分析|请说说|"
+    r"原因是什么|什么原因|怎么理解|怎样理解|该如何理解|"
+    r"应[该当]?如何理解|应[该当]?怎么理解|应[该当]?怎样理解|"
+    r"正确.{0,4}理解.{0,4}什么|真正.{0,6}(?:意思|含义|指|强调).{0,4}什么|"
+    r"错在哪|哪里不对|哪里错了|有何不妥|why\b|explain\s+why|give\s+a?\s*reason)",
     re.I,
 )
 _GROUP_ENUM_LEAD_RE = re.compile(
     r"^(?:.*?(?:分别是|包括|分为|是指|指的是|就是|共有|有|为|是))"
 )
+_TRAILING_CLAUSE_PREFIX_RE = re.compile(
+    r"^(?:它们|他们|她们|这些|那些|其中|都是|这是|那是|也是|并且|而且|但是|因此|所以|从而|合称|统称|简称|总称)"
+)
+
+
+def _normalize_numeric_signs(text):
+    if not text:
+        return ""
+    text = _UNICODE_MINUS_RE.sub("-", text)
+    return _UNICODE_PLUS_RE.sub("+", text)
+
+
+def _norm_with_index_map(text):
+    raw = _normalize_numeric_signs(text or "")
+    chars = []
+    indices = []
+    n = len(raw)
+    i = 0
+    while i < n:
+        m = _DEDUP_STRIP_RE.match(raw, i)
+        if m:
+            i = m.end()
+            continue
+        chars.append(raw[i].lower())
+        indices.append(i)
+        i += 1
+    return "".join(chars), indices, raw
 
 
 def _norm_compare(text):
-    return _DEDUP_STRIP_RE.sub("", text).lower()
+    return _DEDUP_STRIP_RE.sub("", _normalize_numeric_signs(text or "")).lower()
 
 
 def _prompt_reveals_attribution(prompt, answers):
@@ -458,6 +491,42 @@ def _check_open_qa_leaks(dimension, spec, prompt, reference, key_points):
         )
 
 
+_MYTH_BA_RE = re.compile(
+    r"^把(.+?)(?:理解成|理解为|误解成|误解为|当作|当成|看作|看成|说成)(.+)$"
+)
+_MYTH_QUOTED_IS_RE = re.compile(
+    r'^([“"「『][^”"」』]+[”"」』])(?:就是|是指|是在说|是说|是)(.+)$'
+)
+
+
+def _misconception_claim_anchor(spec):
+    """Return the canonical misconception claim anchored to target.spec.myth."""
+    myth = (spec.get("myth") or "").strip().rstrip("。！？!?；;.")
+    if not myth:
+        return ""
+    stripped = re.sub(
+        r"^(?:(?:有人|有同学|不少人)?(?:认为|以为|觉得))", "", myth
+    ).strip()
+    if len(_norm_compare(stripped)) >= 6:
+        return stripped
+    return myth
+
+
+def _misconception_claim_anchors(spec):
+    """Return required anchor part(s) binding a misconception prompt to target.spec.myth."""
+    claim = _misconception_claim_anchor(spec)
+    if not claim:
+        return []
+    if "或者" not in claim and "，或" not in claim:
+        for pat in (_MYTH_BA_RE, _MYTH_QUOTED_IS_RE):
+            m = pat.match(claim)
+            if m:
+                left, right = m.group(1).strip(), m.group(2).strip()
+                if len(_norm_compare(left)) >= 2 and len(_norm_compare(right)) >= 2:
+                    return [left, right]
+    return [claim]
+
+
 def _misconception_grading_data(spec):
     """Derive authoritative misconception reference, checkpoints, and explanation from spec."""
     correction = (spec.get("correction") or "").strip()
@@ -482,13 +551,11 @@ def _misconception_grading_data(spec):
 
 def _validate_open_qa_rubric(dimension, spec, prompt, key_points):
     """Ensure open Q&A prompt explicitly asks for every graded detail in key_points."""
+    unquoted = _RUBRIC_QUOTE_RE.sub("", prompt)
     if dimension == "note":
         note_type = (spec.get("note_type") or "").strip()
         norm_type = _norm_compare(note_type)
-        has_basis_ask = (
-            bool(_NOTE_BASIS_PROMPT_RE.search(prompt))
-            or (prompt.count("？") + prompt.count("?")) >= 2
-        )
+        has_basis_ask = bool(_NOTE_BASIS_PROMPT_RE.search(unquoted))
         if len(key_points) >= 2 and not has_basis_ask:
             raise ModelError(
                 "The note prompt must ask for the textual basis or explanation whenever "
@@ -498,18 +565,40 @@ def _validate_open_qa_rubric(dimension, spec, prompt, key_points):
             len(key_points) == 1
             and norm_type
             and not has_basis_ask
-            and _NOTE_TYPE_ONLY_ASK_RE.search(prompt)
+            and _NOTE_TYPE_ONLY_ASK_RE.search(unquoted)
             and norm_type not in _norm_compare(key_points[0])
         ):
             raise ModelError(
                 "The note prompt does not ask for the detail required by key_points."
             )
     elif dimension == "misconception":
-        has_reason_ask = (
-            bool(_MISCONCEPTION_REASON_RE.search(prompt))
-            or (prompt.count("？") + prompt.count("?")) >= 2
-        )
-        if not has_reason_ask:
+        anchors = _misconception_claim_anchors(spec)
+        if anchors:
+            spans = []
+            for part in anchors:
+                span = _find_source_span(prompt, part)
+                if span is None:
+                    raise ModelError(
+                        "The misconception prompt did not keep the assigned target.spec.myth claim."
+                    )
+                spans.append(span)
+            spans.sort()
+            merged = []
+            for s, e in spans:
+                if merged and s <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+                else:
+                    merged.append((s, e))
+            segments = []
+            cursor = 0
+            for s, e in merged:
+                segments.append(_RUBRIC_QUOTE_RE.sub("", prompt[cursor:s]))
+                cursor = e
+            segments.append(_RUBRIC_QUOTE_RE.sub("", prompt[cursor:]))
+            unquoted_framing = " ".join(segments)
+        else:
+            unquoted_framing = unquoted
+        if not _MISCONCEPTION_REASON_RE.search(unquoted_framing):
             raise ModelError(
                 "The misconception prompt must explicitly ask why or for the correct understanding."
             )
@@ -590,7 +679,8 @@ def _is_packed_knowledge_answer(ans, *, source_text=""):
 
 
 def _prompt_contains_term(prompt, term):
-    cleaned = term.strip()
+    norm_prompt = _normalize_numeric_signs(prompt)
+    cleaned = _normalize_numeric_signs(term).strip()
     norm_term = _norm_compare(cleaned)
     if not norm_term:
         return False
@@ -605,19 +695,19 @@ def _prompt_contains_term(prompt, term):
             if cleaned[-1].isalnum()
             else ""
         )
-        return bool(re.search(left + re.escape(cleaned) + right, prompt, flags=re.I))
-    return norm_term in _norm_compare(prompt)
+        return bool(re.search(left + re.escape(cleaned) + right, norm_prompt, flags=re.I))
+    return norm_term in _norm_compare(norm_prompt)
 
 
 def _quote_grounds_answer(quote, answer):
-    cleaned = answer.strip()
+    cleaned = _normalize_numeric_signs(answer).strip()
     if not cleaned:
         return False
     if cleaned.isascii():
         return _prompt_contains_term(quote, cleaned)
     if _norm_compare(cleaned) not in _norm_compare(quote):
         return False
-    for num in re.findall(r"[+-]?\d+(?:\.\d+)?", cleaned):
+    for num in re.findall(r"(?<![A-Za-z0-9_])[+-]?\d+(?:\.\d+)?|\d+(?:\.\d+)?", cleaned):
         if not _prompt_contains_term(quote, num):
             return False
     return True
@@ -641,17 +731,17 @@ def _completed_stem_matches_source(question, answers, source_quote):
     norm_quote = _norm_compare(source_quote)
     if not norm_comp or not norm_quote:
         return completed
-    if norm_comp in norm_quote:
+    if _find_source_span(source_quote, completed) is not None:
         return completed
-    if norm_quote in norm_comp:
-        # Framing added around source_quote: ensure every blank lies inside source_quote.
-        # Verify by locating source_quote in completed (exact or stripped outer punctuation).
-        trimmed_q = source_quote.strip(" ，。！？；;：:\t\r\n")
-        if trimmed_q and trimmed_q in completed:
-            prefix, suffix = completed.split(trimmed_q, 1)
+    if _find_source_span(completed, source_quote) is not None:
+        trimmed_q = _normalize_numeric_signs(source_quote).strip(" ，。！？；;：:\t\r\n")
+        norm_completed = _normalize_numeric_signs(completed)
+        if trimmed_q and trimmed_q in norm_completed:
+            prefix, suffix = norm_completed.split(trimmed_q, 1)
+            norm_question = _normalize_numeric_signs(question)
             if (
-                question.startswith(prefix)
-                and (not suffix or question.endswith(suffix))
+                norm_question.startswith(prefix)
+                and (not suffix or norm_question.endswith(suffix))
                 and "___" not in prefix
                 and "___" not in suffix
             ):
@@ -664,20 +754,46 @@ def _completed_stem_matches_source(question, answers, source_quote):
 def _cited_sentence(source_text, source_quote):
     if not source_text or not source_quote:
         return source_quote or ""
-    norm_q = _norm_compare(source_quote)
     for sent in re.split(r"[。！？!?;\n]+", source_text):
         sent = sent.strip()
-        if sent and norm_q in _norm_compare(sent):
+        if sent and _find_source_span(sent, source_quote) is not None:
             return sent
     return source_quote
 
 
 def _extract_source_enum_members(text):
-    """Extract enumerated list runs (separated by 、, ，, or ,) inside one sentence."""
+    """Extract enumerated list runs (、-separated or comma-separated) inside one sentence."""
     lists = []
     for clause in re.split(r"[。！？；;：:（）()\n]+", text or ""):
-        raw_chunks = [p.strip() for p in re.split(r"[、，,]", clause) if p.strip()]
-        if len(raw_chunks) < 2:
+        # Pass 1: 、-separated lists stay bounded within comma-free segments so trailing prose
+        # after a comma ("…指南针，它们深刻影响了世界。") is never counted as an extra member.
+        for seg in re.split(r"[，,]", clause):
+            if "、" not in seg:
+                continue
+            raw_chunks = [p.strip() for p in seg.split("、") if p.strip()]
+            if len(raw_chunks) < 2:
+                continue
+            raw_chunks[0] = _GROUP_ENUM_LEAD_RE.sub("", raw_chunks[0]).strip()
+            items = []
+            for idx, chunk in enumerate(raw_chunks):
+                if not chunk:
+                    continue
+                if idx == len(raw_chunks) - 1:
+                    conj = re.split(r"(?:以及|和|与|及)", chunk)
+                    if (
+                        len(conj) == 2
+                        and all(1 <= len(c.strip()) <= 14 for c in conj)
+                        and not any(w in chunk for w in _CONJUNCTION_COMPOUND_WORDS)
+                    ):
+                        items.extend(c.strip() for c in conj)
+                        continue
+                items.append(chunk)
+            if len(items) >= 3 and all(1 <= len(x) <= 14 for x in items):
+                lists.append(items)
+
+        # Pass 2: comma-separated lists (e.g. "六书包括象形，指事，会意，形声，转注和假借").
+        comma_chunks = [p.strip() for p in re.split(r"[，,]", clause) if p.strip()]
+        if len(comma_chunks) < 3:
             continue
         run = []
 
@@ -685,7 +801,15 @@ def _extract_source_enum_members(text):
             if len(items) >= 3:
                 lists.append(list(items))
 
-        for chunk in raw_chunks:
+        for chunk in comma_chunks:
+            if "、" in chunk:
+                _flush(run)
+                run = []
+                continue
+            if run and _TRAILING_CLAUSE_PREFIX_RE.match(chunk):
+                _flush(run)
+                run = []
+                continue
             stripped = _GROUP_ENUM_LEAD_RE.sub("", chunk).strip() if not run else chunk
             conj = re.split(r"(?:以及|和|与|及)", stripped)
             if (
@@ -756,36 +880,63 @@ def _check_group_visible_members(prompt, answers, group_items):
             )
 
 
-def _find_source_span(norm_source, norm_quote):
+def _find_source_span(source_text, source_quote):
+    """Locate source_quote inside source_text while checking numeric edges before separator stripping."""
+    norm_source, src_idx, raw_source = _norm_with_index_map(source_text)
+    norm_quote, _, raw_quote = _norm_with_index_map(source_quote)
     if not norm_source or not norm_quote:
         return None
+    quote_nums = re.findall(r"\d+(?:\.\d+)?", raw_quote)
     start = 0
     while True:
-        idx = norm_source.find(norm_quote, start)
-        if idx < 0:
+        pos = norm_source.find(norm_quote, start)
+        if pos < 0:
             return None
-        end = idx + len(norm_quote)
-        bad_left = idx > 0 and (
+        orig_start = src_idx[pos]
+        orig_end = src_idx[pos + len(norm_quote) - 1] + 1
+        first_ch = raw_source[orig_start]
+        last_ch = raw_source[orig_end - 1]
+        bad_left = orig_start > 0 and (
             (
-                norm_quote[0].isascii()
-                and norm_quote[0].isdigit()
-                and norm_source[idx - 1] in "0123456789.+-"
+                first_ch.isascii()
+                and first_ch.isdigit()
+                and (
+                    raw_source[orig_start - 1] in "0123456789+-"
+                    or (
+                        raw_source[orig_start - 1] == "."
+                        and orig_start >= 2
+                        and raw_source[orig_start - 2].isascii()
+                        and raw_source[orig_start - 2].isdigit()
+                    )
+                )
             )
             or (
-                norm_quote[0] in "+-"
-                and norm_source[idx - 1].isascii()
-                and norm_source[idx - 1].isdigit()
+                first_ch in "+-"
+                and raw_source[orig_start - 1].isascii()
+                and raw_source[orig_start - 1].isdigit()
             )
         )
-        bad_right = (
-            end < len(norm_source)
-            and norm_quote[-1].isascii()
-            and norm_quote[-1].isdigit()
-            and norm_source[end] in "0123456789."
+        bad_right = orig_end < len(raw_source) and (
+            last_ch.isascii()
+            and last_ch.isdigit()
+            and (
+                (
+                    raw_source[orig_end].isascii()
+                    and raw_source[orig_end].isdigit()
+                )
+                or (
+                    raw_source[orig_end] == "."
+                    and orig_end + 1 < len(raw_source)
+                    and raw_source[orig_end + 1].isascii()
+                    and raw_source[orig_end + 1].isdigit()
+                )
+            )
         )
         if not bad_left and not bad_right:
-            return (idx, end)
-        start = idx + 1
+            matched_slice = raw_source[orig_start:orig_end]
+            if re.findall(r"\d+(?:\.\d+)?", matched_slice) == quote_nums:
+                return (orig_start, orig_end)
+        start = pos + 1
 
 
 def _spans_overlap(a, b):
@@ -831,7 +982,6 @@ def _validate_decomposed_targets(raw_targets, *, source_text=""):
             raise ModelError("Decomposed knowledge targets must not duplicate the same card.")
 
         source_quote = ""
-        norm_quote = ""
         span = None
         raw_quote = entry.get("source_quote")
         if norm_source:
@@ -840,8 +990,7 @@ def _validate_decomposed_targets(raw_targets, *, source_text=""):
                     "Each decomposed knowledge target requires a source_quote grounded in source text."
                 )
             source_quote = raw_quote.strip()
-            norm_quote = _norm_compare(source_quote)
-            span = _find_source_span(norm_source, norm_quote)
+            span = _find_source_span(source_text, source_quote)
             if span is None:
                 raise ModelError(
                     "Decomposed knowledge target source_quote must come from source text."
@@ -852,7 +1001,6 @@ def _validate_decomposed_targets(raw_targets, *, source_text=""):
                 )
         elif isinstance(raw_quote, str) and raw_quote.strip():
             source_quote = raw_quote.strip()
-            norm_quote = _norm_compare(source_quote)
 
         raw_group_items = entry.get("group_items")
         group_items = []
@@ -1170,15 +1318,18 @@ def render_target_card(kind, item_context, target_spec, *, previous=None):
                 "(short explanation in the source language)."
             )
         elif dimension == "misconception":
+            anchored_claim = _misconception_claim_anchor(spec)
+            if anchored_claim:
+                user_payload["anchored_claim"] = anchored_claim
             task = (
                 "Write ONE concise natural open-ended oral misconception-check question (answerable "
-                "aloud in 30 seconds) based strictly on target.spec.myth and target.spec.correction. "
-                "Include the work title and relevant quote/context in the prompt so it is self-contained. "
-                "Always ask BOTH whether the misconception is right AND WHY (or for the correct "
-                "understanding), without giving away target.spec.correction in the prompt. The "
-                "application derives grading data authoritatively from target.spec.correction. Do NOT "
-                "use ___ blanks. Return ONLY a JSON object with keys: prompt (string), reference "
-                "(string), key_points (array of strings), explanation (string)."
+                "aloud in 30 seconds) testing the exact misconception in `anchored_claim` "
+                "(from target.spec.myth). Keep `anchored_claim` verbatim inside your question "
+                "framing, include the work title and relevant quote/context so the prompt is "
+                "self-contained, and always ask BOTH whether that view is right AND WHY (or for "
+                "the correct understanding) outside any quoted text, without giving away "
+                "target.spec.correction. Do NOT use ___ blanks. Return ONLY a JSON object with "
+                "key: prompt (string)."
             )
         elif kind == "classical" and dimension == "unit_translation":
             task = (

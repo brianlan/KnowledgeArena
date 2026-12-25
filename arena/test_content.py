@@ -1252,15 +1252,121 @@ class ContentStrategyTests(SimpleTestCase):
             dec_plan = content.plan_targets(decimal_temp_item, llm=ai)
         self.assertEqual(dec_plan.targets[0].card["answers"], ["-8.5"])
 
-        # Group decomposition: reject partial lists for both 、 and comma-separated lists (benchmark #34).
+        # Typographic U+2212 minus sign ("−8.5") must stay bound to the number.
+        unicode_minus_item = content.parse_item(
+            {"type": "knowledge", "title": "负小数记法", "text": "零下八点五摄氏度记作−8.5℃。"}
+        )
+        for bad_quote, bad_ans in (
+            ("零下八点五摄氏度记作−8.5℃。", "8.5"),
+            ("零下八点五摄氏度记作−8.5℃。", "8.5℃"),
+            ("零下八点五摄氏度记作−8.5℃。", "−8"),
+            ("零下八点五摄氏度记作−8.5℃。", "5"),
+            ("零下八点五摄氏度记作−8", "−8"),
+            ("8.5℃", "8.5"),
+        ):
+            with patch(
+                "arena.ai.request_json",
+                return_value={
+                    "targets": [
+                        {
+                            "key": "uminus",
+                            "core_focus": "零下八点五摄氏度的记法",
+                            "source_quote": bad_quote,
+                            "concept_type": "single",
+                            "prompt": "零下八点五摄氏度记作___。",
+                            "answers": [bad_ans],
+                            "explanation": "负号或小数部分缺失。",
+                        }
+                    ]
+                },
+            ):
+                with self.assertRaises(ai.ModelError):
+                    content.plan_targets(unicode_minus_item, llm=ai)
+
+        for good_ans in ("−8.5", "-8.5"):
+            with patch(
+                "arena.ai.request_json",
+                return_value={
+                    "targets": [
+                        {
+                            "key": "uminus",
+                            "core_focus": "零下八点五摄氏度的记法",
+                            "source_quote": "零下八点五摄氏度记作−8.5℃。",
+                            "concept_type": "single",
+                            "prompt": "零下八点五摄氏度记作___℃。",
+                            "answers": [good_ans],
+                            "explanation": "零下八点五摄氏度记作−8.5℃。",
+                        }
+                    ]
+                },
+            ):
+                uminus_plan = content.plan_targets(unicode_minus_item, llm=ai)
+            self.assertEqual(uminus_plan.targets[0].card["answers"], [good_ans])
+
+        # Separate numbers across a period/newline must not be glued together during span verification.
+        pi_item = content.parse_item(
+            {
+                "type": "knowledge",
+                "title": "圆周率近似值",
+                "text": "圆周率常用近似值为3.14。\n22/7也是一个近似值。",
+            }
+        )
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "targets": [
+                    {
+                        "key": "pi_approx",
+                        "core_focus": "圆周率常用小数近似值",
+                        "source_quote": "圆周率常用近似值为3.14。",
+                        "concept_type": "single",
+                        "prompt": "圆周率常用近似值为___。",
+                        "answers": ["3.14"],
+                        "explanation": "圆周率常用近似值为3.14。",
+                    }
+                ]
+            },
+        ):
+            pi_plan = content.plan_targets(pi_item, llm=ai)
+        self.assertEqual(pi_plan.targets[0].card["answers"], ["3.14"])
+
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "targets": [
+                    {
+                        "key": "pi_glued",
+                        "core_focus": "拼接数字",
+                        "source_quote": "圆周率常用近似值为3.1422",
+                        "concept_type": "single",
+                        "prompt": "圆周率常用近似值为___。",
+                        "answers": ["3.1422"],
+                        "explanation": "跨行拼接的数字应被拒绝。",
+                    }
+                ]
+            },
+        ):
+            with self.assertRaises(ai.ModelError):
+                content.plan_targets(pi_item, llm=ai)
+
+        # Group decomposition: reject partial lists for both 、 and comma-separated lists
+        # (including when source_quote is only a verbatim prefix of the 6-member list).
         for liushu_text, liushu_quote in (
             (
                 "六书是传统解释汉字构造与使用的六类方式，分别是象形、指事、会意、形声、转注、假借。",
                 "六书是传统解释汉字构造与使用的六类方式，分别是象形、指事、会意、形声、转注、假借",
             ),
             (
+                "六书包括象形、指事、会意、形声、转注和假借。",
+                "六书包括象形、指事、会意",
+            ),
+            (
                 "六书包括象形，指事，会意，形声，转注和假借。",
                 "六书包括象形，指事，会意，形声，转注和假借",
+            ),
+            (
+                "六书包括象形，指事，会意，形声，转注和假借。",
+                "六书包括象形，指事，会意",
             ),
             (
                 "六书包括象形，指事，会意，形声，转注和假借，它们是古人总结出的六种造字和用字方法。",
@@ -1285,6 +1391,45 @@ class ContentStrategyTests(SimpleTestCase):
                 with patch("arena.ai.request_json", return_value={"targets": [entry]}):
                     with self.assertRaises(ai.ModelError):
                         content.plan_targets(liushu_item, llm=ai)
+
+        # Short trailing prose clause after a comma must NOT be counted as an extra list member.
+        for inv_text, inv_quote, inv_prompt in (
+            (
+                "中国古代四大发明是造纸术、印刷术、火药、指南针，它们深刻影响了世界。",
+                "中国古代四大发明是造纸术、印刷术、火药、指南针",
+                "中国古代四大发明是___、___、火药、指南针。",
+            ),
+            (
+                "中国古代四大发明是造纸术，印刷术，火药，指南针，它们深刻影响了世界。",
+                "中国古代四大发明是造纸术，印刷术，火药，指南针",
+                "中国古代四大发明是___，___，火药，指南针。",
+            ),
+        ):
+            inv_item = content.parse_item(
+                {"type": "knowledge", "title": "四大发明", "text": inv_text}
+            )
+            with patch(
+                "arena.ai.request_json",
+                return_value={
+                    "targets": [
+                        {
+                            "key": "four_inventions",
+                            "core_focus": "中国古代四大发明",
+                            "source_quote": inv_quote,
+                            "concept_type": "group",
+                            "group_items": ["造纸术", "印刷术", "火药", "指南针"],
+                            "prompt": inv_prompt,
+                            "answers": ["造纸术", "印刷术"],
+                            "explanation": "中国古代四大发明是造纸术、印刷术、火药、指南针。",
+                        }
+                    ]
+                },
+            ):
+                inv_plan = content.plan_targets(inv_item, llm=ai)
+            self.assertEqual(
+                inv_plan.targets[0].spec["group_items"],
+                ["造纸术", "印刷术", "火药", "指南针"],
+            )
 
         # Unrelated larger list in another sentence does NOT break a valid two-item group target.
         med_with_oceans = content.parse_item(
@@ -1652,19 +1797,96 @@ class ContentStrategyTests(SimpleTestCase):
             lsm_card, _ = content.render_card(loushiming, lsm_note, llm=ai)
         self.assertEqual(lsm_card["reference"], "何陋")
 
-        # Successful classical misconception rendering passes full spec and derives
-        # authoritative reference/key_points from target.spec.correction.
+        # Quoted question mark inside "何陋之有？" must NOT satisfy the evidence requirement for
+        # multi-checkpoint note cards, while a one-checkpoint type-only card still succeeds.
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "《陋室铭》中“何陋之有？”使用了什么文言句式？",
+                "reference": "宾语前置，“何陋”是“有”的宾语。",
+                "key_points": ["宾语前置", "“何陋”是“有”的宾语"],
+                "explanation": "问句中只问句式，未问依据。",
+            },
+        ):
+            with self.assertRaises(ai.ModelError):
+                content.render_card(loushiming, lsm_note, llm=ai)
+
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "《陋室铭》中“何陋之有？”使用了什么文言句式？",
+                "reference": "宾语前置。",
+                "key_points": ["宾语前置"],
+                "explanation": "单检查点仅考句式名称。",
+            },
+        ):
+            lsm_type_only, _ = content.render_card(loushiming, lsm_note, llm=ai)
+        self.assertEqual(lsm_type_only["key_points"], ["宾语前置"])
+
+        # Quoted question mark inside a misconception premise must NOT satisfy the reason ask.
+        lsm_mis_item = content.parse_item(
+            {
+                "type": "classical",
+                "source_id": "loushiming_mis",
+                "title": "陋室铭",
+                "genre": "文言文",
+                "translation": {
+                    "units": [
+                        {
+                            "id": 1,
+                            "original": "孔子云：何陋之有？",
+                            "translation": "孔子说：有什么简陋的呢？",
+                        }
+                    ]
+                },
+                "comprehension": {
+                    "misconceptions": [
+                        {
+                            "myth": "认为“何陋之有？”是在抱怨住处简陋。",
+                            "correction": "“何陋之有？”是反问句，意为“没有什么简陋的”，表达安贫乐道的情怀。",
+                            "evidence_unit_ids": [1],
+                        }
+                    ]
+                },
+            }
+        )
+        lsm_mis_target = next(
+            t for t in content.plan_targets(lsm_mis_item).targets if t.dimension == "misconception"
+        )
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "有人认为“何陋之有？”是在抱怨住处简陋，你同意吗？",
+            },
+        ):
+            with self.assertRaises(ai.ModelError):
+                content.render_card(lsm_mis_item, lsm_mis_target, llm=ai)
+
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "《陋室铭》中，有人认为“何陋之有？”是在抱怨住处简陋，你同意吗？为什么？",
+            },
+        ):
+            lsm_mis_card, _ = content.render_card(lsm_mis_item, lsm_mis_target, llm=ai)
+        self.assertEqual(
+            lsm_mis_card["reference"],
+            "“何陋之有？”是反问句，意为“没有什么简陋的”，表达安贫乐道的情怀。",
+        )
+
+        # Successful classical misconception rendering passes full spec, requests prompt only,
+        # and derives authoritative reference/key_points from target.spec.correction.
         llm_mis = {
             "prompt": "《古人谈读书（一）》中，有人把“敏而好学，不耻下问”里的“不耻下问”理解成“不要觉得问问题丢脸”，这样理解准确吗？为什么？",
-            "reference": "正确的理解是，“下问”特指向地位或学问不如自己的人请教。",
-            "key_points": ["正确的理解"],
-            "explanation": "解析。",
         }
         with patch("arena.ai.request_json", return_value=llm_mis) as mock_mis:
             mis_card, mis_meta = content.render_card(
                 parsed, by_key["misconception:0"], llm=ai
             )
         mock_mis.assert_called_once()
+        sent_system = mock_mis.call_args[0][1][0]["content"]
+        self.assertIn("key: prompt (string)", sent_system)
+        self.assertNotIn("key_points (array", sent_system)
         sent_user = json.loads(mock_mis.call_args[0][1][1]["content"])
         self.assertEqual(sent_user["target"]["dimension"], "misconception")
         self.assertEqual(
@@ -1688,23 +1910,59 @@ class ContentStrategyTests(SimpleTestCase):
         )
         self.assertEqual(mis_meta["dimension"], "misconception")
 
+        # Ordinary rephrase of the assigned myth on refresh succeeds.
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "读《古人谈读书（一）》时，有同学认为“不耻下问”就是不要觉得问问题丢脸，你同意吗？请说明理由。",
+            },
+        ):
+            refreshed_mis, _ = content.render_card(
+                parsed,
+                by_key["misconception:0"],
+                previous=mis_card["prompt"],
+                llm=ai,
+            )
+        self.assertEqual(
+            refreshed_mis["reference"], "“下问”特指向地位、学问不如自己的人请教。"
+        )
+
+        # Swapping to another misconception (e.g. "敏而好学"的"敏" or another claim about "不耻下问")
+        # must be rejected on both initial render and refresh.
+        for swapped_prompt in (
+            "《古人谈读书（一）》中，有人认为“敏而好学”的“敏”指勤勉，你同意吗？为什么？",
+            "《古人谈读书（一）》中，有人认为“不耻下问”是指向地位高的人请教，你同意吗？为什么？",
+        ):
+            for prev_prompt in (None, mis_card["prompt"]):
+                with patch(
+                    "arena.ai.request_json",
+                    return_value={"prompt": swapped_prompt},
+                ):
+                    with self.assertRaises(ai.ModelError):
+                        content.render_card(
+                            parsed,
+                            by_key["misconception:0"],
+                            previous=prev_prompt,
+                            llm=ai,
+                        )
+
         # Even if the model returns a negated or contradictory reference/checkpoint,
         # render_card keeps target.spec.correction authoritative for grading.
         for model_contradiction in (
             {
-                "prompt": "《古人谈读书（一）》中，有人认为“不耻下问”只是敢于提问，这样理解对吗？为什么？",
+                "prompt": "《古人谈读书（一）》中，有人认为“不耻下问”就是不要觉得问问题丢脸，这样理解对吗？为什么？",
                 "reference": "“下问”并非特指向地位、学问不如自己的人请教。",
                 "key_points": ["“下问”并非特指向地位、学问不如自己的人请教。"],
                 "explanation": "错误否定。",
             },
             {
-                "prompt": "《古人谈读书（一）》中，有人把“不耻下问”理解成只是敢于提问，这样理解可以吗？为什么？",
+                "prompt": "《古人谈读书（一）》中，有人把“不耻下问”理解成不要觉得问问题丢脸，这样理解可以吗？为什么？",
                 "reference": "可以，这句话只强调敢于提问，并不限制向什么人请教。",
                 "key_points": ["不限定请教对象"],
                 "explanation": "与原文纠正相矛盾。",
             },
             {
-                "prompt": "《古人谈读书（一）》中，有人说“不耻下问”只是敢于提问，这样对吗？正确的理解是什么？",
+                "prompt": "《古人谈读书（一）》中，有人把“不耻下问”理解成“不要觉得问问题丢脸”，这样对吗？正确的理解是什么？",
                 "reference": "正确的理解是：“下问”特指向地位、学问不如自己的人请教。",
                 "key_points": ["“下问”指请教不如自己的人"],
                 "explanation": "以“正确的理解是”开头不应被误拒。",
@@ -1741,21 +1999,15 @@ class ContentStrategyTests(SimpleTestCase):
         for bad_mis in (
             {
                 "prompt": "把“不耻下问”理解成不要觉得问问题丢脸，其实“下问”特指向地位、学问不如自己的人请教，对吗？为什么？",
-                "reference": "不对。",
-                "key_points": ["不对"],
-                "explanation": "解析。",
             },
             {
                 "prompt": "《古人谈读书（一）》中，有人把“敏而好学，不耻下问”里的“不耻下问”理解成“不要觉得问问题丢脸”，这样理解准确吗？",
-                "reference": "不准确。",
-                "key_points": ["不准确"],
-                "explanation": "缺少理由提问。",
             },
             {
-                "prompt": "有人解释“不耻下问”只是敢于提问，这样理解准确吗？",
-                "reference": "不准确。",
-                "key_points": ["不准确"],
-                "explanation": "解释仅出现在前提中。",
+                "prompt": "有人解释把“不耻下问”理解成不要觉得问问题丢脸，这样理解准确吗？",
+            },
+            {
+                "prompt": "有人说应该把“不耻下问”理解成不要觉得问问题丢脸，这样对吗？",
             },
         ):
             with patch("arena.ai.request_json", return_value=bad_mis):
