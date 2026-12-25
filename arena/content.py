@@ -14,11 +14,11 @@ from django.conf import settings
 
 from .ai import (
     ModelError,
-    _BOOK_MARK_STRIP,
     _check_open_qa_leaks,
+    _non_leaking_passage_cue,
     _norm_compare,
-    _prompt_reveals_attribution,
     _select_attribution_fields,
+    _validate_attribution_rephrase,
     _validate_decomposed_targets,
     _validate_knowledge_target_refresh,
     _validate_recitation_card,
@@ -404,6 +404,14 @@ def _has_word_char(text: str) -> bool:
     return any(ch.isalnum() for ch in text)
 
 
+def _trim_word_bounds(text: str, s: int, e: int) -> tuple[int, int]:
+    while s < e and not text[s].isalnum():
+        s += 1
+    while e > s and not text[e - 1].isalnum():
+        e -= 1
+    return s, e
+
+
 def _split_passage_spans(text: str) -> list[tuple[int, int, str]]:
     """Split a passage into (start, end, answer_span) tuples for sentence recall."""
     spans: list[tuple[int, int, str]] = []
@@ -445,13 +453,9 @@ def _split_passage_spans(text: str) -> list[tuple[int, int, str]]:
             sub = span[cut:].strip()
             if _has_word_char(sub) and _has_word_char(span[:cut]):
                 offset = span.find(sub, cut)
-                # Trim trailing non-word punctuation from sub while keeping offsets synced.
-                sub_start = start + offset
-                sub_end = sub_start + len(sub)
-                while sub_end > sub_start and not text[sub_end - 1].isalnum():
-                    sub_end -= 1
-                while sub_start < sub_end and not text[sub_start].isalnum():
-                    sub_start += 1
+                sub_start, sub_end = _trim_word_bounds(
+                    text, start + offset, start + offset + len(sub)
+                )
                 if sub_end > sub_start and _has_word_char(text[sub_start:sub_end]):
                     return [(sub_start, sub_end, text[sub_start:sub_end])]
         word_tokens = [
@@ -459,24 +463,16 @@ def _split_passage_spans(text: str) -> list[tuple[int, int, str]]:
         ]
         if len(word_tokens) >= 2:
             half = len(word_tokens) // 2
-            sub_start = start + word_tokens[half].start()
-            sub_end = start + word_tokens[-1].end()
-            while sub_end > sub_start and not text[sub_end - 1].isalnum():
-                sub_end -= 1
-            while sub_start < sub_end and not text[sub_start].isalnum():
-                sub_start += 1
+            sub_start, sub_end = _trim_word_bounds(
+                text, start + word_tokens[half].start(), start + word_tokens[-1].end()
+            )
             if (
                 sub_end > sub_start
                 and _has_word_char(text[start:sub_start])
                 and _has_word_char(text[sub_start:sub_end])
             ):
                 return [(sub_start, sub_end, text[sub_start:sub_end])]
-        # Trim outer non-word punctuation from the single span so punctuation stays context.
-        core_start, core_end = start, end
-        while core_start < core_end and not text[core_start].isalnum():
-            core_start += 1
-        while core_end > core_start and not text[core_end - 1].isalnum():
-            core_end -= 1
+        core_start, core_end = _trim_word_bounds(text, start, end)
         core = text[core_start:core_end]
         word_positions = [i for i, ch in enumerate(core) if ch.isalnum()]
         if len(word_positions) >= 2:
@@ -514,46 +510,6 @@ def _render_passage_recitation(text: str, title: str, spec: dict) -> dict:
         {"prompt": prompt, "answers": [span], "explanation": explanation},
         max_blanks=1,
     )
-
-
-def _strip_answer_tokens(text: str, answers: list[str]) -> str:
-    cleaned = text
-    for ans in answers:
-        core = ans.strip().strip(_BOOK_MARK_STRIP)
-        if not core:
-            continue
-        pattern = rf"[《“\"‘「『（(]*{re.escape(core)}[》”\"’」』）)]*"
-        cleaned = re.sub(pattern, " ", cleaned, flags=re.I)
-        if len(core) >= 2 and core.endswith(("朝", "代")):
-            stem = core[:-1]
-            cleaned = re.sub(rf"[《“\"‘「『（(]*{re.escape(stem)}[》”\"’」』）)]*", " ", cleaned, flags=re.I)
-    return cleaned
-
-
-def _non_leaking_passage_cue(title: str, text: str, answers: list[str]) -> str:
-    if title:
-        title_cue = f"《{title}》"
-        if not _prompt_reveals_attribution(title_cue, answers):
-            return title_cue
-    for line in text.splitlines():
-        cleaned = line.strip().rstrip(_TRAILING_PUNCT)
-        if not cleaned or not _has_word_char(cleaned):
-            continue
-        candidate = f"「{cleaned[:24]}」"
-        if not _prompt_reveals_attribution(candidate, answers):
-            return candidate
-        for clause in re.split(r"[，。！？；：、,.;:!?]+", cleaned):
-            clause = clause.strip()
-            if clause and _has_word_char(clause):
-                clause_cue = f"「{clause[:24]}」"
-                if not _prompt_reveals_attribution(clause_cue, answers):
-                    return clause_cue
-        stripped = _strip_answer_tokens(cleaned, answers).strip(" \t·：:，。！？；、,.;:!?-—")
-        if stripped and _has_word_char(stripped):
-            excerpt_cue = f"「{stripped[:24]}」"
-            if not _prompt_reveals_attribution(excerpt_cue, answers):
-                return excerpt_cue
-    return "这段原文"
 
 
 def _render_passage_attribution(title: str, text: str, attr: dict) -> dict:
@@ -675,15 +631,7 @@ class _PassageAdapter:
             _validate_recitation_card(text, spec, card, previous=previous)
         elif dimension == "attribution":
             attr = spec.get("attribution") or (payload or {}).get("attribution") or {}
-            _, expected = _select_attribution_fields(attr)
-            if expected and card["answers"] != expected:
-                raise ModelError(
-                    "The generated attribution card did not preserve the target attribution fields."
-                )
-            if _prompt_reveals_attribution(card["prompt"], card["answers"]):
-                raise ModelError("The generated attribution prompt revealed an answer.")
-            if previous and _norm_compare(card["prompt"]) == _norm_compare(previous):
-                raise ModelError("The refreshed attribution prompt did not change wording.")
+            _validate_attribution_rephrase(title, text, attr, card, previous=previous)
         return card, meta
 
 
@@ -716,53 +664,98 @@ def _parse_pos_nums(marker: str, total_occ: int) -> set[int]:
     return set()
 
 
-def _extract_gloss_context_quote(orig: str, term: str, meaning: str, note: str) -> str:
-    """Extract a contextual quote ONLY if it uniquely locates one occurrence of term."""
+def _segment_note_for_gloss(
+    orig: str, term: str, meaning: str, pinyin: str, note: str
+) -> list[str]:
+    """Return note sense-clauses relevant to this gloss (matching pinyin/meaning when multi-sense)."""
     if not note:
+        return []
+    major = [s.strip() for s in re.split(r"[；;\n。]+", note) if s.strip()]
+    groups: list[str] = []
+    for seg in major:
+        # Further split comma-joined contrasting clues (e.g. "前四个…，最后一个…") while
+        # keeping trailing explanation clauses attached to their clue.
+        has_multi_pos = len(list(_POSITION_PATTERN.finditer(seg))) > 1
+        sub_quotes = [
+            next((g for g in m.groups() if g), "").strip()
+            for m in _NOTE_QUOTE_RE.finditer(seg)
+        ]
+        orig_quotes = [
+            q for q in sub_quotes if q and len(q) > len(term) and term in q and q in orig
+        ]
+        if has_multi_pos or len(set(orig_quotes)) > 1:
+            pieces = [p.strip() for p in re.split(r"[，,]+", seg) if p.strip()]
+            cur: list[str] = []
+            for piece in pieces:
+                piece_has_clue = bool(_POSITION_PATTERN.search(piece)) or any(
+                    q in piece for q in orig_quotes
+                )
+                if piece_has_clue and cur:
+                    groups.append("，".join(cur))
+                    cur = [piece]
+                else:
+                    cur.append(piece)
+            if cur:
+                groups.append("，".join(cur))
+        else:
+            groups.append(seg)
+
+    if len(groups) <= 1:
+        return groups
+
+    # Multi-sense note: match the clause(s) describing this gloss's pinyin or meaning.
+    if pinyin:
+        matched = [g for g in groups if pinyin in g]
+        if matched:
+            return matched
+    meaning_key = _clean_answer(meaning)
+    tokens = [t for t in re.split(r"[、，,;；“”\"']+", meaning_key) if t]
+    for min_len in (2, 1):
+        matched = [
+            g for g in groups if any(len(tok) >= min_len and tok in g for tok in tokens)
+        ]
+        if matched:
+            return matched
+    return []
+
+
+def _extract_gloss_context_quote(
+    orig: str, term: str, meaning: str, pinyin: str, note: str
+) -> str:
+    """Extract a contextual quote ONLY if it matches this gloss and uniquely locates term in orig."""
+    clauses = _segment_note_for_gloss(orig, term, meaning, pinyin, note)
+    if not clauses:
         return ""
     clean_meaning = _clean_answer(meaning)
     candidates = []
-    for m in _NOTE_QUOTE_RE.finditer(note):
-        quote = next((g for g in m.groups() if g), "").strip()
-        if (
-            quote
-            and len(quote) > len(term)
-            and len(quote) < len(orig)
-            and quote.count(term) == 1
-            and quote in orig
-        ):
-            if len(clean_meaning) >= 2 and clean_meaning in quote:
-                continue
-            candidates.append(quote)
+    for clause in clauses:
+        for m in _NOTE_QUOTE_RE.finditer(clause):
+            quote = next((g for g in m.groups() if g), "").strip()
+            if (
+                quote
+                and len(quote) > len(term)
+                and len(quote) < len(orig)
+                and quote.count(term) == 1
+                and orig.count(quote) == 1
+            ):
+                if len(clean_meaning) >= 2 and clean_meaning in quote:
+                    continue
+                candidates.append(quote)
     if not candidates:
         return ""
     candidates.sort(key=len)
     return candidates[0]
 
 
-def _extract_gloss_position(term: str, meaning: str, pinyin: str, note: str) -> str:
-    if not note:
-        return ""
-    matches = list(_POSITION_PATTERN.finditer(note))
-    if not matches:
-        return ""
-    if len(matches) == 1:
-        return matches[0].group(1)
-    # Multiple markers (e.g., "前四个…最后一个…"): prefer the clause matching this gloss.
-    clauses = re.split(r"[，。；;]+", note)
-    if pinyin:
-        for clause in clauses:
-            m = _POSITION_PATTERN.search(clause)
-            if m and pinyin in clause:
-                return m.group(1)
-    meaning_key = _clean_answer(meaning)
-    tokens = [t for t in re.split(r"[、，,;；“”\"']+", meaning_key) if t]
-    for min_len in (2, 1):
-        for clause in clauses:
-            m = _POSITION_PATTERN.search(clause)
-            if m and any(len(tok) >= min_len and tok in clause for tok in tokens):
-                return m.group(1)
-    return matches[-1].group(1)
+def _extract_gloss_position(
+    orig: str, term: str, meaning: str, pinyin: str, note: str
+) -> str:
+    clauses = _segment_note_for_gloss(orig, term, meaning, pinyin, note)
+    for clause in clauses:
+        m = _POSITION_PATTERN.search(clause)
+        if m:
+            return m.group(1)
+    return ""
 
 
 def _plan_unit_gloss_specs(uid: str, orig: str, glosses: list[dict]) -> list[tuple[str, dict]]:
@@ -772,7 +765,7 @@ def _plan_unit_gloss_specs(uid: str, orig: str, glosses: list[dict]) -> list[tup
     for g in glosses:
         term_totals[g["term"]] = term_totals.get(g["term"], 0) + 1
 
-    # Pass 1: resolve explicit / note-derived disambiguators and track claimed occurrences.
+    # Pass 1: honor explicit cues first, then note-derived sense-matched cues.
     prelim: list[dict] = []
     claimed_by_term: dict[str, set[int]] = {}
     for gloss in glosses:
@@ -784,20 +777,25 @@ def _plan_unit_gloss_specs(uid: str, orig: str, glosses: list[dict]) -> list[tup
         occ_count = len(occ_starts)
 
         context_quote = (gloss.get("context_quote") or "").strip()
-        if context_quote and (context_quote.count(term) != 1 or context_quote not in orig):
+        if context_quote and (
+            context_quote.count(term) != 1 or orig.count(context_quote) != 1
+        ):
             context_quote = ""
-        if not context_quote and occ_count > 1:
-            context_quote = _extract_gloss_context_quote(orig, term, meaning, note)
 
         position = (gloss.get("position") or "").strip()
         occ_idx: int | None = gloss.get("occurrence")
-        if not position and isinstance(occ_idx, int) and 1 <= occ_idx <= occ_count:
+        has_valid_explicit_occ = isinstance(occ_idx, int) and 1 <= occ_idx <= occ_count
+        if not position and has_valid_explicit_occ:
             position = _cn_ordinal(occ_idx)
-        if not position and not context_quote and occ_count > 1:
-            position = _extract_gloss_position(term, meaning, pinyin, note)
+
+        has_explicit = bool(context_quote or position or has_valid_explicit_occ)
+        if not has_explicit and occ_count > 1:
+            context_quote = _extract_gloss_context_quote(orig, term, meaning, pinyin, note)
+            if not context_quote:
+                position = _extract_gloss_position(orig, term, meaning, pinyin, note)
 
         claimed = claimed_by_term.setdefault(term, set())
-        if occ_idx and 1 <= occ_idx <= occ_count:
+        if has_valid_explicit_occ:
             claimed.add(occ_idx)
         elif context_quote:
             q_start = orig.find(context_quote)
@@ -1418,7 +1416,12 @@ def _anchor_classical_rephrase(
     prompt = card["prompt"]
     norm_prompt = _norm_compare(prompt)
     if dimension == "gloss":
+        orig = spec["original"].strip()
         term = spec["term"].strip()
+        if _norm_compare(orig) not in norm_prompt:
+            raise ModelError(
+                "The refreshed gloss prompt did not keep the assigned unit's original text."
+            )
         if term not in prompt:
             raise ModelError("The refreshed gloss prompt dropped the tested term.")
         if card["answers"] != template_card["answers"]:

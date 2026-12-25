@@ -263,7 +263,6 @@ _PACKED_LIST_RE = re.compile(r"[、，,;；/|]|\band\b", re.I)
 _POLARITY_QUESTION_RE = re.compile(
     r"(?:对不对|是不是|正不正确|正确不正确|准不准确|准确不准确|合不合理|合理不合理)"
 )
-_ATTRIBUTION_SLOT_RE = re.compile(r"\{(period|author|source)\}")
 
 
 def _norm_compare(text):
@@ -588,8 +587,98 @@ def decompose_knowledge(source):
     return validated, meta
 
 
+def _strip_answer_tokens(text, answers):
+    cleaned = text
+    sep = r"[\s·•\-—_《》<>“”\"'‘’「」『』（）()]*"
+    for ans in answers:
+        core = ans.strip().strip(_BOOK_MARK_STRIP)
+        if not core:
+            continue
+        variants = [core]
+        if len(core) >= 2 and core.endswith(("朝", "代")):
+            variants.append(core[:-1])
+        for variant in variants:
+            chars = [re.escape(ch) for ch in variant if not ch.isspace()]
+            if not chars:
+                continue
+            pattern = r"[《“\"‘「『（(]*" + sep.join(chars) + r"[》”\"’」』）)]*"
+            cleaned = re.sub(pattern, " ", cleaned, flags=re.I)
+    return cleaned
+
+
+def _non_leaking_passage_cue(title, text, answers):
+    if title:
+        title_cue = f"《{title}》"
+        if not _prompt_reveals_attribution(title_cue, answers):
+            return title_cue
+    for line in (text or "").splitlines():
+        cleaned = line.strip().rstrip("，。！？；：、,.;:!?")
+        if not cleaned or not any(ch.isalnum() for ch in cleaned):
+            continue
+        candidate = f"「{cleaned[:24]}」"
+        if not _prompt_reveals_attribution(candidate, answers):
+            return candidate
+        for clause in re.split(r"[，。！？；：、,.;:!?]+", cleaned):
+            clause = clause.strip()
+            if clause and any(ch.isalnum() for ch in clause):
+                clause_cue = f"「{clause[:24]}」"
+                if not _prompt_reveals_attribution(clause_cue, answers):
+                    return clause_cue
+        stripped = _strip_answer_tokens(cleaned, answers).strip(
+            " \t·：:，。！？；、,.;:!?-—"
+        )
+        if stripped and any(ch.isalnum() for ch in stripped):
+            excerpt_cue = f"「{stripped[:24]}」"
+            if not _prompt_reveals_attribution(excerpt_cue, answers):
+                return excerpt_cue
+    return "这段原文"
+
+
+def _attribution_anchored_slots(tested_fields):
+    if tested_fields == ["period", "author"]:
+        return "朝代是___，作者是___"
+    if tested_fields == ["author"]:
+        return "作者是___"
+    if tested_fields == ["source"]:
+        return "出自___"
+    if tested_fields == ["period"]:
+        return "创作于___"
+    return ""
+
+
+def _validate_attribution_rephrase(title, text, attr, card, *, previous=None):
+    """Ensure a refreshed attribution card keeps cue, deterministic labeled slots, and answers."""
+    tested_fields, expected_answers = _select_attribution_fields(attr)
+    if not tested_fields:
+        return
+    prompt = card.get("prompt", "")
+    answers = card.get("answers") or []
+    if answers != expected_answers:
+        raise ModelError(
+            "The generated attribution card did not preserve the target attribution fields."
+        )
+    anchored_slots = _attribution_anchored_slots(tested_fields)
+    if anchored_slots not in prompt:
+        raise ModelError(
+            "The generated attribution prompt did not keep the deterministic labeled field slots."
+        )
+    prefix, suffix = prompt.split(anchored_slots, 1)
+    if "___" in prefix or "___" in suffix:
+        raise ModelError("The generated attribution prompt contained an extra blank.")
+    cue = _non_leaking_passage_cue(title, text, expected_answers)
+    cue_norm = _norm_compare(cue)
+    if cue_norm and cue_norm not in _norm_compare(prefix + " " + suffix):
+        raise ModelError(
+            "The generated attribution prompt dropped the identifying work cue."
+        )
+    if _prompt_reveals_attribution(prompt, answers):
+        raise ModelError("The generated attribution prompt revealed an answer.")
+    if previous and _norm_compare(prompt) == _norm_compare(previous):
+        raise ModelError("The refreshed attribution prompt did not change wording.")
+
+
 def _resolve_recitation_anchor(text, spec):
-    """Resolve stored span & anchored masked excerpt for a passage recitation target."""
+    """Resolve stored span & outer-stripped anchored excerpt for a passage recitation target."""
     span = spec.get("span")
     if not isinstance(span, str) or not span.strip():
         return None
@@ -604,11 +693,11 @@ def _resolve_recitation_anchor(text, spec):
     ):
         if not (0 <= start < end <= len(text) and text[start:end] == expected_span):
             raise ModelError("Target recitation offsets do not match the item text.")
-        anchored = text[:start] + "___" + text[end:]
+        anchored = (text[:start] + "___" + text[end:]).strip()
         return expected_span, anchored
     if expected_span in text and expected_span != text:
         idx = text.find(expected_span)
-        anchored = text[:idx] + "___" + text[idx + len(expected_span) :]
+        anchored = (text[:idx] + "___" + text[idx + len(expected_span) :]).strip()
         return expected_span, anchored
     return expected_span, "背诵原文：___"
 
@@ -620,7 +709,7 @@ def _validate_recitation_card(text, spec, card, *, previous=None):
         return
     expected_span, anchored_masked = anchor
     answers = card.get("answers") or []
-    prompt = card.get("prompt", "")
+    prompt = (card.get("prompt") or "").strip()
     if answers != [expected_span]:
         raise ModelError("The generated passage answer did not match the target span.")
     if anchored_masked not in prompt:
@@ -660,30 +749,6 @@ def _validate_knowledge_target_refresh(spec, card, *, previous=None):
                 )
     if previous and _norm_compare(prompt) == _norm_compare(previous):
         raise ModelError("The refreshed knowledge prompt did not change wording.")
-
-
-def _validate_attribution_slot_prompt(raw_prompt, tested_fields, expected_answers):
-    """Substitute ordered {period}/{author}/{source} slots into ___ deterministically."""
-    if not isinstance(raw_prompt, str) or not raw_prompt.strip():
-        raise ModelError("The generated attribution prompt was empty.")
-    if "___" in raw_prompt:
-        raise ModelError(
-            "Attribution rephrase must use named {period}/{author}/{source} slots in order."
-        )
-    matches = list(_ATTRIBUTION_SLOT_RE.finditer(raw_prompt))
-    found_fields = [m.group(1) for m in matches]
-    if found_fields != tested_fields:
-        raise ModelError(
-            "The generated attribution prompt did not keep the target slots in order."
-        )
-    rendered = _ATTRIBUTION_SLOT_RE.sub("___", raw_prompt).strip()
-    if rendered.count("___") != len(expected_answers):
-        raise ModelError("The generated attribution prompt blank count was invalid.")
-    if _prompt_reveals_attribution(rendered, expected_answers):
-        raise ModelError("The generated attribution prompt revealed an answer.")
-    if not any(ch.isalnum() for ch in rendered.replace("___", "")):
-        raise ModelError("The generated attribution prompt must include a visible cue.")
-    return rendered
 
 
 def render_target_card(kind, item_context, target_spec, *, previous=None):
@@ -777,22 +842,38 @@ def render_target_card(kind, item_context, target_spec, *, previous=None):
         tested_attr_fields, expected_attr_answers = _select_attribution_fields(
             spec.get("attribution")
         )
-        slot_tokens = [f"{{{f}}}" for f in tested_attr_fields]
-        user_payload["slot_order"] = slot_tokens
+        cue = _non_leaking_passage_cue(
+            item_context.get("title", ""),
+            item_context.get("text", ""),
+            expected_attr_answers,
+        )
+        anchored_slots = _attribution_anchored_slots(tested_attr_fields)
+        user_payload["anchored_cue"] = cue
+        user_payload["anchored_slots"] = anchored_slots
         user_payload["expected_answers"] = expected_attr_answers
         task = (
-            "Write ONE concise attribution cloze question testing ONLY the assigned attribution fields "
-            f"in this exact order: {' then '.join(slot_tokens)}. Use the literal named placeholders "
-            f"{', '.join(slot_tokens)} in prompt (NOT ___) in that exact order so the application can "
-            "place the blanks deterministically. Pick a cue (work title or non-leaking excerpt from "
-            "item.text) that NEVER reveals any answer. Return ONLY a JSON object with keys: prompt "
-            "(using the named placeholders in order), answers (ordered array matching expected_answers), "
-            "explanation (short explanation in the source language)."
+            "Write ONE concise attribution cloze question by framing `anchored_cue` and "
+            "`anchored_slots` verbatim in `prompt` (do NOT change the blank labels, blank order, "
+            "or drop `anchored_cue`, and do NOT add extra ___ blanks or reveal any answer). "
+            "Preserve `answers` equal to `expected_answers`. Return ONLY a JSON object with keys: "
+            "prompt, answers, explanation."
         )
         if previous:
             task += (
-                " Rephrase the prompt wording naturally compared to previous_prompt while keeping "
-                "the exact same slots in order."
+                " Vary the surrounding framing wording so `prompt` differs from `previous_prompt`."
+            )
+    elif kind == "classical" and dimension == "gloss":
+        task = (
+            "Rephrase ONLY the question wording asking for the meaning of `target.spec.term` in "
+            "the exact sentence `target.spec.original`. Keep `target.spec.original` verbatim in "
+            "`prompt` together with `target.spec.term` (and any `target.spec.context_quote` or "
+            "`target.spec.position` cue if present). Use strictly 1 ___ blank, keep `answers` "
+            "matching the exact gloss meaning, and do NOT switch to another unit or reveal the "
+            "meaning. Return ONLY a JSON object with keys: prompt, answers, explanation."
+        )
+        if previous:
+            task += (
+                " Vary the question wording naturally compared to `previous_prompt`."
             )
     else:
         concept_type = spec.get("concept_type") if kind == "knowledge" else None
@@ -923,33 +1004,21 @@ def render_target_card(kind, item_context, target_spec, *, previous=None):
         )
 
     if kind == "passage" and dimension == "attribution":
-        explanation = data.get("explanation")
-        if not isinstance(explanation, str) or not explanation.strip():
-            raise ModelError("The generated attribution explanation was incomplete.")
-        raw_answers = data.get("answers")
-        if raw_answers is not None:
-            if (
-                not isinstance(raw_answers, list)
-                or not all(isinstance(a, str) and a.strip() for a in raw_answers)
-                or [a.strip() for a in raw_answers] != expected_attr_answers
-            ):
-                raise ModelError(
-                    "The generated attribution card did not preserve the target attribution fields."
-                )
-        rendered_prompt = _validate_attribution_slot_prompt(
-            data.get("prompt"), tested_attr_fields, expected_attr_answers
+        question, answers, explanation = _validate_cloze_payload(data, max_answers=2)
+        card = {
+            "format": "cloze",
+            "prompt": question,
+            "answers": answers,
+            "explanation": explanation,
+        }
+        _validate_attribution_rephrase(
+            item_context.get("title", ""),
+            item_context.get("text", ""),
+            spec.get("attribution"),
+            card,
+            previous=previous,
         )
-        if previous and _norm_compare(rendered_prompt) == _norm_compare(previous):
-            raise ModelError("The refreshed attribution prompt did not change wording.")
-        return (
-            {
-                "format": "cloze",
-                "prompt": rendered_prompt,
-                "answers": list(expected_attr_answers),
-                "explanation": explanation.strip(),
-            },
-            meta,
-        )
+        return card, meta
 
     question, answers, explanation = _validate_cloze_payload(data, max_answers=3)
     card = {

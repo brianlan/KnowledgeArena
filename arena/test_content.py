@@ -405,6 +405,74 @@ class ContentStrategyTests(SimpleTestCase):
         rerendered_2, _ = content.render_card(aq_parsed, aq_plan.targets[1])
         self.assertEqual(rerendered_2["prompt"], aq_plan.targets[1].card["prompt"])
 
+        # Shared multi-sense note: match the note clause to each gloss's pinyin/meaning
+        # and reject quotes that repeat in orig (like "不知" in "不知为不知").
+        shared_note = "“不知”的“知”读 zhī，指知道；“是知也”的“知”读 zhì，指智慧。"
+        shared_sense_raw = {
+            "type": "classical",
+            "source_id": "PROSE_SHARED_NOTE",
+            "genre": "文言文",
+            "title": "论语节选",
+            "translation": {
+                "units": [
+                    {
+                        "id": 1,
+                        "original": "知之为知之，不知为不知，是知也。",
+                        "glosses": [
+                            {
+                                "term": "知",
+                                "pinyin": "zhì",
+                                "meaning": "智慧。",
+                                "note": shared_note,
+                            },
+                            {
+                                "term": "知",
+                                "pinyin": "zhī",
+                                "meaning": "知道。",
+                                "note": shared_note,
+                            },
+                        ],
+                    }
+                ]
+            },
+            "comprehension": {},
+        }
+        ss_plan = content.plan_targets(content.parse_item(shared_sense_raw))
+        zhi_wisdom, zhi_know = ss_plan.targets[0], ss_plan.targets[1]
+        self.assertIn("“是知也”里的“知”", zhi_wisdom.card["prompt"])
+        self.assertNotIn("“不知”", zhi_wisdom.card["prompt"])
+        self.assertEqual(zhi_wisdom.card["answers"], ["智慧"])
+        self.assertNotIn("“不知”", zhi_know.card["prompt"])
+        self.assertIn("第一个“知”", zhi_know.card["prompt"])
+        self.assertEqual(zhi_know.card["answers"], ["知道"])
+
+        # Explicit valid occurrence is preserved even if note mentions another quote.
+        explicit_occ_raw = {
+            "type": "classical",
+            "source_id": "PROSE_EXPLICIT_OCC",
+            "genre": "文言文",
+            "title": "论语节选",
+            "translation": {
+                "units": [
+                    {
+                        "id": 1,
+                        "original": "知之为知之，不知为不知，是知也。",
+                        "glosses": [
+                            {
+                                "term": "知",
+                                "meaning": "智慧。",
+                                "occurrence": 5,
+                                "note": "见“是知也”作通假。",
+                            }
+                        ],
+                    }
+                ]
+            },
+            "comprehension": {},
+        }
+        eo_plan = content.plan_targets(content.parse_item(explicit_occ_raw))
+        self.assertIn("第五个“知”", eo_plan.targets[0].card["prompt"])
+
         # A lone gloss for a term appearing multiple times without a note still gets an occurrence cue.
         lone_multi_raw = {
             "type": "classical",
@@ -675,20 +743,23 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertNotIn("论语", overlap_attr["prompt"])
         self.assertIn("学而时习之", overlap_attr["prompt"])
 
-        # Overlapping title, source, and text prefix still extracts usable excerpt after source name.
-        overlap_prefix = content.parse_item(
-            {
-                "type": "passage",
-                "title": "论语",
-                "text": "《论语》学而时习之不亦说乎。",
-                "attribution": {"source": "论语"},
-            }
-        )
-        overlap_prefix_attr = content.plan_targets(overlap_prefix).targets[-1].card
-        self.assertEqual(overlap_prefix_attr["answers"], ["论语"])
-        self.assertNotIn("论语", overlap_prefix_attr["prompt"])
-        self.assertNotIn("这段原文", overlap_prefix_attr["prompt"])
-        self.assertIn("学而时习之不亦说乎", overlap_prefix_attr["prompt"])
+        # Overlapping title, source, and text prefix (including spaced formatting like 《论 语》)
+        # still extracts the usable excerpt after the overlapping source name.
+        for overlap_text in ("《论语》学而时习之不亦说乎。", "《论 语》学而时习之不亦说乎。"):
+            overlap_prefix = content.parse_item(
+                {
+                    "type": "passage",
+                    "title": "论语",
+                    "text": overlap_text,
+                    "attribution": {"source": "论语"},
+                }
+            )
+            overlap_prefix_attr = content.plan_targets(overlap_prefix).targets[-1].card
+            self.assertEqual(overlap_prefix_attr["answers"], ["论语"])
+            self.assertNotIn("论语", overlap_prefix_attr["prompt"])
+            self.assertNotIn("论 语", overlap_prefix_attr["prompt"])
+            self.assertNotIn("这段原文", overlap_prefix_attr["prompt"])
+            self.assertIn("学而时习之不亦说乎", overlap_prefix_attr["prompt"])
 
         # All three fields -> prefers 2 blanks (period + author), keeps single source of truth in spec.
         triple = content.parse_item(
@@ -1137,9 +1208,31 @@ class ContentStrategyTests(SimpleTestCase):
                 with self.assertRaises(ai.ModelError):
                     content.render_card(parsed, by_key["misconception:0"], llm=ai)
 
-        # Explicit rephrase (previous set) delegates deterministic gloss target while keeping back/answer.
+        # Explicit rephrase of a gloss must keep its unit's original text & term;
+        # wrong-unit or unqualified context with the same answer must be rejected.
+        for bad_gloss_rephrase in (
+            {
+                "prompt": "“敏以求之”中的“敏”是什么意思：___。",
+                "answers": ["聪敏"],
+                "explanation": "wrong unit",
+            },
+            {
+                "prompt": "这篇文章中的“敏”是什么意思：___。",
+                "answers": ["聪敏"],
+                "explanation": "missing context",
+            },
+        ):
+            with patch("arena.ai.request_json", return_value=bad_gloss_rephrase):
+                with self.assertRaises(ai.ModelError):
+                    content.render_card(
+                        parsed,
+                        by_key["gloss:u2:敏"],
+                        previous=by_key["gloss:u2:敏"].card["prompt"],
+                        llm=ai,
+                    )
+
         rephrased_cloze = {
-            "prompt": "在“敏而好学”这句话中，“敏”的含义是___。",
+            "prompt": "在《古人谈读书（一）》“敏而好学，不耻下问。”这句话中，“敏”的意思是___。",
             "answers": ["聪敏"],
             "explanation": "short",
         }
@@ -1373,7 +1466,31 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertIn("微风。\n___。", p_card["prompt"])
         self.assertNotEqual(p_card["prompt"], rep_line2.card["prompt"])
 
-        # Passage attribution rephrase enforces deterministic slot order and non-leaking cues.
+        # Trailing newline in passage text does not break anchored recitation refresh.
+        trailing_nl = content.parse_item(
+            {"type": "passage", "title": "诗", "text": "第一句。\n第二句。\n"}
+        )
+        nl_line2 = content.plan_targets(trailing_nl).targets[1]
+        self.assertEqual(
+            trailing_nl.text[nl_line2.spec["start"] : nl_line2.spec["end"]], "第二句"
+        )
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "请补全下面的原文：\n第一句。\n___。\n",
+                "answers": ["第二句"],
+                "explanation": "第二句原文为「第二句」。",
+            },
+        ) as mock_nl:
+            nl_card, _ = content.render_card(
+                trailing_nl, nl_line2, previous=nl_line2.card["prompt"], llm=ai
+            )
+        sent_nl = json.loads(mock_nl.call_args[0][1][1]["content"])
+        self.assertEqual(sent_nl["anchored_prompt"], "第一句。\n___。")
+        self.assertEqual(nl_card["prompt"], "请补全下面的原文：\n第一句。\n___。")
+        self.assertEqual(nl_card["answers"], ["第二句"])
+
+        # Passage attribution rephrase keeps deterministic labeled slots & work cue.
         jingye = content.parse_item(
             {
                 "type": "passage",
@@ -1387,12 +1504,22 @@ class ContentStrategyTests(SimpleTestCase):
             {
                 "prompt": "《静夜思》的作者是___，他生活在___代。",
                 "answers": ["唐", "李白"],
-                "explanation": "raw blanks invert order",
+                "explanation": "inverted labels",
             },
             {
-                "prompt": "《静夜思》的作者是{author}，他生活在{period}代。",
+                "prompt": "《静夜思》的作者是{period}，他生活在{author}代。",
                 "answers": ["唐", "李白"],
-                "explanation": "swapped named slots",
+                "explanation": "labeled-but-inverted tokens",
+            },
+            {
+                "prompt": "它创作于___代，作者是___。",
+                "answers": ["唐", "李白"],
+                "explanation": "missing work cue",
+            },
+            {
+                "prompt": "它的朝代是___，作者是___。",
+                "answers": ["唐", "李白"],
+                "explanation": "anchored slots without work cue",
             },
         ):
             with patch("arena.ai.request_json", return_value=bad_order):
@@ -1404,15 +1531,20 @@ class ContentStrategyTests(SimpleTestCase):
         with patch(
             "arena.ai.request_json",
             return_value={
-                "prompt": "《静夜思》是{period}代诗人{author}的代表作。",
+                "prompt": "请说出《静夜思》的作者信息：朝代是___，作者是___。",
                 "answers": ["唐", "李白"],
                 "explanation": "唐代李白。",
             },
-        ):
+        ) as mock_jy:
             jy_rephrased, _ = content.render_card(
                 jingye, jingye_attr, previous=jingye_attr.card["prompt"], llm=ai
             )
-        self.assertEqual(jy_rephrased["prompt"], "《静夜思》是___代诗人___的代表作。")
+        sent_jy = json.loads(mock_jy.call_args[0][1][1]["content"])
+        self.assertEqual(sent_jy["anchored_cue"], "《静夜思》")
+        self.assertEqual(sent_jy["anchored_slots"], "朝代是___，作者是___")
+        self.assertEqual(
+            jy_rephrased["prompt"], "请说出《静夜思》的作者信息：朝代是___，作者是___。"
+        )
         self.assertEqual(jy_rephrased["answers"], ["唐", "李白"])
 
         attr_item = content.parse_item(
@@ -1427,7 +1559,7 @@ class ContentStrategyTests(SimpleTestCase):
         with patch(
             "arena.ai.request_json",
             return_value={
-                "prompt": "名句「学而时习之」出自典籍{source}。",
+                "prompt": "请回忆名句「学而时习之，不亦说乎」的出处：出自___。",
                 "answers": ["《论语》"],
                 "explanation": "出自《论语》。",
             },
@@ -1435,18 +1567,25 @@ class ContentStrategyTests(SimpleTestCase):
             rephrased_attr, _ = content.render_card(
                 attr_item, attr_target, previous=attr_target.card["prompt"], llm=ai
             )
-        self.assertEqual(rephrased_attr["prompt"], "名句「学而时习之」出自典籍___。")
+        self.assertEqual(
+            rephrased_attr["prompt"], "请回忆名句「学而时习之，不亦说乎」的出处：出自___。"
+        )
         self.assertEqual(rephrased_attr["answers"], ["《论语》"])
         self.assertNotIn("论语", rephrased_attr["prompt"])
 
         for bad_attr in (
             {
-                "prompt": "《论语》出自{source}。",
+                "prompt": "《论语》：出自___。",
                 "answers": ["《论语》"],
                 "explanation": "leaks answer",
             },
             {
-                "prompt": "「学而时习之」的作者是{author}。",
+                "prompt": "它出自___。",
+                "answers": ["《论语》"],
+                "explanation": "missing excerpt cue",
+            },
+            {
+                "prompt": "「学而时习之，不亦说乎」的作者是___。",
                 "answers": ["孔子"],
                 "explanation": "changed field",
             },
