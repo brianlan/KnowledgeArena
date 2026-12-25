@@ -6562,3 +6562,521 @@ class TargetStudyDuelFeedbackTests(TestCase):
             empty_duel.message,
             "Question generation failed. Start a new match to try again.",
         )
+
+
+class ClassicalCoverageEndToEndTests(TestCase):
+    """End-to-end verification of classical YAML lifecycle, coverage duels, and passage attribution."""
+
+    def setUp(self):
+        self.admin, self.a, self.b = [
+            User.objects.create_user(n, first_name=n, is_staff=n == "Admin")
+            for n in ("Admin", "Alice", "Bea")
+        ]
+        self.ca, self.cb = Client(), Client()
+        self.ca.force_login(self.a)
+        self.cb.force_login(self.b)
+        self.col = Collection.objects.create(name="ClassicalE2E")
+
+    def _poem_doc(self, *, gloss_meaning="孤单的小船", extra_detail=False):
+        details = [
+            {
+                "focus": "首句是如何营造江上氛围的？",
+                "insight": "通过明月、孤舟、清风描绘出清幽孤寂的江夜画面。",
+                "evidence_quote": "江月照孤舟，风清夜色幽。",
+                "evidence_unit_ids": [1],
+            }
+        ]
+        if extra_detail:
+            details.append(
+                {
+                    "focus": "末句的“灯火”在情感表达上有什么作用？",
+                    "insight": "以静夜孤灯反衬旅人离乡千里后的孤寂与愁思。",
+                    "evidence_quote": "乡心千里远，灯火伴人愁。",
+                    "evidence_unit_ids": [2],
+                }
+            )
+        return {
+            "type": "classical",
+            "source_id": "e2e_poem_night",
+            "category": "古诗词",
+            "title": "夜泊江畔",
+            "attribution": {"author": "周行", "period": "唐"},
+            "translation": {
+                "units": [
+                    {
+                        "id": 1,
+                        "original": "江月照孤舟，风清夜色幽。",
+                        "translation": "江上的明月照着孤单的小船，清风吹拂，夜色清幽。",
+                        "glosses": [{"term": "孤舟", "meaning": gloss_meaning}],
+                        "notes": [
+                            {"type": "写法", "explanation": "以明月衬托孤寂的江上夜景。"}
+                        ],
+                    },
+                    {
+                        "id": 2,
+                        "original": "乡心千里远，灯火伴人愁。",
+                        "translation": "思乡之情伸向千里之外，唯有灯火陪伴发愁的旅人。",
+                        "glosses": [{"term": "乡心", "meaning": "思乡之情"}],
+                    },
+                ]
+            },
+            "comprehension": {
+                "structure": [{"part": "全诗", "summary": "写景抒情。"}],
+                "takeaways": ["体会古诗借景抒情的方法。"],
+                "key_details": details,
+                "theme": {
+                    "core_message": "抒发旅人江夜独行的孤寂与思乡之情。",
+                    "background": "作者夜泊江边时作。",
+                    "evidence_unit_ids": [2],
+                },
+                "characters": [
+                    {
+                        "name": "旅人",
+                        "traits": ["思乡", "孤寂"],
+                        "analysis": "远离故乡，夜不能寐。",
+                        "evidence_unit_ids": [2],
+                    }
+                ],
+                "misconceptions": [
+                    {
+                        "myth": "全诗纯粹是在赞美热闹繁华的江边夜景。",
+                        "correction": "诗歌以清幽静谧的夜景衬托思乡与孤寂之情。",
+                        "evidence_unit_ids": [1, 2],
+                    }
+                ],
+            },
+        }
+
+    def _prose_doc(self):
+        return {
+            "type": "classical",
+            "source_id": "e2e_prose_stream",
+            "category": "文言文",
+            "title": "闻泉记",
+            "translation": {
+                "units": [
+                    {
+                        "id": 1,
+                        "original": "童子观之，复取之，曰：“泉清甚。”",
+                        "translation": "少年观察它，又舀起它，说：“泉水非常清澈。”",
+                        "glosses": [
+                            {
+                                "term": "之",
+                                "occurrence": 1,
+                                "meaning": "代词，指泉水",
+                                "pinyin": "zhī",
+                                "note": "作“观”的宾语",
+                            },
+                            {
+                                "term": "之",
+                                "occurrence": 2,
+                                "meaning": "代词，指清泉",
+                                "pinyin": "zhī",
+                                "note": "作“取”的宾语",
+                            },
+                        ],
+                    },
+                    {
+                        "id": 2,
+                        "original": "友闻之而笑，乃共饮。",
+                        "translation": "朋友听说了这件事就笑了，于是一起饮用泉水。",
+                        "glosses": [
+                            {
+                                "term": "之",
+                                "meaning": "代词，指童子赞美泉水的话",
+                            }
+                        ],
+                    },
+                ]
+            },
+            "comprehension": {
+                "structure": [{"part": "全文", "summary": "记童子与友观泉。"}],
+                "takeaways": ["理解多义虚词“之”的指代。"],
+                "key_details": [
+                    {
+                        "focus": "朋友听闻童子的话后有什么反应？",
+                        "insight": "朋友会心而笑并一同饮泉，说明同样喜爱清泉。",
+                        "evidence_quote": "友闻之而笑，乃共饮。",
+                        "evidence_unit_ids": [2],
+                    }
+                ],
+                "theme": {"core_message": "表现少年与朋友亲近自然的乐趣。"},
+            },
+        }
+
+    def test_full_classical_lifecycle_yaml_worker_study_upsert_and_multi_duel_coverage(self):
+        # 1. Import poem via YAML API and prose via import_classical CLI.
+        token = "e2e-import-secret"
+        with patch.dict(os.environ, {"ARENA_IMPORT_TOKEN": token}):
+            api_resp = Client().post(
+                "/api/v1/items/import",
+                data=yaml.safe_dump(
+                    {"collection": self.col.pk, "items": [self._poem_doc()]},
+                    allow_unicode=True,
+                ).encode("utf-8"),
+                content_type="application/yaml",
+                HTTP_AUTHORIZATION=f"Bearer {token}",
+            )
+        self.assertEqual(api_resp.status_code, 200, api_resp.content)
+        self.assertEqual(api_resp.json()["added"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prose_path = Path(tmp) / "prose.yaml"
+            prose_path.write_text(
+                yaml.safe_dump(self._prose_doc(), allow_unicode=True),
+                encoding="utf-8",
+            )
+            call_command(
+                "import_classical",
+                str(prose_path),
+                "--collection",
+                self.col.name,
+                stdout=io.StringIO(),
+            )
+
+        poem = Item.objects.get(collection=self.col, source_id="e2e_poem_night")
+        prose = Item.objects.get(collection=self.col, source_id="e2e_prose_stream")
+        # structure and takeaways are intentionally excluded as standalone targets in v1.
+        for it in (poem, prose):
+            keys = list(it.targets.values_list("key", flat=True))
+            self.assertFalse(any("structure" in k or "takeaways" in k for k in keys))
+        self.assertEqual(poem.targets.count(), 9)
+        self.assertEqual(prose.targets.count(), 7)
+        # Prose has zero pending LLM jobs; poem queues note + misconception.
+        self.assertFalse(Job.objects.filter(item=prose).exists())
+        self.assertEqual(Job.objects.filter(item=poem, kind="card", state="queued").count(), 2)
+        self.assertEqual(
+            Card.objects.filter(target__item=poem, active=True).count(), 7
+        )
+        self.assertEqual(
+            Card.objects.filter(target__item=prose, active=True).count(), 7
+        )
+
+        # Publish poem's LLM-rendered note & misconception targets via worker.
+        def fake_render(kind, ctx, target_dict, previous=None):
+            dim = target_dict["dimension"]
+            if dim == "note":
+                return (
+                    {
+                        "format": "open_qa",
+                        "prompt": "《夜泊江畔》中“江月照孤舟，风清夜色幽。”运用了怎样的表达方式？请结合诗句说明作用。",
+                        "reference": "以明月衬托孤寂的江上夜景。",
+                        "key_points": ["衬托", "孤寂"],
+                        "explanation": "以明月衬托孤寂的江上夜景。",
+                    },
+                    {"card_model": "mock-card"},
+                )
+            return (
+                {
+                    "format": "open_qa",
+                    "prompt": "针对《夜泊江畔》，有人认为“全诗纯粹是在赞美热闹繁华的江边夜景。”这种说法对吗？请结合全诗说明理由。",
+                    "reference": "诗歌以清幽静谧的夜景衬托思乡与孤寂之情。",
+                    "key_points": ["思乡", "孤寂"],
+                    "explanation": "诗歌以清幽静谧的夜景衬托思乡与孤寂之情。",
+                },
+                {"card_model": "mock-card"},
+            )
+
+        with patch("arena.ai.render_target_card", side_effect=fake_render):
+            self.assertTrue(jobs.work_one())
+            self.assertTrue(jobs.work_one())
+        self.assertEqual(
+            list(Job.objects.filter(state="queued").values("state", "error")), []
+        )
+        self.assertEqual(
+            Card.objects.filter(target__item=poem, active=True).count(), 9
+        )
+
+        # 2. Single-text solo study traverses both cloze and open_qa targets with independent FSRS.
+        start = post(
+            self.ca,
+            "study/start",
+            {"collections": [self.col.pk], "items": [poem.pk], "count": 20},
+        ).json()
+        self.assertEqual(start["total"], 9)
+        study_row = Study.objects.get(user=self.a)
+        study_formats = set(
+            Card.objects.filter(pk__in=study_row.cards).values_list(
+                "target__question_format", flat=True
+            )
+        )
+        self.assertEqual(study_formats, {"cloze", "open_qa"})
+
+        t_gloss1 = Target.objects.get(item=poem, key="gloss:u1:孤舟")
+        t_theme = Target.objects.get(item=poem, key="theme")
+        t_unit1 = Target.objects.get(item=poem, key="unit_trans:u1")
+        c_gloss1 = Card.objects.get(target=t_gloss1, active=True)
+        c_theme = Card.objects.get(target=t_theme, active=True)
+        c_unit1 = Card.objects.get(target=t_unit1, active=True)
+
+        Study.objects.filter(user=self.a).delete()
+        s_row = Study.objects.create(
+            user=self.a, cards=[c_gloss1.pk, c_theme.pk, c_unit1.pk]
+        )
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=judge_ok(["complete"], kind="classical", mode="semantic_cloze"),
+        ):
+            r_gloss = self.ca.post(
+                "/api/study/act",
+                {
+                    "id": s_row.pk,
+                    "position": 0,
+                    "action": "speak",
+                    "elapsed": 5000,
+                    "audio": wav_file(),
+                },
+            ).json()
+        self.assertEqual((r_gloss["format"], r_gloss["back"]["grade"]), ("cloze", "E"))
+        post(self.ca, "study/act", {"id": s_row.pk, "position": 0, "action": "next"})
+
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=judge_ok(["complete"], kind="classical", mode="open_qa"),
+        ):
+            r_theme = self.ca.post(
+                "/api/study/act",
+                {
+                    "id": s_row.pk,
+                    "position": 1,
+                    "action": "speak",
+                    "elapsed": 12000,
+                    "audio": wav_file(),
+                },
+            ).json()
+        self.assertEqual((r_theme["format"], r_theme["back"]["grade"]), ("open_qa", "E"))
+        post(self.ca, "study/act", {"id": s_row.pk, "position": 1, "action": "next"})
+        r_forgot = post(
+            self.ca, "study/act", {"id": s_row.pk, "position": 2, "action": "forgot"}
+        ).json()
+        self.assertEqual(r_forgot["back"]["grade"], "A")
+
+        # Format-appropriate feedback accepted; cross-format rejected.
+        self.assertEqual(
+            post(
+                self.ca,
+                "feedback",
+                {"scene": "study", "card_id": c_gloss1.pk, "reasons": ["too_many_blanks"]},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            post(
+                self.ca,
+                "feedback",
+                {"scene": "study", "card_id": c_gloss1.pk, "reasons": ["unclear_question"]},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            post(
+                self.ca,
+                "feedback",
+                {"scene": "study", "card_id": c_theme.pk, "reasons": ["unclear_question"]},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            post(
+                self.ca,
+                "feedback",
+                {"scene": "study", "card_id": c_theme.pk, "reasons": ["too_many_blanks"]},
+            ).status_code,
+            400,
+        )
+
+        # Snapshot progress before re-import.
+        p_gloss_before = Progress.objects.get(user=self.a, target=t_gloss1)
+        p_theme_before = Progress.objects.get(user=self.a, target=t_theme)
+        p_unit_before = Progress.objects.get(user=self.a, target=t_unit1)
+
+        # 3. Re-import updated poem YAML revising one gloss and adding one key_detail.
+        revised_poem = self._poem_doc(gloss_meaning="独自漂泊的小船", extra_detail=True)
+        with patch.dict(os.environ, {"ARENA_IMPORT_TOKEN": token}):
+            upd_resp = Client().post(
+                "/api/v1/items/import",
+                data=yaml.safe_dump(
+                    {"collection": self.col.pk, "items": [revised_poem]},
+                    allow_unicode=True,
+                ).encode("utf-8"),
+                content_type="application/yaml",
+                HTTP_AUTHORIZATION=f"Bearer {token}",
+            )
+        self.assertEqual(upd_resp.status_code, 200, upd_resp.content)
+        upd_data = upd_resp.json()
+        self.assertEqual((upd_data["added"], upd_data["updated"]), (0, 1))
+        c_theme_before = c_theme.pk
+        self.assertEqual((upd_data["targets_added"], upd_data["targets_updated"]), (1, 2))
+        self.assertEqual(Card.objects.get(target=t_theme, active=True).pk, c_theme_before)
+        self.assertIn(
+            "孤舟：独自漂泊的小船",
+            Card.objects.get(target=t_unit1, active=True).content["key_points"],
+        )
+
+        # Revised gloss refreshes its active card while all three Progress rows persist unchanged.
+        self.assertEqual(
+            Card.objects.get(target=t_gloss1, active=True).content["answers"],
+            ["独自漂泊的小船"],
+        )
+        self.assertEqual(
+            (p_gloss_before.pk, p_gloss_before.due, p_gloss_before.memory),
+            tuple(
+                Progress.objects.filter(user=self.a, target=t_gloss1).values_list(
+                    "pk", "due", "memory"
+                )[0]
+            ),
+        )
+        self.assertEqual(
+            (p_theme_before.pk, p_theme_before.due, p_theme_before.memory),
+            tuple(
+                Progress.objects.filter(user=self.a, target=t_theme).values_list(
+                    "pk", "due", "memory"
+                )[0]
+            ),
+        )
+        self.assertEqual(
+            (p_unit_before.pk, p_unit_before.due, p_unit_before.memory),
+            tuple(
+                Progress.objects.filter(user=self.a, target=t_unit1).values_list(
+                    "pk", "due", "memory"
+                )[0]
+            ),
+        )
+
+        # 4. Sequential 5-question duels over both classical texts (17 ready targets total)
+        # cover 100% of targets before any repeats and spread items evenly in each duel.
+        all_ready_ids = set(
+            Target.objects.filter(
+                item__collection=self.col, archived=False, cards__active=True
+            ).values_list("id", flat=True)
+        )
+        self.assertEqual(len(all_ready_ids), 17)
+        target_to_item = dict(
+            Target.objects.filter(pk__in=all_ready_ids).values_list("id", "item_id")
+        )
+        seen_ids: set[int] = set()
+        for match_idx in range(4):
+            pk = post(
+                self.ca,
+                "arena/enter",
+                {
+                    "collections": [self.col.pk],
+                    "mode": "invite",
+                    "player": self.b.pk,
+                    "size": 5,
+                },
+            ).json()["room"]
+            post(self.cb, f"arena/{pk}/act", {"action": "accept"})
+            duel = Duel.objects.get(pk=pk)
+            self.assertEqual(duel.state, "ready")
+            picked_ids = list(duel.rounds.values_list("target_id", flat=True))
+            self.assertEqual(len(picked_ids), 5)
+            self.assertEqual(len(set(picked_ids)), 5)
+            if match_idx < 3:
+                # Pool of 17 unseen targets still holds >= 5 unseen across both items.
+                self.assertTrue(set(picked_ids).isdisjoint(seen_ids))
+                item_counts = {}
+                for tid in picked_ids:
+                    iid = target_to_item[tid]
+                    item_counts[iid] = item_counts.get(iid, 0) + 1
+                self.assertEqual(len(item_counts), 2)
+                self.assertLessEqual(max(item_counts.values()) - min(item_counts.values()), 1)
+            else:
+                # 4th duel must draw the remaining 2 unseen targets before repeating.
+                unseen = all_ready_ids - seen_ids
+                self.assertEqual(len(unseen), 2)
+                self.assertTrue(unseen <= set(picked_ids))
+            seen_ids.update(picked_ids)
+            duel.rounds.update(outcome="no_point")
+            Duel.objects.filter(pk=pk).update(state="finished")
+
+        self.assertEqual(seen_ids, all_ready_ids)
+
+    def test_passage_with_attribution_full_lifecycle_api_study_and_strict_duel(self):
+        token = "e2e-passage-secret"
+        payload = {
+            "collection": self.col.pk,
+            "items": [
+                {
+                    "type": "passage",
+                    "title": "山中闻笛",
+                    "text": "清风吹翠竹，\n远笛入云端。",
+                    "attribution": {"author": "林风", "period": "宋", "source": "山居集"},
+                }
+            ],
+        }
+        with patch.dict(os.environ, {"ARENA_IMPORT_TOKEN": token}):
+            resp = Client().post(
+                "/api/v1/items/import",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                content_type="application/json",
+                HTTP_AUTHORIZATION=f"Bearer {token}",
+            )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["added"], 1)
+        item = Item.objects.get(collection=self.col, kind="passage", title="山中闻笛")
+        self.assertFalse(Job.objects.filter(item=item).exists())
+
+        t_attr = Target.objects.get(item=item, dimension="attribution")
+        t_rec = Target.objects.filter(item=item, dimension="recitation").order_by("order").first()
+        c_attr = Card.objects.get(target=t_attr, active=True)
+        c_rec = Card.objects.get(target=t_rec, active=True)
+
+        # Study hides title on front, reveals on back, and records exact_term vs verbatim judge_mode.
+        s_row = Study.objects.create(user=self.a, cards=[c_attr.pk, c_rec.pk])
+        front = self.ca.get("/api/study/current").json()
+        self.assertNotIn("title", front)
+        digest = hashlib.sha256(wav_file().read()).hexdigest()
+        for pos, (target, card, expected_mode) in enumerate(
+            ((t_attr, c_attr, "exact_term"), (t_rec, c_rec, "verbatim"))
+        ):
+            mock_units = ["partial"] * len(card.content["answers"])
+            with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
+                "arena.ai.request_json", return_value={"units": mock_units}
+            ):
+                r_study = self.ca.post(
+                    "/api/study/act",
+                    {
+                        "id": s_row.pk,
+                        "position": pos,
+                        "action": "speak",
+                        "elapsed": 4000,
+                        "audio": wav_file(),
+                    },
+                ).json()
+            self.assertEqual(r_study["title"], "山中闻笛")
+            self.assertEqual(r_study["back"]["grade"], "C")
+            rev = Review.objects.filter(user=self.a, card=card).order_by("-id").first()
+            self.assertEqual(rev.meta["judge_mode"], expected_mode)
+            if pos == 0:
+                post(self.ca, "study/act", {"id": s_row.pk, "position": 0, "action": "next"})
+
+            # Duels enforce strict complete-only scoring (partial -> incorrect) for both dimensions.
+            duel = Duel.objects.create(
+                a=self.a,
+                b=self.b,
+                scope=[self.col.pk],
+                size=1,
+                mode="invite",
+                state="playing",
+                ready_a=True,
+                ready_b=True,
+                clock=timezone.now() - timedelta(seconds=1),
+            )
+            Round.objects.create(duel=duel, number=1, target=target, card=card, content=card.content)
+            sub_id = post(
+                self.ca,
+                f"arena/{duel.pk}/act",
+                {"number": 1, "action": "stop", "digest": digest},
+            ).json()["submission"]
+            with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
+                "arena.ai.request_json", return_value={"units": mock_units}
+            ):
+                self.ca.post(
+                    f"/api/arena/{duel.pk}/audio",
+                    {"submission": sub_id, "audio": wav_file()},
+                )
+            sub = Submission.objects.get(pk=sub_id)
+            self.assertEqual(sub.meta["judge_mode"], expected_mode)
+            self.assertEqual(sub.status, "incorrect")
+            Duel.objects.filter(pk=duel.pk).update(state="finished")
