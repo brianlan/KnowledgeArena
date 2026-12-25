@@ -300,9 +300,17 @@ _POLARITY_QUESTION_RE = re.compile(
 _PROMPT_QUOTE_RE = re.compile(r'“([^”]+)”|「([^」]+)」|『([^』]+)』|"([^"]+)"')
 _RUBRIC_QUOTE_RE = re.compile(r'“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"')
 _NOTE_BASIS_PROMPT_RE = re.compile(
-    r"(?:依据|理由|为什么|为何|如何体现|怎么体现|怎样体现|如何看出|怎么看出|"
-    r"说明理由|说明依据|结合.{0,10}说明|结合.{0,10}分析|请说明|请分析|请解释|"
-    r"作用|效果|标志词|分别|补全|原因|explain|why|how|basis|evidence)",
+    r"(?:为什么|为何|(?:如何|怎么|怎样)(?:体现|看出|判断|理解)|"
+    r"从哪[里儿]?.{0,4}(?:看出|判断|体现)|体现在哪|"
+    r"请.{0,4}(?:结合.{0,8})?(?:说明|分析|解释|阐述|说说|说出|简述|补全)|"
+    r"(?:说明|说出|说说|写出|简述|谈谈|分析|指出).{0,6}(?:依据|理由|原因|标志词?|判断依据|作用|效果|语序|省略.{0,4}成分)|"
+    r"(?:有什么|有哪些|哪[个些一]?).{0,4}(?:依据|理由|原因|标志词?|作用|效果)|"
+    r"(?:依据|理由|原因|标志词?|作用|效果).{0,4}(?:是什么|有哪些|在哪|如何|怎样)|"
+    r"(?:什么|怎样的?|有何).{0,4}(?:作用|效果|依据|理由|标志词?)|"
+    r"分别.{0,6}(?:是什么|指什么|表示什么|说明|指出|回答)|"
+    r"explain\s+(?:why|how|the\s+(?:basis|evidence|reason|effect))|"
+    r"\bwhy\b|\bhow\s+(?:can|do|does|is|are|did)\b|"
+    r"(?:give|state|what\s+is|what\s+are)\s+(?:the\s+)?(?:basis|evidence|reason|effect))",
     re.I,
 )
 _NOTE_TYPE_ONLY_ASK_RE = re.compile(r"(?:什么|哪[种一类]).{0,6}(?:句式|修辞|手法)")
@@ -321,6 +329,7 @@ _GROUP_ENUM_LEAD_RE = re.compile(
 _TRAILING_CLAUSE_PREFIX_RE = re.compile(
     r"^(?:它们|他们|她们|这些|那些|其中|都是|这是|那是|也是|并且|而且|但是|因此|所以|从而|合称|统称|简称|总称)"
 )
+_CLAUSE_PARTICLE_RE = re.compile(r"[了着过把被]")
 
 
 def _normalize_numeric_signs(text):
@@ -341,8 +350,9 @@ def _norm_with_index_map(text):
         if m:
             i = m.end()
             continue
-        chars.append(raw[i].lower())
-        indices.append(i)
+        for ch in raw[i].lower():
+            chars.append(ch)
+            indices.append(i)
         i += 1
     return "".join(chars), indices, raw
 
@@ -491,14 +501,6 @@ def _check_open_qa_leaks(dimension, spec, prompt, reference, key_points):
         )
 
 
-_MYTH_BA_RE = re.compile(
-    r"^把(.+?)(?:理解成|理解为|误解成|误解为|当作|当成|看作|看成|说成)(.+)$"
-)
-_MYTH_QUOTED_IS_RE = re.compile(
-    r'^([“"「『][^”"」』]+[”"」』])(?:就是|是指|是在说|是说|是)(.+)$'
-)
-
-
 def _misconception_claim_anchor(spec):
     """Return the canonical misconception claim anchored to target.spec.myth."""
     myth = (spec.get("myth") or "").strip().rstrip("。！？!?；;.")
@@ -510,21 +512,6 @@ def _misconception_claim_anchor(spec):
     if len(_norm_compare(stripped)) >= 6:
         return stripped
     return myth
-
-
-def _misconception_claim_anchors(spec):
-    """Return required anchor part(s) binding a misconception prompt to target.spec.myth."""
-    claim = _misconception_claim_anchor(spec)
-    if not claim:
-        return []
-    if "或者" not in claim and "，或" not in claim:
-        for pat in (_MYTH_BA_RE, _MYTH_QUOTED_IS_RE):
-            m = pat.match(claim)
-            if m:
-                left, right = m.group(1).strip(), m.group(2).strip()
-                if len(_norm_compare(left)) >= 2 and len(_norm_compare(right)) >= 2:
-                    return [left, right]
-    return [claim]
 
 
 def _misconception_grading_data(spec):
@@ -572,30 +559,18 @@ def _validate_open_qa_rubric(dimension, spec, prompt, key_points):
                 "The note prompt does not ask for the detail required by key_points."
             )
     elif dimension == "misconception":
-        anchors = _misconception_claim_anchors(spec)
-        if anchors:
-            spans = []
-            for part in anchors:
-                span = _find_source_span(prompt, part)
-                if span is None:
-                    raise ModelError(
-                        "The misconception prompt did not keep the assigned target.spec.myth claim."
-                    )
-                spans.append(span)
-            spans.sort()
-            merged = []
-            for s, e in spans:
-                if merged and s <= merged[-1][1]:
-                    merged[-1] = (merged[-1][0], max(merged[-1][1], e))
-                else:
-                    merged.append((s, e))
-            segments = []
-            cursor = 0
-            for s, e in merged:
-                segments.append(_RUBRIC_QUOTE_RE.sub("", prompt[cursor:s]))
-                cursor = e
-            segments.append(_RUBRIC_QUOTE_RE.sub("", prompt[cursor:]))
-            unquoted_framing = " ".join(segments)
+        anchored_claim = _misconception_claim_anchor(spec)
+        if anchored_claim:
+            span = _find_source_span(prompt, anchored_claim)
+            if span is None:
+                raise ModelError(
+                    "The misconception prompt did not keep the assigned target.spec.myth claim."
+                )
+            unquoted_framing = (
+                _RUBRIC_QUOTE_RE.sub("", prompt[: span[0]])
+                + " "
+                + _RUBRIC_QUOTE_RE.sub("", prompt[span[1] :])
+            )
         else:
             unquoted_framing = unquoted
         if not _MISCONCEPTION_REASON_RE.search(unquoted_framing):
@@ -761,73 +736,105 @@ def _cited_sentence(source_text, source_quote):
     return source_quote
 
 
+def _split_list_conjunction(text, *, max_len=14):
+    """Split a trailing 'A和B' / 'A以及B' / 'A与B' / 'A及B' enumeration pair."""
+    if _TRAILING_CLAUSE_PREFIX_RE.match(text):
+        return None
+    if any(w in text for w in _CONJUNCTION_COMPOUND_WORDS):
+        return None
+    parts = re.split(r"(?:以及|和|与|及)", text)
+    if len(parts) != 2:
+        return None
+    left, right = parts[0].strip(), parts[1].strip()
+    if not (1 <= len(left) <= max_len and 1 <= len(right) <= max_len):
+        return None
+    if _CLAUSE_PARTICLE_RE.search(left) or _CLAUSE_PARTICLE_RE.search(right):
+        return None
+    return [left, right]
+
+
 def _extract_source_enum_members(text):
-    """Extract enumerated list runs (、-separated or comma-separated) inside one sentence."""
+    """Extract enumerated list runs (、, ，, or mixed separators) inside one sentence."""
     lists = []
     for clause in re.split(r"[。！？；;：:（）()\n]+", text or ""):
-        # Pass 1: 、-separated lists stay bounded within comma-free segments so trailing prose
-        # after a comma ("…指南针，它们深刻影响了世界。") is never counted as an extra member.
-        for seg in re.split(r"[，,]", clause):
-            if "、" not in seg:
-                continue
-            raw_chunks = [p.strip() for p in seg.split("、") if p.strip()]
-            if len(raw_chunks) < 2:
-                continue
-            raw_chunks[0] = _GROUP_ENUM_LEAD_RE.sub("", raw_chunks[0]).strip()
-            items = []
-            for idx, chunk in enumerate(raw_chunks):
-                if not chunk:
-                    continue
-                if idx == len(raw_chunks) - 1:
-                    conj = re.split(r"(?:以及|和|与|及)", chunk)
-                    if (
-                        len(conj) == 2
-                        and all(1 <= len(c.strip()) <= 14 for c in conj)
-                        and not any(w in chunk for w in _CONJUNCTION_COMPOUND_WORDS)
-                    ):
-                        items.extend(c.strip() for c in conj)
-                        continue
-                items.append(chunk)
-            if len(items) >= 3 and all(1 <= len(x) <= 14 for x in items):
-                lists.append(items)
-
-        # Pass 2: comma-separated lists (e.g. "六书包括象形，指事，会意，形声，转注和假借").
-        comma_chunks = [p.strip() for p in re.split(r"[，,]", clause) if p.strip()]
-        if len(comma_chunks) < 3:
+        tokens = re.split(r"([、，,])", clause)
+        entries = []
+        sep = ""
+        for idx, tok in enumerate(tokens):
+            if idx % 2 == 1:
+                sep = tok
+            else:
+                chunk = tok.strip()
+                if chunk:
+                    entries.append((sep, chunk))
+        if len(entries) < 2:
             continue
+
         run = []
+        used_dunhao = False
 
-        def _flush(items):
-            if len(items) >= 3:
-                lists.append(list(items))
+        def _flush():
+            nonlocal run, used_dunhao
+            if len(run) >= 3:
+                lists.append(list(run))
+            run = []
+            used_dunhao = False
 
-        for chunk in comma_chunks:
-            if "、" in chunk:
-                _flush(run)
-                run = []
-                continue
-            if run and _TRAILING_CLAUSE_PREFIX_RE.match(chunk):
-                _flush(run)
-                run = []
-                continue
+        for i, (psep, chunk) in enumerate(entries):
+            if run:
+                if psep == "、":
+                    used_dunhao = True
+                elif _TRAILING_CLAUSE_PREFIX_RE.match(chunk):
+                    _flush()
+                    continue
+                elif used_dunhao:
+                    max_item_len = max(len(x) for x in run)
+                    pair = _split_list_conjunction(
+                        chunk, max_len=max(6, max_item_len + 3)
+                    )
+                    if pair is not None:
+                        run.extend(pair)
+                        _flush()
+                        continue
+                    has_next_concise = (
+                        i + 1 < len(entries)
+                        and not _TRAILING_CLAUSE_PREFIX_RE.match(entries[i + 1][1])
+                        and (
+                            _split_list_conjunction(
+                                entries[i + 1][1], max_len=max(6, max_item_len + 3)
+                            )
+                            is not None
+                            or (
+                                len(entries[i + 1][1]) <= max(6, max_item_len + 2)
+                                and not _CLAUSE_PARTICLE_RE.search(entries[i + 1][1])
+                            )
+                        )
+                    )
+                    if not _CLAUSE_PARTICLE_RE.search(chunk) and (
+                        (has_next_concise and len(chunk) <= max(6, max_item_len + 2))
+                        or (not has_next_concise and len(chunk) <= max_item_len)
+                    ):
+                        run.append(chunk)
+                        continue
+                    _flush()
+                    continue
+
             stripped = _GROUP_ENUM_LEAD_RE.sub("", chunk).strip() if not run else chunk
-            conj = re.split(r"(?:以及|和|与|及)", stripped)
-            if (
-                len(conj) == 2
-                and all(1 <= len(c.strip()) <= 14 for c in conj)
-                and not any(w in stripped for w in _CONJUNCTION_COMPOUND_WORDS)
-                and (run or stripped != chunk)
+            if not run and i + 1 < len(entries) and entries[i + 1][0] == "、":
+                used_dunhao = True
+            if run or stripped != chunk:
+                pair = _split_list_conjunction(stripped)
+                if pair is not None:
+                    run.extend(pair)
+                    _flush()
+                    continue
+            if 1 <= len(stripped) <= 14 and (
+                not run or not _CLAUSE_PARTICLE_RE.search(stripped)
             ):
-                run.extend(c.strip() for c in conj)
-                _flush(run)
-                run = []
-                continue
-            if 1 <= len(stripped) <= 14:
                 run.append(stripped)
             else:
-                _flush(run)
-                run = []
-        _flush(run)
+                _flush()
+        _flush()
     return lists
 
 

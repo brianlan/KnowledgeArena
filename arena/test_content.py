@@ -1349,7 +1349,34 @@ class ContentStrategyTests(SimpleTestCase):
             with self.assertRaises(ai.ModelError):
                 content.plan_targets(pi_item, llm=ai)
 
-        # Group decomposition: reject partial lists for both 、 and comma-separated lists
+        # Multi-codepoint lowercasing (Turkish İ -> i + combining dot above) must not crash span mapping.
+        istanbul_item = content.parse_item(
+            {
+                "type": "knowledge",
+                "title": "Türkiye geography",
+                "text": "İstanbul is the largest city in Türkiye.",
+            }
+        )
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "targets": [
+                    {
+                        "key": "istanbul",
+                        "core_focus": "Largest city in Türkiye",
+                        "source_quote": "İstanbul is the largest city in Türkiye.",
+                        "concept_type": "single",
+                        "prompt": "The largest city in Türkiye is ___.",
+                        "answers": ["İstanbul"],
+                        "explanation": "İstanbul is the largest city in Türkiye.",
+                    }
+                ]
+            },
+        ):
+            istanbul_plan = content.plan_targets(istanbul_item, llm=ai)
+        self.assertEqual(istanbul_plan.targets[0].card["answers"], ["İstanbul"])
+
+        # Group decomposition: reject partial lists for 、, comma, and mixed separators
         # (including when source_quote is only a verbatim prefix of the 6-member list).
         for liushu_text, liushu_quote in (
             (
@@ -1391,6 +1418,34 @@ class ContentStrategyTests(SimpleTestCase):
                 with patch("arena.ai.request_json", return_value={"targets": [entry]}):
                     with self.assertRaises(ai.ModelError):
                         content.plan_targets(liushu_item, llm=ai)
+
+        # Mixed 、 and ， separators in a six-item list must still reject a 4-item prefix plan.
+        mixed_liushu = content.parse_item(
+            {
+                "type": "knowledge",
+                "title": "六书混合分隔",
+                "text": "六书包括象形、指事、会意、形声，转注和假借。",
+            }
+        )
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "targets": [
+                    {
+                        "key": "liushu_mixed",
+                        "core_focus": "六书名称",
+                        "source_quote": "六书包括象形、指事、会意、形声",
+                        "concept_type": "group",
+                        "group_items": ["象形", "指事", "会意", "形声"],
+                        "prompt": "六书包括___、___、会意、形声。",
+                        "answers": ["象形", "指事"],
+                        "explanation": "遗漏转注和假借。",
+                    }
+                ]
+            },
+        ):
+            with self.assertRaises(ai.ModelError):
+                content.plan_targets(mixed_liushu, llm=ai)
 
         # Short trailing prose clause after a comma must NOT be counted as an extra list member.
         for inv_text, inv_quote, inv_prompt in (
@@ -1797,19 +1852,36 @@ class ContentStrategyTests(SimpleTestCase):
             lsm_card, _ = content.render_card(loushiming, lsm_note, llm=ai)
         self.assertEqual(lsm_card["reference"], "何陋")
 
-        # Quoted question mark inside "何陋之有？" must NOT satisfy the evidence requirement for
-        # multi-checkpoint note cards, while a one-checkpoint type-only card still succeeds.
+        # Quoted question mark or declarative prefix ("表达效果很强") must NOT satisfy the evidence
+        # requirement for multi-checkpoint note cards, while explicit evidence asks and
+        # one-checkpoint type-only cards still succeed.
+        for bad_note_prompt in (
+            "《陋室铭》中“何陋之有？”使用了什么文言句式？",
+            "这句话的表达效果很强。《陋室铭》中“何陋之有？”使用了什么文言句式？",
+        ):
+            with patch(
+                "arena.ai.request_json",
+                return_value={
+                    "prompt": bad_note_prompt,
+                    "reference": "宾语前置，“何陋”是“有”的宾语。",
+                    "key_points": ["宾语前置", "“何陋”是“有”的宾语"],
+                    "explanation": "问句中只问句式，未问依据。",
+                },
+            ):
+                with self.assertRaises(ai.ModelError):
+                    content.render_card(loushiming, lsm_note, llm=ai)
+
         with patch(
             "arena.ai.request_json",
             return_value={
-                "prompt": "《陋室铭》中“何陋之有？”使用了什么文言句式？",
+                "prompt": "《陋室铭》中“何陋之有？”使用了什么文言句式？请说明判断依据。",
                 "reference": "宾语前置，“何陋”是“有”的宾语。",
                 "key_points": ["宾语前置", "“何陋”是“有”的宾语"],
-                "explanation": "问句中只问句式，未问依据。",
+                "explanation": "同时提问了句式与判断依据。",
             },
         ):
-            with self.assertRaises(ai.ModelError):
-                content.render_card(loushiming, lsm_note, llm=ai)
+            lsm_with_evidence, _ = content.render_card(loushiming, lsm_note, llm=ai)
+        self.assertEqual(len(lsm_with_evidence["key_points"]), 2)
 
         with patch(
             "arena.ai.request_json",
@@ -1877,7 +1949,7 @@ class ContentStrategyTests(SimpleTestCase):
         # Successful classical misconception rendering passes full spec, requests prompt only,
         # and derives authoritative reference/key_points from target.spec.correction.
         llm_mis = {
-            "prompt": "《古人谈读书（一）》中，有人把“敏而好学，不耻下问”里的“不耻下问”理解成“不要觉得问问题丢脸”，这样理解准确吗？为什么？",
+            "prompt": "《古人谈读书（一）》中，有人把“不耻下问”理解成“不要觉得问问题丢脸”，这样理解准确吗？为什么？",
         }
         with patch("arena.ai.request_json", return_value=llm_mis) as mock_mis:
             mis_card, mis_meta = content.render_card(
@@ -1910,11 +1982,11 @@ class ContentStrategyTests(SimpleTestCase):
         )
         self.assertEqual(mis_meta["dimension"], "misconception")
 
-        # Ordinary rephrase of the assigned myth on refresh succeeds.
+        # Ordinary framing rephrase keeping the assigned myth on refresh succeeds.
         with patch(
             "arena.ai.request_json",
             return_value={
-                "prompt": "读《古人谈读书（一）》时，有同学认为“不耻下问”就是不要觉得问问题丢脸，你同意吗？请说明理由。",
+                "prompt": "读《古人谈读书（一）》时，有同学把“不耻下问”理解成不要觉得问问题丢脸，你同意吗？请说明理由。",
             },
         ):
             refreshed_mis, _ = content.render_card(
@@ -1927,9 +1999,10 @@ class ContentStrategyTests(SimpleTestCase):
             refreshed_mis["reference"], "“下问”特指向地位、学问不如自己的人请教。"
         )
 
-        # Swapping to another misconception (e.g. "敏而好学"的"敏" or another claim about "不耻下问")
-        # must be rejected on both initial render and refresh.
+        # Swapping to another misconception, splitting subject/claim across sentences, or changing
+        # the claim about "不耻下问" must be rejected on both initial render and refresh.
         for swapped_prompt in (
+            "《古人谈读书（一）》提到了“不耻下问”。有人认为“敏而好学”就是不要觉得问问题丢脸，你同意吗？为什么？",
             "《古人谈读书（一）》中，有人认为“敏而好学”的“敏”指勤勉，你同意吗？为什么？",
             "《古人谈读书（一）》中，有人认为“不耻下问”是指向地位高的人请教，你同意吗？为什么？",
         ):
@@ -1950,7 +2023,7 @@ class ContentStrategyTests(SimpleTestCase):
         # render_card keeps target.spec.correction authoritative for grading.
         for model_contradiction in (
             {
-                "prompt": "《古人谈读书（一）》中，有人认为“不耻下问”就是不要觉得问问题丢脸，这样理解对吗？为什么？",
+                "prompt": "《古人谈读书（一）》中，如果有人把“不耻下问”理解成不要觉得问问题丢脸，这样理解对吗？为什么？",
                 "reference": "“下问”并非特指向地位、学问不如自己的人请教。",
                 "key_points": ["“下问”并非特指向地位、学问不如自己的人请教。"],
                 "explanation": "错误否定。",
@@ -2001,7 +2074,7 @@ class ContentStrategyTests(SimpleTestCase):
                 "prompt": "把“不耻下问”理解成不要觉得问问题丢脸，其实“下问”特指向地位、学问不如自己的人请教，对吗？为什么？",
             },
             {
-                "prompt": "《古人谈读书（一）》中，有人把“敏而好学，不耻下问”里的“不耻下问”理解成“不要觉得问问题丢脸”，这样理解准确吗？",
+                "prompt": "《古人谈读书（一）》中，有人把“不耻下问”理解成“不要觉得问问题丢脸”，这样理解准确吗？",
             },
             {
                 "prompt": "有人解释把“不耻下问”理解成不要觉得问问题丢脸，这样理解准确吗？",

@@ -28,7 +28,6 @@ from .ai import (
 )
 from .common import Problem
 
-KINDS = ("knowledge", "passage", "classical")
 CLASSICAL_GENRES = ("古诗词", "文言文")
 QUESTION_FORMATS = ("cloze", "open_qa")
 MAX_TEXT_LENGTH = 24000
