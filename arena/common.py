@@ -5,7 +5,6 @@ from django.http import JsonResponse
 from django.views.decorators.cache import never_cache
 
 from . import ai
-from .models import Collection
 
 
 class Problem(Exception):
@@ -74,6 +73,8 @@ def integer(value, name="number", lower=1, upper=2147483647):
 
 
 def scope(data):
+    from .models import Collection
+
     ids = data.get("collections")
     if not isinstance(ids, list) or not ids:
         raise Problem("Select at least one collection.")
