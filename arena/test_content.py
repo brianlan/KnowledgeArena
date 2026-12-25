@@ -1156,7 +1156,31 @@ class ContentStrategyTests(SimpleTestCase):
             ohenry_plan = content.plan_targets(ohenry, llm=ai)
         self.assertEqual(ohenry_plan.targets[0].card["answers"], ["意料之外，情理之中"])
 
-        # Signed numeric grounding: negative temperature "-8" must not be planned as unsigned "8".
+        # One-character packed pair ("钠和氯") must also be rejected.
+        salt_pair = content.parse_item(
+            {"type": "knowledge", "title": "食盐组成", "text": "食盐由钠和氯两种元素组成。"}
+        )
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "targets": [
+                    {
+                        "key": "salt_pair",
+                        "core_focus": "组成食盐的两种元素",
+                        "source_quote": "食盐由钠和氯两种元素组成",
+                        "concept_type": "single",
+                        "prompt": "组成食盐的两种元素是___。",
+                        "answers": ["钠和氯"],
+                        "explanation": "食盐由钠和氯组成。",
+                    }
+                ]
+            },
+        ):
+            with self.assertRaises(ai.ModelError):
+                content.plan_targets(salt_pair, llm=ai)
+
+        # Signed numeric & decimal grounding:
+        # -8 cannot become 8; -8.5 cannot degrade to -8, 5, or altered quote -85.
         neg_temp_item = content.parse_item(
             {"type": "knowledge", "title": "负数表示", "text": "零下八摄氏度记作-8℃。"}
         )
@@ -1180,30 +1204,155 @@ class ContentStrategyTests(SimpleTestCase):
                 with self.assertRaises(ai.ModelError):
                     content.plan_targets(neg_temp_item, llm=ai)
 
-        # Group decomposition: reject partial lists (benchmark #34 六书), duplicate complementary
-        # rotations even across separate sentences, missing visible members, and ungrounded members.
-        liushu_item = content.parse_item(
+        decimal_temp_item = content.parse_item(
+            {"type": "knowledge", "title": "负小数表示", "text": "零下八点五摄氏度记作-8.5℃。"}
+        )
+        for bad_quote, bad_ans in (
+            ("零下八点五摄氏度记作-8.5℃", "-8"),
+            ("零下八点五摄氏度记作-8.5℃", "5"),
+            ("零下八点五摄氏度记作-8", "-8"),
+            ("5℃", "5"),
+            ("零下八点五摄氏度记作-85℃", "-85"),
+        ):
+            with patch(
+                "arena.ai.request_json",
+                return_value={
+                    "targets": [
+                        {
+                            "key": "dec_temp",
+                            "core_focus": "零下八点五摄氏度的记法",
+                            "source_quote": bad_quote,
+                            "concept_type": "single",
+                            "prompt": "零下八点五摄氏度记作___℃。",
+                            "answers": [bad_ans],
+                            "explanation": "数值被截断或改写。",
+                        }
+                    ]
+                },
+            ):
+                with self.assertRaises(ai.ModelError):
+                    content.plan_targets(decimal_temp_item, llm=ai)
+
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "targets": [
+                    {
+                        "key": "dec_temp",
+                        "core_focus": "零下八点五摄氏度的记法",
+                        "source_quote": "零下八点五摄氏度记作-8.5℃",
+                        "concept_type": "single",
+                        "prompt": "零下八点五摄氏度记作___℃。",
+                        "answers": ["-8.5"],
+                        "explanation": "零下八点五摄氏度记作-8.5℃。",
+                    }
+                ]
+            },
+        ):
+            dec_plan = content.plan_targets(decimal_temp_item, llm=ai)
+        self.assertEqual(dec_plan.targets[0].card["answers"], ["-8.5"])
+
+        # Group decomposition: reject partial lists for both 、 and comma-separated lists (benchmark #34).
+        for liushu_text, liushu_quote in (
+            (
+                "六书是传统解释汉字构造与使用的六类方式，分别是象形、指事、会意、形声、转注、假借。",
+                "六书是传统解释汉字构造与使用的六类方式，分别是象形、指事、会意、形声、转注、假借",
+            ),
+            (
+                "六书包括象形，指事，会意，形声，转注和假借。",
+                "六书包括象形，指事，会意，形声，转注和假借",
+            ),
+            (
+                "六书包括象形，指事，会意，形声，转注和假借，它们是古人总结出的六种造字和用字方法。",
+                "六书包括象形，指事，会意，形声，转注和假借",
+            ),
+        ):
+            liushu_item = content.parse_item(
+                {"type": "knowledge", "title": "六书的名称与分类", "text": liushu_text}
+            )
+            for partial_group_items in (None, ["象形", "指事", "会意"]):
+                entry = {
+                    "key": "liushu",
+                    "core_focus": "六书名称",
+                    "source_quote": liushu_quote,
+                    "concept_type": "group",
+                    "prompt": "六书的名称是___、___和___。",
+                    "answers": ["象形", "指事", "会意"],
+                    "explanation": "六书有六类。",
+                }
+                if partial_group_items is not None:
+                    entry["group_items"] = partial_group_items
+                with patch("arena.ai.request_json", return_value={"targets": [entry]}):
+                    with self.assertRaises(ai.ModelError):
+                        content.plan_targets(liushu_item, llm=ai)
+
+        # Unrelated larger list in another sentence does NOT break a valid two-item group target.
+        med_with_oceans = content.parse_item(
             {
                 "type": "knowledge",
-                "title": "六书的名称与分类",
-                "text": "六书是传统解释汉字构造与使用的六类方式，分别是象形、指事、会意、形声、转注、假借。",
+                "title": "大洋与地中海",
+                "text": (
+                    "四大洋是太平洋、大西洋、印度洋和北冰洋。"
+                    "地中海西面经直布罗陀海峡与大西洋相通，东南面经苏伊士运河与红海相通。"
+                ),
             }
         )
-        for partial_group_items in (None, ["象形", "指事", "会意"]):
-            entry = {
-                "key": "liushu",
-                "core_focus": "六书名称",
-                "source_quote": "六书是传统解释汉字构造与使用的六类方式，分别是象形、指事、会意、形声、转注、假借",
-                "concept_type": "group",
-                "prompt": "六书的名称是___、___和___。",
-                "answers": ["象形", "指事", "会意"],
-                "explanation": "六书有六类。",
-            }
-            if partial_group_items is not None:
-                entry["group_items"] = partial_group_items
-            with patch("arena.ai.request_json", return_value={"targets": [entry]}):
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "targets": [
+                    {
+                        "key": "med_passages",
+                        "core_focus": "地中海的两个海上出入口",
+                        "source_quote": "地中海西面经直布罗陀海峡与大西洋相通，东南面经苏伊士运河与红海相通",
+                        "concept_type": "group",
+                        "group_items": ["直布罗陀海峡", "苏伊士运河"],
+                        "prompt": "地中海西面经___与大西洋相通，东南面经___与红海相通。",
+                        "answers": ["直布罗陀海峡", "苏伊士运河"],
+                        "explanation": "直布罗陀海峡连大西洋，苏伊士运河连红海。",
+                    }
+                ]
+            },
+        ):
+            med_oceans_plan = content.plan_targets(med_with_oceans, llm=ai)
+        self.assertEqual(
+            med_oceans_plan.targets[0].card["answers"], ["直布罗陀海峡", "苏伊士运河"]
+        )
+
+        # Initial group plan with reversed answers or swapped subject (渤海) must be rejected at planning.
+        for bad_med_init in (
+            {
+                "targets": [
+                    {
+                        "key": "med_rev",
+                        "core_focus": "地中海的两个海上出入口",
+                        "source_quote": "地中海西面经直布罗陀海峡与大西洋相通，东南面经苏伊士运河与红海相通",
+                        "concept_type": "group",
+                        "group_items": ["直布罗陀海峡", "苏伊士运河"],
+                        "prompt": "地中海西面经___与大西洋相通，东南面经___与红海相通。",
+                        "answers": ["苏伊士运河", "直布罗陀海峡"],
+                        "explanation": "顺序颠倒。",
+                    }
+                ]
+            },
+            {
+                "targets": [
+                    {
+                        "key": "med_bohai",
+                        "core_focus": "地中海的两个海上出入口",
+                        "source_quote": "地中海西面经直布罗陀海峡与大西洋相通，东南面经苏伊士运河与红海相通",
+                        "concept_type": "group",
+                        "group_items": ["直布罗陀海峡", "苏伊士运河"],
+                        "prompt": "渤海西面经___与大西洋相通，东南面经___与红海相通。",
+                        "answers": ["直布罗陀海峡", "苏伊士运河"],
+                        "explanation": "主语被篡改。",
+                    }
+                ]
+            },
+        ):
+            with patch("arena.ai.request_json", return_value=bad_med_init):
                 with self.assertRaises(ai.ModelError):
-                    content.plan_targets(liushu_item, llm=ai)
+                    content.plan_targets(med_with_oceans, llm=ai)
 
         # Two separate sentences restating the same 4 inventions cannot yield two complementary groups.
         restated_inventions = content.parse_item(
@@ -1419,6 +1568,12 @@ class ContentStrategyTests(SimpleTestCase):
                 "explanation": "用“也”表判断。",
             },
             {
+                "prompt": "请判断出《古人谈读书（一）》中“是知也”用了什么句式？",
+                "reference": "判断句，句尾“也”表判断。",
+                "key_points": ["判断句", "“也”表判断"],
+                "explanation": "用“也”表判断。",
+            },
+            {
                 "prompt": "《古人谈读书（一）》中“是知也”是什么句式？",
                 "reference": "判断句。",
                 "explanation": "用“也”表判断。",
@@ -1433,6 +1588,19 @@ class ContentStrategyTests(SimpleTestCase):
             with patch("arena.ai.request_json", return_value=bad_note):
                 with self.assertRaises(ai.ModelError):
                     content.render_card(parsed, by_key["note:u1:0"], llm=ai)
+
+        # Single-checkpoint note asking only for the sentence type succeeds when rubric matches.
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "《古人谈读书（一）》中“是知也”运用了什么文言句式？",
+                "reference": "判断句。",
+                "key_points": ["判断句"],
+                "explanation": "“是知也”用句尾“也”表示判断。",
+            },
+        ):
+            single_pt_note, _ = content.render_card(parsed, by_key["note:u1:0"], llm=ai)
+        self.assertEqual(single_pt_note["key_points"], ["判断句"])
 
         # Verified subquote ("何陋之有？" inside "孔子云：何陋之有？") is allowed while
         # printing the answer outside the quote is rejected.
@@ -1484,12 +1652,13 @@ class ContentStrategyTests(SimpleTestCase):
             lsm_card, _ = content.render_card(loushiming, lsm_note, llm=ai)
         self.assertEqual(lsm_card["reference"], "何陋")
 
-        # Successful classical misconception rendering passes full spec and validates output.
+        # Successful classical misconception rendering passes full spec and derives
+        # authoritative reference/key_points from target.spec.correction.
         llm_mis = {
             "prompt": "《古人谈读书（一）》中，有人把“敏而好学，不耻下问”里的“不耻下问”理解成“不要觉得问问题丢脸”，这样理解准确吗？为什么？",
-            "reference": "不准确，“下问”特指向地位或学问不如自己的人请教。",
-            "key_points": ["不准确", "“下问”指地位或学问不如自己的人"],
-            "explanation": "“下问”特指向地位、学问不如自己的人请教。",
+            "reference": "正确的理解是，“下问”特指向地位或学问不如自己的人请教。",
+            "key_points": ["正确的理解"],
+            "explanation": "解析。",
         }
         with patch("arena.ai.request_json", return_value=llm_mis) as mock_mis:
             mis_card, mis_meta = content.render_card(
@@ -1511,23 +1680,22 @@ class ContentStrategyTests(SimpleTestCase):
             ["敏而好学，不耻下问。"],
         )
         self.assertEqual(mis_card["format"], "open_qa")
-        self.assertEqual(mis_card["key_points"], llm_mis["key_points"])
+        self.assertEqual(
+            mis_card["reference"], "“下问”特指向地位、学问不如自己的人请教。"
+        )
+        self.assertEqual(
+            mis_card["key_points"], ["“下问”特指向地位、学问不如自己的人请教。"]
+        )
         self.assertEqual(mis_meta["dimension"], "misconception")
 
-        # Misconception prompt leaking correction, omitting key_points, omitting reason request,
-        # or contradicting target.spec.correction raises ModelError.
-        for bad_mis in (
+        # Even if the model returns a negated or contradictory reference/checkpoint,
+        # render_card keeps target.spec.correction authoritative for grading.
+        for model_contradiction in (
             {
-                "prompt": "把“不耻下问”理解成不要觉得问问题丢脸，其实“下问”特指向地位、学问不如自己的人请教，对吗？为什么？",
-                "reference": "不对，“下问”特指向地位或学问不如自己的人请教。",
-                "key_points": ["不对", "“下问”指地位或学问不如自己的人"],
-                "explanation": "解析。",
-            },
-            {
-                "prompt": "《古人谈读书（一）》中，有人把“敏而好学，不耻下问”里的“不耻下问”理解成“不要觉得问问题丢脸”，这样理解准确吗？",
-                "reference": "不准确，“下问”特指向地位或学问不如自己的人请教。",
-                "key_points": ["不准确", "“下问”指地位或学问不如自己的人"],
-                "explanation": "缺少理由提问。",
+                "prompt": "《古人谈读书（一）》中，有人认为“不耻下问”只是敢于提问，这样理解对吗？为什么？",
+                "reference": "“下问”并非特指向地位、学问不如自己的人请教。",
+                "key_points": ["“下问”并非特指向地位、学问不如自己的人请教。"],
+                "explanation": "错误否定。",
             },
             {
                 "prompt": "《古人谈读书（一）》中，有人把“不耻下问”理解成只是敢于提问，这样理解可以吗？为什么？",
@@ -1536,15 +1704,58 @@ class ContentStrategyTests(SimpleTestCase):
                 "explanation": "与原文纠正相矛盾。",
             },
             {
-                "prompt": "《古人谈读书（一）》中，有人把“不耻下问”理解成只是敢于提问，这样理解准确吗？为什么？",
-                "reference": "不准确，“下问”特指向地位或学问不如自己的人请教。",
-                "key_points": ["不准确", "不限定请教对象"],
-                "explanation": "检查点与纠正相矛盾。",
+                "prompt": "《古人谈读书（一）》中，有人说“不耻下问”只是敢于提问，这样对吗？正确的理解是什么？",
+                "reference": "正确的理解是：“下问”特指向地位、学问不如自己的人请教。",
+                "key_points": ["“下问”指请教不如自己的人"],
+                "explanation": "以“正确的理解是”开头不应被误拒。",
+            },
+        ):
+            with patch("arena.ai.request_json", return_value=model_contradiction):
+                safe_mis, _ = content.render_card(
+                    parsed, by_key["misconception:0"], llm=ai
+                )
+            self.assertEqual(
+                safe_mis["reference"], "“下问”特指向地位、学问不如自己的人请教。"
+            )
+            self.assertEqual(
+                safe_mis["key_points"], ["“下问”特指向地位、学问不如自己的人请教。"]
+            )
+            self.assertNotIn("并非", safe_mis["reference"])
+            self.assertNotIn("不限定请教对象", safe_mis["key_points"])
+            with patch(
+                "arena.ai.request_json", return_value={"units": ["complete"]}
+            ) as mock_voice:
+                ai.judge_audio(
+                    content.policy_for("classical", "open_qa"),
+                    safe_mis,
+                    _sample_wav(),
+                )
+            voice_user = json.loads(mock_voice.call_args[0][1][1]["content"][0]["text"])
+            self.assertEqual(
+                voice_user["reference"], "“下问”特指向地位、学问不如自己的人请教。"
+            )
+            self.assertNotIn("并非", json.dumps(voice_user, ensure_ascii=False))
+
+        # Misconception prompt leaking correction or failing to ask for reason raises ModelError
+        # (including when "解释" only appears in the premise).
+        for bad_mis in (
+            {
+                "prompt": "把“不耻下问”理解成不要觉得问问题丢脸，其实“下问”特指向地位、学问不如自己的人请教，对吗？为什么？",
+                "reference": "不对。",
+                "key_points": ["不对"],
+                "explanation": "解析。",
             },
             {
-                "prompt": "有人把“不耻下问”理解成不要觉得问问题丢脸，对吗？为什么？",
-                "reference": "不对，“下问”指请教不如自己的人。",
-                "explanation": "解析。",
+                "prompt": "《古人谈读书（一）》中，有人把“敏而好学，不耻下问”里的“不耻下问”理解成“不要觉得问问题丢脸”，这样理解准确吗？",
+                "reference": "不准确。",
+                "key_points": ["不准确"],
+                "explanation": "缺少理由提问。",
+            },
+            {
+                "prompt": "有人解释“不耻下问”只是敢于提问，这样理解准确吗？",
+                "reference": "不准确。",
+                "key_points": ["不准确"],
+                "explanation": "解释仅出现在前提中。",
             },
         ):
             with patch("arena.ai.request_json", return_value=bad_mis):

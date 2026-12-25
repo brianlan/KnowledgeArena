@@ -16,13 +16,14 @@ from .ai import (
     ModelError,
     _attribution_stem,
     _check_open_qa_leaks,
+    _misconception_grading_data,
     _non_leaking_passage_cue,
     _norm_compare,
     _select_attribution_fields,
     _validate_attribution_rephrase,
     _validate_decomposed_targets,
     _validate_knowledge_target_refresh,
-    _validate_open_qa_rubric_and_grounding,
+    _validate_open_qa_rubric,
     _validate_recitation_card,
 )
 from .common import Problem
@@ -239,6 +240,13 @@ def _render_via_llm(
         },
         previous=previous,
     )
+    if question_format == "open_qa" and dimension == "misconception":
+        trusted = _misconception_grading_data(spec)
+        if trusted is not None and isinstance(raw_card, dict):
+            raw_card = {
+                **raw_card,
+                **trusted,
+            }
     try:
         card = validate_card_content(
             question_format,
@@ -253,9 +261,7 @@ def _render_via_llm(
         _check_open_qa_leaks(
             dimension, spec, card["prompt"], card["reference"], card["key_points"]
         )
-        _validate_open_qa_rubric_and_grounding(
-            dimension, spec, card["prompt"], card["reference"], card["key_points"]
-        )
+        _validate_open_qa_rubric(dimension, spec, card["prompt"], card["key_points"])
     return card, meta
 
 

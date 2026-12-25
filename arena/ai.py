@@ -258,7 +258,7 @@ DECOMPOSE_KNOWLEDGE_TASK = (
 )
 
 _DEDUP_STRIP_RE = re.compile(
-    r"(?:[\s，。！？；：、,.;:!?\"'“”‘’「」『』（）()《》<>【】_]+|[+-](?!\d))"
+    r"(?:[\s，。！？；：、,;:!?\"'“”‘’「」『』（）()《》<>【】_]+|[+-](?!\d)|\.(?!\d))"
 )
 _BOOK_MARK_STRIP = "《》<>“”\"'‘’「」『』 \t\r\n"
 _PACKED_SEP_RE = re.compile(r"[、;；/|]|(?<!\d),(?!\d)|\band\b", re.I)
@@ -274,6 +274,15 @@ _CONJUNCTION_COMPOUND_WORDS = (
     "唱和",
     "总和",
     "饱和",
+    "亲和",
+    "和睦",
+    "和谐",
+    "协和",
+    "颐和",
+    "太和",
+    "大和",
+    "郑和",
+    "昭和",
     "参与",
     "授予",
     "给予",
@@ -288,43 +297,21 @@ _POLARITY_QUESTION_RE = re.compile(
 )
 _PROMPT_QUOTE_RE = re.compile(r'“([^”]+)”|「([^」]+)」|『([^』]+)』|"([^"]+)"')
 _NOTE_BASIS_PROMPT_RE = re.compile(
-    r"(?:依据|理由|为什么|为何|如何|怎么|怎样|说明|分析|体现|作用|效果|含义|意思|"
-    r"标志|结合|分别|解释|补全|原因|判断出|从哪|哪里|"
-    r"explain|why|how|basis|evidence)",
+    r"(?:依据|理由|为什么|为何|如何体现|怎么体现|怎样体现|如何看出|怎么看出|"
+    r"说明理由|说明依据|结合.{0,10}说明|结合.{0,10}分析|请说明|请分析|请解释|"
+    r"作用|效果|标志词|分别|补全|原因|explain|why|how|basis|evidence)",
     re.I,
 )
-_NOTE_TYPE_ONLY_ASK_RE = re.compile(r"什么.{0,6}(?:句式|修辞|手法)")
+_NOTE_TYPE_ONLY_ASK_RE = re.compile(r"(?:什么|哪[种一类]).{0,6}(?:句式|修辞|手法)")
 _MISCONCEPTION_REASON_RE = re.compile(
-    r"(?:为什么|为何|理由|原因|说明|解释|怎么理解|怎样理解|应该|正确.{0,4}理解|"
-    r"错在哪|哪里不对|有何不妥|请阐述|请分析|why|explain|reason)",
+    r"(?:为什么|为何|说明理由|说说理由|说出理由|请说明|请解释|请阐述|请分析|"
+    r"原因是什么|什么原因|怎么理解|怎样理解|正确.{0,4}理解|应该.{0,4}理解|"
+    r"错在哪|哪里不对|有何不妥|why|explain\s+why|give\s+a?\s*reason)",
     re.I,
 )
-_MISCONCEPTION_AFFIRM_START_RE = re.compile(
-    r"^(?:可以|正确|对[，。、!\s]|是的|准确|没错|合理|有道理|yes\b|correct\b|true\b)",
-    re.I,
-)
-_MISCONCEPTION_POLARITY_WORDS = frozenset(
-    {"不对", "不准确", "不正确", "错误", "不是", "不合理", "不恰当", "不正确不准确", "no", "false", "wrong"}
-)
-_GROUP_ENUM_RUN_RE = re.compile(r"(?:[^，。；;：:（）()\s]+、)+[^，。；;：:（）()\s]+")
 _GROUP_ENUM_LEAD_RE = re.compile(
     r"^(?:.*?(?:分别是|包括|分为|是指|指的是|就是|共有|有|为|是))"
 )
-_GROUP_COUNT_RE = re.compile(
-    r"([二两三四五六七八九十]|\d+)\s*(?:大|类|种|个|位|项|名|部|洲|洋|书)"
-)
-_CN_COUNT_MAP = {
-    "二": 2,
-    "两": 2,
-    "三": 3,
-    "四": 4,
-    "五": 5,
-    "六": 6,
-    "七": 7,
-    "八": 8,
-    "九": 9,
-    "十": 10,
-}
 
 
 def _norm_compare(text):
@@ -471,15 +458,30 @@ def _check_open_qa_leaks(dimension, spec, prompt, reference, key_points):
         )
 
 
-def _char_bigrams(text):
-    norm = _norm_compare(text)
-    if len(norm) < 2:
-        return {norm} if norm else set()
-    return {norm[i : i + 2] for i in range(len(norm) - 1)}
+def _misconception_grading_data(spec):
+    """Derive authoritative misconception reference, checkpoints, and explanation from spec."""
+    correction = (spec.get("correction") or "").strip()
+    if not correction:
+        return None
+    parts = [p.strip() for p in re.split(r"[；;\n]+", correction) if p.strip()]
+    key_points = parts[:3] if parts else [correction]
+    quotes = [
+        q.strip()
+        for q in (spec.get("evidence_quotes") or [])
+        if isinstance(q, str) and q.strip()
+    ]
+    exp_parts = [correction]
+    if quotes:
+        exp_parts.append("原文依据：" + " / ".join(f"“{q}”" for q in quotes))
+    return {
+        "reference": correction,
+        "key_points": key_points,
+        "explanation": "\n".join(exp_parts),
+    }
 
 
-def _validate_open_qa_rubric_and_grounding(dimension, spec, prompt, reference, key_points):
-    """Ensure open Q&A prompt asks for every graded detail and stays grounded in source truth."""
+def _validate_open_qa_rubric(dimension, spec, prompt, key_points):
+    """Ensure open Q&A prompt explicitly asks for every graded detail in key_points."""
     if dimension == "note":
         note_type = (spec.get("note_type") or "").strip()
         norm_type = _norm_compare(note_type)
@@ -507,34 +509,10 @@ def _validate_open_qa_rubric_and_grounding(dimension, spec, prompt, reference, k
             bool(_MISCONCEPTION_REASON_RE.search(prompt))
             or (prompt.count("？") + prompt.count("?")) >= 2
         )
-        non_polarity_points = [
-            kp
-            for kp in key_points
-            if _norm_compare(kp) not in _MISCONCEPTION_POLARITY_WORDS
-        ]
-        if (len(key_points) >= 2 or non_polarity_points) and not has_reason_ask:
+        if not has_reason_ask:
             raise ModelError(
-                "The misconception prompt must ask for the reason or correct understanding "
-                "whenever explanation checkpoints are graded."
+                "The misconception prompt must explicitly ask why or for the correct understanding."
             )
-        if _MISCONCEPTION_AFFIRM_START_RE.search(reference.strip()):
-            raise ModelError(
-                "The misconception reference answer must refute the misconception, not affirm it."
-            )
-        correction = (spec.get("correction") or "").strip()
-        if correction:
-            corr_bg = _char_bigrams(correction)
-            ref_bg = _char_bigrams(reference)
-            if corr_bg and (len(corr_bg & ref_bg) / len(corr_bg)) < 0.35:
-                raise ModelError(
-                    "The misconception reference answer is not grounded in target.spec.correction."
-                )
-            for kp in non_polarity_points:
-                kp_bg = _char_bigrams(kp)
-                if kp_bg and (len(kp_bg & corr_bg) / len(kp_bg)) < 0.35:
-                    raise ModelError(
-                        "A misconception grading checkpoint is not grounded in target.spec.correction."
-                    )
 
 
 def _validate_cloze_payload(data, *, max_answers=3, min_answers=1):
@@ -602,7 +580,7 @@ def _is_packed_knowledge_answer(ans, *, source_text=""):
     for m in re.finditer(r"(?:以及|和|与|及)", stripped):
         left = stripped[: m.start()].strip()
         right = stripped[m.end() :].strip()
-        if len(left) >= 2 and len(right) >= 2:
+        if len(left) >= 1 and len(right) >= 1:
             if m.group(0) == "以及":
                 return True
             window = stripped[max(0, m.start() - 1) : min(len(stripped), m.end() + 2)]
@@ -617,8 +595,16 @@ def _prompt_contains_term(prompt, term):
     if not norm_term:
         return False
     if cleaned.isascii():
-        left = r"(?<![A-Za-z0-9_+-])" if cleaned[0].isalnum() else r"(?<![A-Za-z0-9_])"
-        right = r"(?![A-Za-z0-9_])" if cleaned[-1].isalnum() else ""
+        left = (
+            r"(?<![A-Za-z0-9_+-])(?<!\d\.)"
+            if cleaned[0].isalnum()
+            else r"(?<![A-Za-z0-9_])"
+        )
+        right = (
+            r"(?![A-Za-z0-9_])(?!\.\d)"
+            if cleaned[-1].isalnum()
+            else ""
+        )
         return bool(re.search(left + re.escape(cleaned) + right, prompt, flags=re.I))
     return norm_term in _norm_compare(prompt)
 
@@ -648,49 +634,92 @@ def _fill_blanks(prompt, answers):
     return "".join(out)
 
 
+def _completed_stem_matches_source(question, answers, source_quote):
+    """Ensure a group card's filled statement matches its verified source_quote."""
+    completed = _fill_blanks(question, answers)
+    norm_comp = _norm_compare(completed)
+    norm_quote = _norm_compare(source_quote)
+    if not norm_comp or not norm_quote:
+        return completed
+    if norm_comp in norm_quote:
+        return completed
+    if norm_quote in norm_comp:
+        # Framing added around source_quote: ensure every blank lies inside source_quote.
+        # Verify by locating source_quote in completed (exact or stripped outer punctuation).
+        trimmed_q = source_quote.strip(" ，。！？；;：:\t\r\n")
+        if trimmed_q and trimmed_q in completed:
+            prefix, suffix = completed.split(trimmed_q, 1)
+            if (
+                question.startswith(prefix)
+                and (not suffix or question.endswith(suffix))
+                and "___" not in prefix
+                and "___" not in suffix
+            ):
+                return completed
+    raise ModelError(
+        "A group card's completed statement must match its verified source_quote in exact slot order."
+    )
+
+
+def _cited_sentence(source_text, source_quote):
+    if not source_text or not source_quote:
+        return source_quote or ""
+    norm_q = _norm_compare(source_quote)
+    for sent in re.split(r"[。！？!?;\n]+", source_text):
+        sent = sent.strip()
+        if sent and norm_q in _norm_compare(sent):
+            return sent
+    return source_quote
+
+
 def _extract_source_enum_members(text):
-    """Extract enumerated list runs from text to detect truncated group_items."""
+    """Extract enumerated list runs (separated by 、, ，, or ,) inside one sentence."""
     lists = []
-    for m in _GROUP_ENUM_RUN_RE.finditer(text or ""):
-        raw_items = [p.strip() for p in m.group(0).split("、") if p.strip()]
-        if not raw_items:
+    for clause in re.split(r"[。！？；;：:（）()\n]+", text or ""):
+        raw_chunks = [p.strip() for p in re.split(r"[、，,]", clause) if p.strip()]
+        if len(raw_chunks) < 2:
             continue
-        raw_items[0] = _GROUP_ENUM_LEAD_RE.sub("", raw_items[0]).strip()
-        raw_items = [p for p in raw_items if p]
-        expanded = []
-        for idx, item in enumerate(raw_items):
-            if idx == len(raw_items) - 1:
-                conj = re.split(r"(?:以及|和|与|及)", item)
-                if len(conj) == 2 and all(len(c.strip()) >= 1 for c in conj):
-                    expanded.extend(c.strip() for c in conj)
-                    continue
-            expanded.append(item)
-        if len(expanded) >= 3:
-            lists.append(expanded)
+        run = []
+
+        def _flush(items):
+            if len(items) >= 3:
+                lists.append(list(items))
+
+        for chunk in raw_chunks:
+            stripped = _GROUP_ENUM_LEAD_RE.sub("", chunk).strip() if not run else chunk
+            conj = re.split(r"(?:以及|和|与|及)", stripped)
+            if (
+                len(conj) == 2
+                and all(1 <= len(c.strip()) <= 14 for c in conj)
+                and not any(w in stripped for w in _CONJUNCTION_COMPOUND_WORDS)
+                and (run or stripped != chunk)
+            ):
+                run.extend(c.strip() for c in conj)
+                _flush(run)
+                run = []
+                continue
+            if 1 <= len(stripped) <= 14:
+                run.append(stripped)
+            else:
+                _flush(run)
+                run = []
+        _flush(run)
     return lists
 
 
 def _check_group_completeness(source_quote, group_items, *, source_text=""):
-    """Reject partial group_items when source_quote or source_text enumerates a larger set."""
+    """Reject partial group_items against the cited sentence only (never unrelated lists)."""
+    cited = _cited_sentence(source_text, source_quote)
     norm_members = {_norm_compare(m) for m in group_items}
-    for scope_text in (source_quote, source_text):
-        if not scope_text:
-            continue
-        enum_lists = _extract_source_enum_members(scope_text)
-        for enum_list in enum_lists:
-            norm_enum = [_norm_compare(x) for x in enum_list if _norm_compare(x)]
-            if len(norm_enum) > len(group_items) and norm_members.issubset(set(norm_enum)):
-                raise ModelError(
-                    "Group target group_items omitted members enumerated in the source."
-                )
-        for m in _GROUP_COUNT_RE.finditer(scope_text):
-            tok = m.group(1)
-            declared = int(tok) if tok.isdigit() else _CN_COUNT_MAP.get(tok, 0)
-            if 2 <= declared <= 12 and len(group_items) < declared:
-                if any(len(lst) >= declared for lst in enum_lists):
-                    raise ModelError(
-                        "Group target group_items is incomplete for the named group in the source."
-                    )
+    for enum_list in _extract_source_enum_members(cited):
+        norm_enum = [_norm_compare(x) for x in enum_list if _norm_compare(x)]
+        enum_set = set(norm_enum)
+        if len(norm_enum) > len(group_items) and (
+            norm_members.issubset(enum_set) or len(norm_members & enum_set) >= 2
+        ):
+            raise ModelError(
+                "Group target group_items omitted members enumerated in the cited sentence."
+            )
 
 
 def _check_knowledge_cloze_quality(prompt, answers, *, source_text=""):
@@ -730,10 +759,33 @@ def _check_group_visible_members(prompt, answers, group_items):
 def _find_source_span(norm_source, norm_quote):
     if not norm_source or not norm_quote:
         return None
-    idx = norm_source.find(norm_quote)
-    if idx < 0:
-        return None
-    return (idx, idx + len(norm_quote))
+    start = 0
+    while True:
+        idx = norm_source.find(norm_quote, start)
+        if idx < 0:
+            return None
+        end = idx + len(norm_quote)
+        bad_left = idx > 0 and (
+            (
+                norm_quote[0].isascii()
+                and norm_quote[0].isdigit()
+                and norm_source[idx - 1] in "0123456789.+-"
+            )
+            or (
+                norm_quote[0] in "+-"
+                and norm_source[idx - 1].isascii()
+                and norm_source[idx - 1].isdigit()
+            )
+        )
+        bad_right = (
+            end < len(norm_source)
+            and norm_quote[-1].isascii()
+            and norm_quote[-1].isdigit()
+            and norm_source[end] in "0123456789."
+        )
+        if not bad_left and not bad_right:
+            return (idx, end)
+        start = idx + 1
 
 
 def _spans_overlap(a, b):
@@ -828,7 +880,12 @@ def _validate_decomposed_targets(raw_targets, *, source_text=""):
                     source_quote, group_items, source_text=source_text
                 )
             _check_group_visible_members(question, answers, group_items)
-            completed_stem = _fill_blanks(question, answers)
+            if source_quote:
+                completed_stem = _completed_stem_matches_source(
+                    question, answers, source_quote
+                )
+            else:
+                completed_stem = _fill_blanks(question, answers)
             group_set = frozenset(_norm_compare(m) for m in group_items)
             for prev_set in seen_group_sets:
                 if (
@@ -1118,14 +1175,10 @@ def render_target_card(kind, item_context, target_spec, *, previous=None):
                 "aloud in 30 seconds) based strictly on target.spec.myth and target.spec.correction. "
                 "Include the work title and relevant quote/context in the prompt so it is self-contained. "
                 "Always ask BOTH whether the misconception is right AND WHY (or for the correct "
-                "understanding) so the prompt asks for every graded checkpoint, without giving away "
-                "the correction or checkpoints in the prompt. Treat target.spec.correction as the "
-                "authoritative ground truth: reference must refute target.spec.myth and preserve "
-                "target.spec.correction's meaning, and key_points must be grounded in "
-                "target.spec.correction. Do NOT use ___ blanks. Return ONLY a JSON object with keys: "
-                "prompt (string), reference (concise 1–2 sentence ideal spoken answer), key_points "
-                "(required array of 1–3 concise grading checkpoints), explanation (short explanation "
-                "in the source language)."
+                "understanding), without giving away target.spec.correction in the prompt. The "
+                "application derives grading data authoritatively from target.spec.correction. Do NOT "
+                "use ___ blanks. Return ONLY a JSON object with keys: prompt (string), reference "
+                "(string), key_points (array of strings), explanation (string)."
             )
         elif kind == "classical" and dimension == "unit_translation":
             task = (
@@ -1258,6 +1311,34 @@ def render_target_card(kind, item_context, target_spec, *, previous=None):
     }
     if q_format == "open_qa":
         question = data.get("prompt")
+        if not isinstance(question, str) or not question.strip() or "___" in question:
+            raise ModelError("The generated open Q&A card was incomplete or malformed.")
+        question_clean = question.strip()
+        if previous and _norm_compare(question_clean) == _norm_compare(previous):
+            raise ModelError("The refreshed open Q&A prompt did not change wording.")
+
+        if dimension == "misconception":
+            trusted = _misconception_grading_data(spec)
+            if trusted is not None:
+                _check_open_qa_leaks(
+                    dimension,
+                    spec,
+                    question_clean,
+                    trusted["reference"],
+                    trusted["key_points"],
+                )
+                _validate_open_qa_rubric(
+                    dimension, spec, question_clean, trusted["key_points"]
+                )
+                return (
+                    {
+                        "format": "open_qa",
+                        "prompt": question_clean,
+                        **trusted,
+                    },
+                    meta,
+                )
+
         reference = data.get("reference")
         explanation = data.get("explanation")
         requires_points = dimension in ("note", "misconception")
@@ -1265,10 +1346,7 @@ def render_target_card(kind, item_context, target_spec, *, previous=None):
         if raw_points is None and not requires_points:
             raw_points = []
         if not (
-            isinstance(question, str)
-            and question.strip()
-            and "___" not in question
-            and isinstance(reference, str)
+            isinstance(reference, str)
             and reference.strip()
             and isinstance(explanation, str)
             and explanation.strip()
@@ -1281,17 +1359,12 @@ def render_target_card(kind, item_context, target_spec, *, previous=None):
             raise ModelError(
                 "The generated open Q&A card must include 1 to 3 grading key_points."
             )
-        question_clean = question.strip()
         reference_clean = reference.strip()
-        if previous and _norm_compare(question_clean) == _norm_compare(previous):
-            raise ModelError("The refreshed open Q&A prompt did not change wording.")
         _check_open_qa_leaks(
             dimension, spec, question_clean, reference_clean, cleaned_points
         )
         if dimension in ("note", "misconception"):
-            _validate_open_qa_rubric_and_grounding(
-                dimension, spec, question_clean, reference_clean, cleaned_points
-            )
+            _validate_open_qa_rubric(dimension, spec, question_clean, cleaned_points)
         return (
             {
                 "format": "open_qa",
