@@ -2,9 +2,31 @@ import { api } from './core.js';
 import { msg, setMessage } from './i18n.js';
 
 export const FEEDBACK_REASONS = [
-  { code: 'trivial_point', group: 'question', label: 'Key point not important' },
-  { code: 'too_many_blanks', group: 'question', label: 'Too many blanks' },
-  { code: 'blank_too_long', group: 'question', label: 'Too much content in one blank' },
+  {
+    code: 'trivial_point',
+    group: 'question',
+    label: 'Key point not important',
+    formats: ['cloze', 'open_qa']
+  },
+  { code: 'too_many_blanks', group: 'question', label: 'Too many blanks', formats: ['cloze'] },
+  {
+    code: 'blank_too_long',
+    group: 'question',
+    label: 'Too much content in one blank',
+    formats: ['cloze']
+  },
+  {
+    code: 'unclear_question',
+    group: 'question',
+    label: 'Question wording is unclear',
+    formats: ['open_qa']
+  },
+  {
+    code: 'answer_too_long',
+    group: 'question',
+    label: 'Reference answer is too long to speak',
+    formats: ['open_qa']
+  },
   { code: 'correct_marked_wrong', group: 'grading', label: 'Correct but marked wrong' },
   {
     code: 'partial_should_be_correct',
@@ -28,7 +50,14 @@ export function feedbackTrigger(count = 0, disabled = false) {
   );
 }
 
-export function feedbackPanel({ showGrading, hasAudio, submitted, selected, submitting = false }) {
+export function feedbackPanel({
+  showGrading,
+  hasAudio,
+  submitted,
+  selected,
+  submitting = false,
+  format = 'cloze'
+}) {
   const groups = ['question', ...(showGrading ? ['grading'] : [])];
   const chips = groups
     .map((group) => {
@@ -37,7 +66,10 @@ export function feedbackPanel({ showGrading, hasAudio, submitted, selected, subm
         '<div class="feedback-group"><div class="feedback-group-label">' +
         groupLabel +
         '</div><div class="chips" role="group">' +
-        FEEDBACK_REASONS.filter((reason) => reason.group === group)
+        FEEDBACK_REASONS.filter(
+          (reason) =>
+            reason.group === group && (!reason.formats || reason.formats.includes(format))
+        )
           .map((reason) => {
             const sent = submitted.has(reason.code);
             const on = selected.has(reason.code);

@@ -5,13 +5,15 @@ import {
   state,
   heading,
   scopePicker,
+  bindScopePicker,
   selected,
   formAction,
   action,
   field,
   empty,
-  blank,
+  promptHtml,
   back,
+  dimensionLabel,
   notify
 } from './core.js';
 import { render, msg, setMessage } from './i18n.js';
@@ -48,11 +50,15 @@ export async function arena(root, signal) {
     heading('Duel arena') +
       `<div id="active-rooms"></div><div class="columns"><section class="panel"><h2 data-msg>Set up a duel</h2><form id="join">${scopePicker(home.collections)}
     ${field('Play mode', '<select name="mode"><option value="match" data-msg>Random matchmaking</option><option value="invite" data-msg>Invite a player</option></select>')}
-    <div id="mode-fields"></div><button class="accent" id="join-button" data-msg>Find a match</button></form></section><aside class="stack"><section class="panel"><p class="eyebrow" data-msg>Head to head</p><h2 data-msg>How to score</h2><p data-msg>Answer the same fill-in question in 30 seconds. The earliest adjusted stop time wins the point: partial knowledge answers add a 3s penalty, while passages require a complete answer.</p><p class="muted" data-msg>Win the match to earn one medal. A tie awards none.</p></section><section><div class="section-head"><h2 data-msg>Recent matches</h2></div><div class="list" id="history"></div></section></aside></div>`
+    <div id="mode-fields"></div><button class="accent" id="join-button" data-msg>Find a match</button></form></section><aside class="stack"><section class="panel"><p class="eyebrow" data-msg>Head to head</p><h2 data-msg>How to score</h2><p data-msg>Answer the same fill-in or open-ended question in 30 seconds. The earliest adjusted stop time wins the point: knowledge and classical answers allow a 3s partial penalty, while passages require a complete answer.</p><p class="muted" data-msg>Win the match to earn one medal. A tie awards none.</p></section><section><div class="section-head"><h2 data-msg>Recent matches</h2></div><div class="list" id="history"></div></section></aside></div>`
   );
   const form = root.querySelector('#join');
+  const picker = bindScopePicker(form);
   function modeFields() {
     const invite = form.elements.mode.value === 'invite';
+    form.querySelectorAll('details.scope-items').forEach((el) => {
+      el.hidden = !invite;
+    });
     render(
       root.querySelector('#mode-fields'),
       invite
@@ -130,10 +136,21 @@ export async function arena(root, signal) {
   formAction(
     '#join',
     async () => {
-      const result = await api('arena/enter', {
-        ...Object.fromEntries(new FormData(form)),
-        collections: selected(form)
-      });
+      const mode = form.elements.mode.value;
+      const invite = mode === 'invite';
+      const fields = invite
+        ? {
+            mode,
+            player: form.elements.player.value,
+            size: form.elements.size.value
+          }
+        : {
+            mode,
+            minimum: form.elements.minimum.value,
+            maximum: form.elements.maximum.value
+          };
+      const scopeData = invite ? await picker.payload() : { collections: selected(form) };
+      const result = await api('arena/enter', { ...fields, ...scopeData });
       if (result.room) go('room/' + result.room);
       else await refresh();
     },
@@ -453,6 +470,8 @@ export async function room(root, id, signal) {
       d.state,
       d.number,
       d.prompt,
+      d.format,
+      d.dimension,
       d.collection,
       d.submission,
       d.status,
@@ -492,18 +511,22 @@ export async function room(root, id, signal) {
     const btn = (id, label, cls = 'accent', disabled = false) =>
       `<button id="${id}" class="${cls}" data-msg${disabled ? ' disabled' : ''}>${esc(label)}</button>`;
     const myReady = d.a.id === state.user.id ? d.ready_a : d.ready_b;
+    const scopeLabel = d.item_titles?.length
+      ? esc(d.item_titles.join(' · '))
+      : esc(d.collections.join(' · '));
+    const dimTag = d.dimension && d.dimension !== 'core' ? ' · ' + dimensionLabel(d.dimension) : '';
     let body;
     if (d.state === 'invited')
-      body = `<h2>${msg(d.b.id === state.user.id ? 'Duel invitation' : 'Invitation sent')}</h2><p>${esc(d.collections.join(' · '))} · ${msg('Questions: {count}', { count: d.size })}</p><div class="actions">${d.b.id === state.user.id ? btn('accept', 'Accept invitation') : ''}${btn('cancel', d.a.id === state.user.id ? 'Cancel invitation' : 'Decline', 'outline')}</div>`;
+      body = `<h2>${msg(d.b.id === state.user.id ? 'Duel invitation' : 'Invitation sent')}</h2><p>${scopeLabel} · ${msg('Questions: {count}', { count: d.size })}</p><div class="actions">${d.b.id === state.user.id ? btn('accept', 'Accept invitation') : ''}${btn('cancel', d.a.id === state.user.id ? 'Cancel invitation' : 'Decline', 'outline')}</div>`;
     else if (d.state === 'generating') {
       const percent = Math.round((d.generated / d.size) * 100);
       body = `<div class="stack"><h2 data-msg>Preparing the match</h2><div class="row-between" role="status"><p id="generation-status">${msg('{count} of {total} fresh questions ready.', { count: d.generated, total: d.size })}</p><strong>${percent}%</strong></div><div class="progress-track" role="progressbar" aria-labelledby="generation-status" aria-valuemin="0" aria-valuemax="${d.size}" aria-valuenow="${d.generated}"><i style="width:${percent}%"></i></div><p class="muted">${generationHint()}</p></div>`;
     } else if (d.state === 'ready')
-      body = `<h2 data-msg>Ready check</h2><p>${esc(d.a.name)} · ${msg(d.ready_a ? 'Ready' : 'Waiting')}<br>${esc(d.b.name)} · ${msg(d.ready_b ? 'Ready' : 'Waiting')}</p><div class="actions">${myReady ? msg('Waiting for your opponent…') : btn('ready', 'Enable mic & ready up')}</div>${d.pending ? `<p class="muted">${msg('{count} of {total} fresh questions ready.', { count: d.generated, total: d.size })}</p>` : ''}`;
+      body = `<h2 data-msg>Ready check</h2>${d.item_titles?.length ? `<p class="muted">${scopeLabel}</p>` : ''}<p>${esc(d.a.name)} · ${msg(d.ready_a ? 'Ready' : 'Waiting')}<br>${esc(d.b.name)} · ${msg(d.ready_b ? 'Ready' : 'Waiting')}</p><div class="actions">${myReady ? msg('Waiting for your opponent…') : btn('ready', 'Enable mic & ready up')}</div>${d.pending ? `<p class="muted">${msg('{count} of {total} fresh questions ready.', { count: d.generated, total: d.size })}</p>` : ''}`;
     else if (d.state === 'playing' && !d.prompt)
       body = '<h2 data-msg>Get ready</h2><p class="timer" id="clock"></p>';
     else if (d.state === 'playing')
-      body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span><span class="timer" id="clock"></span></div>${d.collection ? `<p>${esc(d.collection)}</p>` : ''}<p class="question">${blank(d.prompt)}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') + btn('cancel-recording', 'Cancel recording', 'outline') : btn('speak', 'Speak', 'accent', starting || !roundOpen())}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
+      body = `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}${dimTag}</span><span class="timer" id="clock"></span></div>${d.collection ? `<p>${esc(d.collection)}</p>` : ''}<p class="question">${promptHtml({ format: d.format, prompt: d.prompt })}</p>${pending || d.submission ? `<p class="badge" role="status">${msg(pending || ['grading', 'upload'].includes(d.submission) ? 'Checking your answer…' : 'Answer received · waiting for the result')}</p>` : `<div class="actions">${recorder.recording ? btn('finish', 'Stop & submit', 'recording') + btn('cancel-recording', 'Cancel recording', 'outline') : btn('speak', 'Speak', 'accent', starting || !roundOpen())}</div><p class="muted" data-msg>Stop recording before time runs out to submit.</p>`}`;
     else if (d.state === 'reveal') {
       const reasons = d.reported_reasons || [];
       // Mirror the study flow: a reason recorded by any reply (even a
@@ -518,11 +541,12 @@ export async function room(root, id, signal) {
             hasAudio: roundAudios.has(d.number),
             submitted: new Set(reasons),
             selected: fbState.selected,
-            submitting: fbState.submitting
+            submitting: fbState.submitting,
+            format: d.format || d.back?.format || 'cloze'
           })
         : '';
       body =
-        `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}</span>${trigger}</div><h2>${resultText()}</h2>${revealNote()}${back(d.back, d.units)}${panel}` +
+        `<div class="row-between"><span class="eyebrow">${msg('Round {n} / {total}', { n: d.number, total: d.size })}${dimTag}</span>${trigger}</div><h2>${resultText()}</h2>${revealNote()}${back(d.back, d.units)}${panel}` +
         '<div class="timer-bar" role="status"><span class="timer-status" id="timer-status"></span><span class="timer-note" id="timer-note"></span><span id="clock"></span></div>';
     }
     else if (d.state === 'finished') {
@@ -542,7 +566,9 @@ export async function room(root, id, signal) {
         // Mirror the study flow: prune newly recorded reasons from the live
         // selection so a Sent chip is never counted or submitted again.
         for (const code of reasons) st.selected.delete(code);
+        const rDim = r.dimension && r.dimension !== 'core' ? `<span class="tag">${dimensionLabel(r.dimension)}</span>` : '';
         const tags =
+          rDim +
           `<span class="tag">${roundOutcome(r)}</span>` +
           `<span class="tag" data-msg>${roundAudios.has(r.number) ? 'Recording retained' : 'No voice recording'}</span>` +
           (reasons.length ? `<span class="tag reported">⚑ ${reasons.length}</span>` : '');
@@ -555,14 +581,15 @@ export async function room(root, id, signal) {
               hasAudio: roundAudios.has(r.number),
               submitted: new Set(reasons),
               selected: st.selected,
-              submitting: st.submitting
+              submitting: st.submitting,
+              format: r.format || r.back?.format || 'cloze'
             })
           : '';
         return (
           `<details class="round-item"${st.open || st.expanded ? ' open' : ''} data-number="${r.number}">` +
           `<summary><span class="round-label">${msg('Round {n}', { n: r.number })}</span>${tags}</summary>` +
           (r.back
-            ? `${partialNote(r.status, r.opponent_status, r.point)}<p class="question">${blank(r.back.prompt)}</p>${back(r.back, r.units)}`
+            ? `${partialNote(r.status, r.opponent_status, r.point)}<p class="question">${promptHtml(r.back)}</p>${back(r.back, r.units)}`
             : '<p class="muted" data-msg>Round void · grading unavailable</p>') +
           trigger +
           panel +

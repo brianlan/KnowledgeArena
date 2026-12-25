@@ -3,19 +3,94 @@ import {
   esc,
   heading,
   kind,
+  dimensionLabel,
+  formatLabel,
   field,
   empty,
   formAction,
   action,
   notify,
   back,
-  blank
+  promptHtml
 } from './core.js';
 
 import { render, msg, setMessage, dateLabel } from './i18n.js';
 import { FEEDBACK_REASONS } from './feedback.js';
 
 const REASON_LABELS = Object.fromEntries(FEEDBACK_REASONS.map((r) => [r.code, r.label]));
+
+const attributionText = (attr) =>
+  attr ? [attr.period, attr.author, attr.source].filter(Boolean).join(' · ') : '';
+
+function targetRows(item) {
+  const targets = item.targets || [];
+  if (!targets.length) return '<p class="muted" data-msg>No targets yet.</p>';
+  return (
+    '<div class="targets-list">' +
+    targets
+      .map((t) => {
+        const status = t.archived
+          ? 'Archived'
+          : t.ready
+            ? 'Ready'
+            : t.job?.state === 'failed'
+              ? 'Failed'
+              : 'Preparing';
+        const jobLine = t.job
+          ? `<small>${msg('Generation')} · ${msg(t.job.state)} ${t.job.error ? msg(t.job.error) : ''}</small>`
+          : '';
+        const preview = t.card
+          ? `<details><summary data-msg>Preview active card</summary><p class="source">${promptHtml(t.card)}</p>${back(t.card)}</details>`
+          : '';
+        const buttons = item.archived
+          ? ''
+          : t.archived
+            ? `<button type="button" class="outline" data-target-id="${t.id}" data-target-action="restore" data-msg>Restore</button>`
+            : `<button type="button" class="secondary" data-target-id="${t.id}" data-target-action="refresh" data-msg>Refresh card</button><button type="button" class="outline danger" data-target-id="${t.id}" data-target-action="archive" data-msg>Archive</button>`;
+        return (
+          `<div class="target-row" data-target-row="${t.id}">` +
+          `<div class="row-between"><div class="item-meta"><strong>${dimensionLabel(t.dimension)}</strong><span class="tag">${formatLabel(t.format)}</span><code>${esc(t.key)}</code></div><span class="tag">${msg(status)}</span></div>` +
+          jobLine +
+          preview +
+          (buttons ? `<div class="actions">${buttons}</div>` : '') +
+          '</div>'
+        );
+      })
+      .join('') +
+    '</div>'
+  );
+}
+
+function editFormHtml(item, collections) {
+  if (item.archived) return '';
+  if (item.type === 'classical') {
+    return (
+      `<details><summary data-msg>Edit item</summary><form class="edit">` +
+      field('Collection', '<select name="collection">' + options(collections, item.collection) + '</select>') +
+      field('Title', '<input name="title" maxlength="240" value="' + esc(item.title) + '">') +
+      '<p class="muted" data-msg>Edit classical source text by re-importing structured YAML/JSON.</p>' +
+      '<button data-msg>Save item</button></form></details>'
+    );
+  }
+  const attr = item.attribution || {};
+  const attrFields =
+    item.type === 'passage'
+      ? '<div class="field-row">' +
+        field('Author (optional)', `<input name="author" maxlength="120" value="${esc(attr.author || '')}">`) +
+        field('Period (optional)', `<input name="period" maxlength="120" value="${esc(attr.period || '')}">`) +
+        '</div>' +
+        field('Source (optional)', `<input name="source" maxlength="120" value="${esc(attr.source || '')}">`)
+      : '';
+  return (
+    `<details><summary data-msg>Edit item</summary><form class="edit">` +
+    field('Collection', '<select name="collection">' + options(collections, item.collection) + '</select>') +
+    field('Title', '<input name="title" maxlength="240" value="' + esc(item.title) + '">') +
+    attrFields +
+    field('Source text', '<textarea rows="4" name="text" required>' + esc(item.text) + '</textarea>') +
+    '<p class="muted" data-msg>Edits keep review history. For a different learning goal, archive this item and import a new one.</p>' +
+    '<button data-msg>Save and regenerate</button></form></details>'
+  );
+}
 
 function options(rows, id) {
   return rows
@@ -26,6 +101,7 @@ export async function library(root, manage = false, initial = '') {
   let page = 1,
     filter = initial,
     term = '';
+  const expandedTargets = new Set();
   async function load() {
     const qs = new URLSearchParams({ page, collection: filter, q: term, manage: manage ? '1' : '0' });
     const data = await api('library?' + qs);
@@ -43,17 +119,25 @@ export async function library(root, manage = false, initial = '') {
       ) +
         `<form class="searchbar panel"><label class="field"><span data-msg>Search items</span><input type="search" name="q" value="${esc(term)}"></label>${field('Collection', `<select name="collection"><option value="" data-msg>All collections</option>${options(data.collections, Number(filter))}</select>`)}<button data-msg>Apply filters</button></form><div class="section-head"><h2 data-msg>Learning items</h2><span class="meta">${msg('{count} items', { count: data.total })}</span></div><div class="list">` +
         (data.items
-          .map(
-            (i) =>
-              `<article class="entry panel" data-id="${i.id}"><div class="row-between"><span class="eyebrow">${kind(i.type)} · ${esc(i.collection_name)}</span><span class="tag">${msg(i.archived ? 'Archived' : i.ready ? 'Ready' : i.job?.state === 'failed' ? 'Failed' : 'Preparing')}</span></div>${i.title ? `<h3>${esc(i.title)}</h3>` : ''}<p class="source">${esc(i.text)}</p>${
+          .map((i) => {
+            const attrLine = attributionText(i.attribution);
+            const targetBadge = msg('{ready}/{total} ready', {
+              ready: i.ready_count ?? (i.ready ? 1 : 0),
+              total: i.target_count ?? 1
+            });
+            return (
+              `<article class="entry panel" data-id="${i.id}"><div class="row-between"><span class="eyebrow">${kind(i.type, i.genre)} · ${esc(i.collection_name)}</span><span class="tag">${msg(i.archived ? 'Archived' : i.ready ? 'Ready' : i.job?.state === 'failed' ? 'Failed' : 'Preparing')}</span></div>${i.title ? `<h3>${esc(i.title)}</h3>` : ''}${attrLine || i.source_id ? `<div class="item-meta">${attrLine ? `<small>${esc(attrLine)}</small>` : ''}${manage && i.source_id ? `<code>${esc(i.source_id)}</code>` : ''}</div>` : ''}<p class="source">${esc(i.text)}</p><div class="item-meta"><small>${targetBadge}</small></div>${
                 manage
                   ? `<small>${msg('Generation')} · ${msg(i.job?.state || '—')} ${i.job?.error ? msg(i.job.error) : ''}</small>
-       ${i.card ? `<details><summary data-msg>Preview active card</summary><p class="source">${blank(i.card.prompt)}</p>${back(i.card)}</details>` : ''}
-       ${i.archived ? '' : `<details><summary data-msg>Edit item</summary><form class="edit">${field('Collection', '<select name="collection">' + options(data.collections, i.collection) + '</select>')}${field('Title', '<input name="title" maxlength="240" value="' + esc(i.title) + '">')}${field('Source text', '<textarea rows="4" name="text" required>' + esc(i.text) + '</textarea>')}<p class="muted" data-msg>Edits keep review history. For a different learning goal, archive this item and import a new one.</p><button data-msg>Save and regenerate</button></form></details>`}
-       <div class="actions">${i.archived ? '<button class="outline" data-job="restore" data-msg>Restore</button>' : '<button class="secondary" data-job="refresh" data-msg>Generate new card</button><button class="outline danger" data-job="archive" data-msg>Archive</button>'}</div>`
-                  : ''
+       <details class="targets-panel"${expandedTargets.has(i.id) ? ' open' : ''}><summary>${msg('Targets ({ready}/{total})', { ready: i.ready_count ?? 0, total: i.target_count ?? 0 })}</summary>${targetRows(i)}</details>
+       ${editFormHtml(i, data.collections)}
+       <div class="actions">${i.archived ? '<button class="outline" data-job="restore" data-msg>Restore</button>' : '<button class="secondary" data-job="refresh" data-msg>Generate new card</button><button class="outline" data-job="redecompose" data-msg>Re-decompose</button><button class="outline danger" data-job="archive" data-msg>Archive</button>'}</div>`
+                  : i.ready
+                    ? `<div class="actions"><a class="btn secondary" href="#study/item/${i.id}" data-msg>Study this item</a></div>`
+                    : ''
               }</article>`
-          )
+            );
+          })
           .join('') || empty('No items match this selection.')) +
         '</div>' +
         `<div class="actions">${page > 1 ? '<button id="prev" class="outline" data-msg>Previous page</button>' : ''}${page * 25 < data.total ? '<button id="more" class="outline" data-msg>Next page</button>' : ''}</div>`
@@ -105,6 +189,23 @@ export async function library(root, manage = false, initial = '') {
           el
         )
       );
+      el.querySelector('details.targets-panel')?.addEventListener('toggle', (e) => {
+        if (e.currentTarget.open) expandedTargets.add(id);
+        else expandedTargets.delete(id);
+      });
+      el.querySelectorAll('[data-target-action]').forEach((btn) =>
+        action(
+          `[data-target-id="${btn.dataset.targetId}"][data-target-action="${btn.dataset.targetAction}"]`,
+          async () => {
+            await api('admin/target', {
+              id: Number(btn.dataset.targetId),
+              action: btn.dataset.targetAction
+            });
+            await load();
+          },
+          el
+        )
+      );
     });
   }
   await load();
@@ -119,7 +220,7 @@ export async function admin(root) {
       '<a href="#manage" class="btn secondary" data-msg>Manage items &amp; jobs</a><a href="#feedback" class="btn secondary" data-msg>User feedback</a>'
     ) +
       `<div class="columns"><section class="panel"><h2 data-msg>Import learning items</h2>
-    <form id="import">${field('Collection', chooser)}${field('Input format', '<select name="format"><option value="knowledge" data-msg>Knowledge · one item per line</option><option value="passage" data-msg>Passage · preserve line breaks</option><option value="csv" data-msg>Mixed items · CSV file</option></select>')}
+    <form id="import">${field('Collection', chooser)}${field('Input format', '<select name="format"><option value="knowledge" data-msg>Knowledge · one item per line</option><option value="passage" data-msg>Passage · preserve line breaks</option><option value="classical" data-msg>Classical · YAML / JSON file</option><option value="csv" data-msg>Mixed items · CSV file</option></select>')}
     <div id="source-fields"></div><button class="accent" data-msg>Import items</button><p id="report" role="status"></p></form></section>
     <div class="stack"><section class="panel"><h2 data-msg>Collections</h2><form id="collection">${field('Edit collection', `<select name="id"><option value="" data-msg>Create new collection</option>${options(data.collections)}</select>`)}${field('Name', '<input name="name" maxlength="120" required>')}${field('Tags, comma separated', '<input name="tags">')}<button data-msg>Save collection</button></form></section>
     <section class="panel"><h2 data-msg>Create student</h2><form id="member">${field('Username', '<input name="username" autocomplete="off" required>')}${field('Display name', '<input name="nickname" required>')}${field('Initial password', '<input type="password" name="password" minlength="8" maxlength="128" autocomplete="new-password" required>')}<button data-msg>Create account</button></form></section></div></div>`
@@ -135,11 +236,24 @@ export async function admin(root) {
             '<span class="file-picker"><input type="file" name="file" accept=".csv,text/csv" required><span class="btn outline" data-msg>Choose file</span><small id="file-name" data-msg>No file selected</small></span>'
           ) +
             '<p class="muted" data-msg>Columns: type, text, title (optional), collection (optional ID). Quote multiline passages.</p>'
-        : (fmt === 'passage' ? field('Title (optional)', '<input name="title" maxlength="240">') : '') +
-            field(
-              fmt === 'passage' ? 'Original passage' : 'Knowledge points',
-              '<textarea name="text" rows="7" required></textarea>'
-            )
+        : fmt === 'classical'
+          ? field(
+              'YAML / JSON file',
+              '<span class="file-picker"><input type="file" name="file" accept=".yaml,.yml,.json,application/json,text/yaml" required><span class="btn outline" data-msg>Choose file</span><small id="file-name" data-msg>No file selected</small></span>'
+            ) +
+              '<p class="muted" data-msg>Upload a merged classical YAML/JSON item (or list of items) with translation and comprehension.</p>'
+          : (fmt === 'passage'
+              ? field('Title (optional)', '<input name="title" maxlength="240">') +
+                '<div class="field-row">' +
+                field('Author (optional)', '<input name="author" maxlength="120">') +
+                field('Period (optional)', '<input name="period" maxlength="120">') +
+                '</div>' +
+                field('Source (optional)', '<input name="source" maxlength="120">')
+              : '') +
+              field(
+                fmt === 'passage' ? 'Original passage' : 'Knowledge points',
+                '<textarea name="text" rows="7" required></textarea>'
+              )
     );
   }
   input.addEventListener('change', (event) => {
@@ -157,13 +271,22 @@ export async function admin(root) {
     async () => {
       const fmt = input.elements.format.value;
       let body;
-      if (fmt === 'csv') {
+      if (fmt === 'csv' || fmt === 'classical') {
         body = new FormData(input);
       } else {
         const raw = input.elements.text.value;
         const items =
           fmt === 'passage'
-            ? [{ type: fmt, title: input.elements.title.value, text: raw }]
+            ? (() => {
+                const entry = { type: fmt, title: input.elements.title.value, text: raw };
+                const attr = {};
+                for (const key of ['author', 'period', 'source']) {
+                  const val = input.elements[key]?.value.trim();
+                  if (val) attr[key] = val;
+                }
+                if (Object.keys(attr).length) entry.attribution = attr;
+                return [entry];
+              })()
             : raw
                 .split(/\r?\n/)
                 .filter((s) => s.trim())
@@ -173,7 +296,9 @@ export async function admin(root) {
       const result = await api('admin/import', body);
       setMessage(
         root.querySelector('#report'),
-        '{added} queued for generation · {skipped} duplicates skipped.',
+        fmt === 'classical'
+          ? '{added} added · {updated} updated · {skipped} skipped · targets +{targets_added} / ~{targets_updated} / -{targets_archived}.'
+          : '{added} queued for generation · {skipped} duplicates skipped.',
         result
       );
     },
@@ -215,15 +340,16 @@ function fbSnapshot(fb) {
   const s = fb.snapshot;
   const units =
     s.review?.units ?? s.round?.submissions?.find((x) => x.user_id === fb.user.id)?.units ?? [];
-  const answers = s.content?.answers
-    ? `<div class="answers"><h3 data-msg>Answers</h3><ol>${s.content.answers
-        .map((a, i) => `<li>${esc(a)} ${units[i] ? `<small>${msg(units[i])}</small>` : ''}</li>`)
-        .join('')}</ol></div>`
+  const targetMeta = s.target
+    ? `<div class="item-meta"><span class="tag">${dimensionLabel(s.target.dimension)}</span><span class="tag">${formatLabel(s.target.question_format || 'cloze')}</span><code>${esc(s.target.key || '')}</code></div>`
     : '';
+  const bodyHtml =
+    s.content && (s.content.answers || s.content.reference) ? back(s.content, units) : '';
   return (
     '<div class="snapshot-box">' +
-    (s.content?.prompt ? `<p class="source">${blank(s.content.prompt)}</p>` : '') +
-    answers +
+    targetMeta +
+    (s.content?.prompt ? `<p class="source">${promptHtml(s.content)}</p>` : '') +
+    bodyHtml +
     (s.item?.text ? `<h3 data-msg>Source text</h3><p class="source">${esc(s.item.text)}</p>` : '') +
     (fb.audio_available ? `<audio controls preload="none" src="${fb.audio_url}"></audio>` : '') +
     `<details><summary data-msg>Debug snapshot</summary><pre>${esc(JSON.stringify(s, null, 2))}</pre></details>` +
