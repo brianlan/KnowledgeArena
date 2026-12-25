@@ -5145,8 +5145,6 @@ comprehension:
         )
 
     def test_upload_errors_format_badges_source_limit_and_mobile_long_key(self):
-        import tempfile
-
         self.open_browser()
         page = self.page(self.live_server_url, 390)
         self.login(page, self.admin)
@@ -5168,7 +5166,26 @@ comprehension:
         self.expect(page.locator(".scope-item-list")).to_contain_text("所选知识集中有一项不可用。")
         page.unroute("**/api/scope/items*")
 
-        # JSON upload errors (missing source_id, non-object source, note type, gloss meaning) localize cleanly in both languages.
+        # JSON upload errors localize cleanly in both languages.
+        def classical_row(source_id, *, unit=None, comp=None, title="X", **top):
+            return {
+                "type": "classical",
+                "source_id": source_id,
+                **top,
+                "translation": {
+                    "source_id": source_id,
+                    "category": "古诗词",
+                    "title": title,
+                    "units": [{"id": 1, "original": "x", "translation": "y", **(unit or {})}],
+                },
+                "comprehension": {
+                    "source_id": source_id,
+                    "category": "古诗词",
+                    "title": title,
+                    **(comp or {"theme": {"core": "c"}}),
+                },
+            }
+
         page.evaluate("location.hash = 'admin'")
         page.locator('#import select[name="format"]').select_option("classical")
         for payload_obj, expected_zh, expected_en in (
@@ -5178,153 +5195,43 @@ comprehension:
                 "Enter a valid source_id (up to 120 characters).",
             ),
             (
-                {
-                    "type": "classical",
-                    "source_id": "bad_src_37",
-                    "source": "not-an-object",
-                    "translation": {
-                        "source_id": "bad_src_37",
-                        "category": "古诗词",
-                        "title": "X",
-                        "units": [{"id": 1, "original": "x", "translation": "y"}],
-                    },
-                    "comprehension": {
-                        "source_id": "bad_src_37",
-                        "category": "古诗词",
-                        "title": "X",
-                        "theme": {"core": "c"},
-                    },
-                },
+                classical_row("bad_src_37", source="not-an-object"),
                 "古诗文 source 必须是对象。",
                 "Classical source must be an object.",
             ),
             (
-                {
-                    "type": "classical",
-                    "source_id": "bad_note_37",
-                    "translation": {
-                        "source_id": "bad_note_37",
-                        "category": "古诗词",
-                        "title": "X",
-                        "units": [
-                            {
-                                "id": 1,
-                                "original": "x",
-                                "translation": "y",
-                                "notes": [{"explanation": "e"}],
-                            }
-                        ],
-                    },
-                    "comprehension": {
-                        "source_id": "bad_note_37",
-                        "category": "古诗词",
-                        "title": "X",
-                        "theme": {"core": "c"},
-                    },
-                },
+                classical_row("bad_note_37", unit={"notes": [{"explanation": "e"}]}),
                 "请输入有效的注释类型（最多 64 个字符）。",
                 "Enter a valid note type (up to 64 characters).",
             ),
             (
-                {
-                    "type": "classical",
-                    "source_id": "bad_gloss_37",
-                    "translation": {
-                        "source_id": "bad_gloss_37",
-                        "category": "古诗词",
-                        "title": "X",
-                        "units": [
-                            {
-                                "id": 1,
-                                "original": "x",
-                                "translation": "y",
-                                "glosses": [{"term": "今宵"}],
-                            }
-                        ],
-                    },
-                    "comprehension": {
-                        "source_id": "bad_gloss_37",
-                        "category": "古诗词",
-                        "title": "X",
-                        "theme": {"core": "c"},
-                    },
-                },
+                classical_row("bad_gloss_37", unit={"glosses": [{"term": "今宵"}]}),
                 "请输入有效的释义内容（最多 1000 个字符）。",
                 "Enter a valid gloss meaning (up to 1000 characters).",
             ),
             (
-                {
-                    "type": "classical",
-                    "source_id": "bad_notes_list_37",
-                    "translation": {
-                        "source_id": "bad_notes_list_37",
-                        "category": "古诗词",
-                        "title": "X",
-                        "units": [
-                            {
-                                "id": 1,
-                                "original": "x",
-                                "translation": "y",
-                                "notes": {"type": "典故", "explanation": "e"},
-                            }
-                        ],
-                    },
-                    "comprehension": {
-                        "source_id": "bad_notes_list_37",
-                        "category": "古诗词",
-                        "title": "X",
-                        "theme": {"core": "c"},
-                    },
-                },
+                classical_row("bad_notes_list_37", unit={"notes": {"type": "典故", "explanation": "e"}}),
                 "古诗文单元 1 notes 必须是列表。",
                 "Classical unit 1 notes must be a list.",
             ),
             (
-                {
-                    "type": "classical",
-                    "source_id": "bad_traits_list_37",
-                    "translation": {
-                        "source_id": "bad_traits_list_37",
-                        "category": "古诗词",
-                        "title": "X",
-                        "units": [{"id": 1, "original": "x", "translation": "y"}],
-                    },
-                    "comprehension": {
-                        "source_id": "bad_traits_list_37",
-                        "category": "古诗词",
-                        "title": "X",
-                        "characters": [{"name": "甲", "traits": "勇敢"}],
-                    },
-                },
+                classical_row("bad_traits_list_37", comp={"characters": [{"name": "甲", "traits": "勇敢"}]}),
                 "人物 traits 必须是列表。",
                 "Character traits must be a list.",
             ),
             (
-                {
-                    "type": "classical",
-                    "source_id": "bad_title_blank_37",
-                    "translation": {
-                        "source_id": "bad_title_blank_37",
-                        "category": "古诗词",
-                        "title": "乞巧___",
-                        "units": [{"id": 1, "original": "x", "translation": "y"}],
-                    },
-                    "comprehension": {
-                        "source_id": "bad_title_blank_37",
-                        "category": "古诗词",
-                        "title": "乞巧___",
-                        "theme": {"core": "c"},
-                    },
-                },
+                classical_row("bad_title_blank_37", title="乞巧___"),
                 "古诗文标题不能包含「___」填空占位符。",
                 "Classical title must not contain '___' blank placeholders.",
             ),
         ):
-            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
-                json.dump(payload_obj, tmp, ensure_ascii=False)
-                tmp_path = tmp.name
-            self.addCleanup(lambda p=tmp_path: os.path.exists(p) and os.unlink(p))
-            page.locator('#import input[type="file"]').set_input_files(tmp_path)
+            page.locator('#import input[type="file"]').set_input_files(
+                {
+                    "name": "bad.json",
+                    "mimeType": "application/json",
+                    "buffer": json.dumps(payload_obj, ensure_ascii=False).encode("utf-8"),
+                }
+            )
             self.expect(page.locator("#import button.accent")).to_be_enabled()
             page.locator("#import button.accent").click()
             self.expect(page.locator("#notice")).to_contain_text(expected_zh)
