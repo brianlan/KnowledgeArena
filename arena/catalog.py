@@ -254,6 +254,12 @@ def _is_single_classical_mapping(data) -> bool:
     )
 
 
+def _classical_render_changed(existing: Item, parsed: content.ParsedItem) -> bool:
+    return existing.title != parsed.title or (existing.payload or {}).get(
+        "genre", ""
+    ) != (parsed.payload or {}).get("genre", "")
+
+
 def upsert_classical_item(
     collection_id: int, parsed: content.ParsedItem, *, dry_run: bool = False
 ) -> tuple[str, selection.SyncSummary]:
@@ -275,16 +281,16 @@ def upsert_classical_item(
                     409,
                 )
             return "added", selection.preview_target_diff(None, plan.targets)
-        title_changed = existing.title != parsed.title
+        render_changed = _classical_render_changed(existing, parsed)
         item_changed = (
-            title_changed
+            render_changed
             or existing.text != parsed.text
             or selection.canonical_json(existing.payload)
             != selection.canonical_json(parsed.payload)
             or existing.archived
         )
         summary = selection.preview_target_diff(
-            existing, plan.targets, replace_cards=title_changed
+            existing, plan.targets, replace_cards=render_changed
         )
         status = (
             "updated"
@@ -318,9 +324,9 @@ def upsert_classical_item(
         summary = selection.sync_targets(item, plan.targets)
         return "added", summary
 
-    title_changed = existing.title != parsed.title
+    render_changed = _classical_render_changed(existing, parsed)
     item_changed = (
-        title_changed
+        render_changed
         or existing.text != parsed.text
         or selection.canonical_json(existing.payload)
         != selection.canonical_json(parsed.payload)
@@ -342,7 +348,7 @@ def upsert_classical_item(
                 409,
             )
     summary = selection.sync_targets(
-        existing, plan.targets, replace_cards=title_changed
+        existing, plan.targets, replace_cards=render_changed
     )
     if (
         item_changed
@@ -491,7 +497,7 @@ def _parse_uploaded_file(file, fallback_collection):
     if suffix in (".yaml", ".yml"):
         try:
             parsed = yaml.safe_load(raw_text)
-        except yaml.YAMLError:
+        except (yaml.YAMLError, RecursionError):
             raise Problem("Invalid YAML.")
         if isinstance(parsed, list):
             return {"collection": fallback_collection}, parsed
@@ -578,33 +584,54 @@ def update_item(request):
         raise Problem("Restore this item first.")
 
     if action == "archive":
+        update_fields = ["archived", "revision"]
+        if item.kind == "knowledge" and not item.archived:
+            active_ids = list(
+                item.targets.filter(archived=False).values_list("id", flat=True)
+            )
+            item.payload = {
+                **(item.payload or {}),
+                "_archived_active_targets": active_ids,
+            }
+            update_fields.append("payload")
         item.archived = True
         item.revision += 1
-        item.save(update_fields=["archived", "revision"])
+        item.save(update_fields=update_fields)
         item.targets.update(archived=True)
         return {"id": item.id}
 
     if action == "restore":
         item.archived = False
         item.revision += 1
-        item.save(update_fields=["archived", "revision"])
         if item.kind in ("passage", "classical"):
+            item.save(update_fields=["archived", "revision"])
             plan = content.plan_targets(item)
             selection.sync_targets(item, plan.targets)
             return {"id": item.id}
 
-        decomposed = list(
-            item.targets.filter(key__startswith="core:").order_by("order", "id")
-        )
-        restore_targets = (
-            decomposed
-            if decomposed
-            else list(item.targets.order_by("order", "id"))
-        )
-        if not restore_targets:
+        payload = dict(item.payload or {})
+        has_snapshot = "_archived_active_targets" in payload
+        saved_ids = payload.pop("_archived_active_targets", None)
+        update_fields = ["archived", "revision"]
+        if has_snapshot:
+            item.payload = payload
+            update_fields.append("payload")
+        item.save(update_fields=update_fields)
+
+        if not has_snapshot or not isinstance(saved_ids, list):
             Job.objects.create(
                 kind="decompose", item=item, target=None, revision=item.revision
             )
+            return {"id": item.id}
+
+        restore_targets = list(
+            item.targets.filter(pk__in=saved_ids).order_by("order", "id")
+        )
+        if not restore_targets:
+            if not item.targets.exists():
+                Job.objects.create(
+                    kind="decompose", item=item, target=None, revision=item.revision
+                )
             return {"id": item.id}
 
         Target.objects.filter(pk__in=[t.pk for t in restore_targets]).update(
@@ -652,7 +679,7 @@ def update_item(request):
                 raw_edit["type"] = "classical"
                 raw_edit["source_id"] = d.get("source_id") or item.source_id
                 parsed = content.parse_item(raw_edit)
-                title_changed = item.title != parsed.title
+                render_changed = _classical_render_changed(item, parsed)
                 item.collection_id = collection_id
                 item.title = parsed.title
                 item.text = parsed.text
@@ -663,7 +690,7 @@ def update_item(request):
                 except IntegrityError:
                     raise Problem("This collection already contains that text.", 409)
                 plan = content.plan_targets(item)
-                selection.sync_targets(item, plan.targets, replace_cards=title_changed)
+                selection.sync_targets(item, plan.targets, replace_cards=render_changed)
             else:
                 if "text" in d and isinstance(d["text"], str):
                     if d["text"].replace("\r\n", "\n").strip() != item.text.strip():
@@ -781,6 +808,15 @@ def update_target(request):
         target.archived = True
         target.revision += 1
         target.save(update_fields=["archived", "revision"])
+        if target.item.archived:
+            payload = dict(target.item.payload or {})
+            saved_ids = payload.get("_archived_active_targets")
+            if isinstance(saved_ids, list) and target.id in saved_ids:
+                payload["_archived_active_targets"] = [
+                    tid for tid in saved_ids if tid != target.id
+                ]
+                target.item.payload = payload
+                target.item.save(update_fields=["payload"])
     elif action == "restore":
         target.archived = False
         target.save(update_fields=["archived"])

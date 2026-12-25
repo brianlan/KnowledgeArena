@@ -29,7 +29,7 @@ from django.utils import timezone
 from fsrs import Card as Memory
 from fsrs import Rating, Scheduler
 
-from . import ai, catalog, common, jobs, selection
+from . import ai, catalog, common, content, jobs, selection
 from .duels import advance, grade_submission, maintain_rooms
 from .feedback import REASON_CATEGORY
 from .models import (
@@ -5864,6 +5864,34 @@ class SelectionImportWorkerCLITests(TestCase):
         self.assertTrue(t_removed.archived)
         self.assertEqual(Progress.objects.get(pk=p3.pk).memory, {"s": 3})
 
+        # Changing genre (古诗词 -> 文言文) with the same source_id refreshes unit_translation
+        # cards so the prompt switches from "诗句" to "文言" while preserving FSRS Progress.
+        t_ut = item.targets.get(key="unit_trans:u1")
+        ut_card_before = Card.objects.get(target=t_ut, active=True)
+        self.assertIn("诗句", ut_card_before.content["prompt"])
+        p_ut = Progress.objects.create(
+            user=self.a, target=t_ut, memory={"s": 4}, due=due
+        )
+        doc_v3 = {**doc_v2, "category": "文言文"}
+        dry_status, dry_summary = catalog.upsert_classical_item(
+            self.col1.pk, content.parse_item({**doc_v3, "type": "classical"}), dry_run=True
+        )
+        self.assertEqual(dry_status, "updated")
+        self.assertGreaterEqual(dry_summary.cards_written, 1)
+        r3 = self.staff.post(
+            f"/api/admin/import?collection={self.col1.pk}",
+            data=yaml.safe_dump(doc_v3, allow_unicode=True).encode("utf-8"),
+            content_type="application/yaml",
+        )
+        self.assertEqual(r3.status_code, 200)
+        self.assertEqual(r3.json()["updated"], 1)
+        ut_card_before.refresh_from_db()
+        self.assertFalse(ut_card_before.active)
+        ut_card_after = Card.objects.get(target=t_ut, active=True)
+        self.assertIn("文言", ut_card_after.content["prompt"])
+        self.assertNotIn("诗句", ut_card_after.content["prompt"])
+        self.assertEqual(Progress.objects.get(pk=p_ut.pk).memory, {"s": 4})
+
     @patch.dict("os.environ", {"ARENA_IMPORT_TOKEN": "yaml-token"})
     def test_yaml_json_csv_import_api_and_web_uploads(self):
         c = Client(enforce_csrf_checks=True)
@@ -5916,7 +5944,7 @@ class SelectionImportWorkerCLITests(TestCase):
         )
         self.assertEqual(Job.objects.filter(item=passage).count(), 0)
 
-        # Malformed YAML, non-mapping YAML, and oversized YAML return HTTP 400.
+        # Malformed YAML, deeply nested YAML, non-mapping YAML, and oversized YAML return HTTP 400.
         r_bad_yaml = c.post(
             "/api/v1/items/import",
             data=b"collection: [unclosed",
@@ -5925,6 +5953,26 @@ class SelectionImportWorkerCLITests(TestCase):
         )
         self.assertEqual(r_bad_yaml.status_code, 400)
         self.assertIn("Invalid YAML", r_bad_yaml.json()["error"])
+
+        deep_yaml = b"value: " + (b"[" * 500) + b"0" + (b"]" * 500)
+        r_deep = c.post(
+            "/api/v1/items/import",
+            data=deep_yaml,
+            content_type="application/yaml",
+            **auth,
+        )
+        self.assertEqual(r_deep.status_code, 400)
+        self.assertIn("Invalid YAML", r_deep.json()["error"])
+
+        r_deep_file = self.staff.post(
+            "/api/admin/import",
+            {
+                "collection": self.col1.pk,
+                "file": SimpleUploadedFile("deep.yaml", deep_yaml),
+            },
+        )
+        self.assertEqual(r_deep_file.status_code, 400)
+        self.assertIn("Invalid YAML", r_deep_file.json()["error"])
 
         r_list_yaml = c.post(
             "/api/v1/items/import",
@@ -6566,6 +6614,32 @@ class SelectionImportWorkerCLITests(TestCase):
             self.assertIn("items +1 ~0 =0", out_m.getvalue())
             self.assertTrue(Item.objects.filter(source_id="CLI_MERGED").exists())
 
+            # Duplicate text under different source_ids in a new collection must fail in BOTH dry-run and real import.
+            dup_dir = root / "dup_batch"
+            dup_dir.mkdir()
+            dup_a = _sample_classical_yaml(source_id="DUP_A", title="重复一")
+            dup_a["source"]["text"] = "同一段古文用于重复冲突检测。"
+            dup_b = _sample_classical_yaml(source_id="DUP_B", title="重复二")
+            dup_b["source"]["text"] = "同一段古文用于重复冲突检测。"
+            (dup_dir / "a.yaml").write_text(
+                yaml.safe_dump(dup_a, allow_unicode=True), encoding="utf-8"
+            )
+            (dup_dir / "b.yaml").write_text(
+                yaml.safe_dump(dup_b, allow_unicode=True), encoding="utf-8"
+            )
+            for extra_args in (["--dry-run"], []):
+                with self.assertRaises(CommandError) as dup_exc:
+                    call_command(
+                        "import_classical",
+                        str(dup_dir),
+                        "--collection",
+                        "重复检测集合",
+                        *extra_args,
+                    )
+                self.assertIn("DUP_A", str(dup_exc.exception))
+                self.assertIn("DUP_B", str(dup_exc.exception))
+            self.assertFalse(Collection.objects.filter(name="重复检测集合").exists())
+
         # refresh_cards --kind classical queues card jobs for all active targets of classical items.
         rc_out = io.StringIO()
         call_command(
@@ -6648,4 +6722,81 @@ class SelectionImportWorkerCLITests(TestCase):
         self.assertIn("queued 1 decompose job(s)", k_out.getvalue())
         self.assertTrue(
             Job.objects.filter(item=k_item, kind="decompose", state="queued").exists()
+        )
+
+    def test_knowledge_redecompose_archive_restore_does_not_revive_removed_targets(self):
+        k_item = Item.objects.create(
+            collection=self.col2,
+            kind="knowledge",
+            title="地球运动",
+            text="地球自转产生昼夜交替，地球公转产生四季变化。",
+        )
+        t_old = Target.objects.create(
+            item=k_item, key="core:old", dimension="core", order=0, archived=False
+        )
+        Card.objects.create(target=t_old, content=CONTENT, active=True)
+
+        # Redecompose replaces core:old with core:new and archives core:old.
+        r_re = post(self.staff, "admin/item", {"id": k_item.pk, "action": "redecompose"})
+        self.assertEqual(r_re.status_code, 200)
+        new_spec = [
+            {
+                "key": "new",
+                "core_focus": "地球公转的影响",
+                "concept_type": "single",
+                "source_quote": "地球公转产生四季变化",
+                "prompt": "地球公转产生___变化。",
+                "answers": ["四季"],
+                "explanation": "地球公转产生四季变化。",
+            }
+        ]
+        with patch(
+            "arena.ai.decompose_knowledge",
+            return_value=(new_spec, {"card_model": "test"}),
+        ):
+            self.assertTrue(jobs.work_one())
+        t_old.refresh_from_db()
+        t_new = k_item.targets.get(key="core:new")
+        self.assertTrue(t_old.archived)
+        self.assertFalse(t_new.archived)
+
+        # Archive (twice to ensure idempotency doesn't wipe snapshot) then restore:
+        # core:old stays archived and absent from ready_targets(); core:new is ready again.
+        self.assertEqual(
+            post(self.staff, "admin/item", {"id": k_item.pk, "action": "archive"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            post(self.staff, "admin/item", {"id": k_item.pk, "action": "archive"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            post(self.staff, "admin/item", {"id": k_item.pk, "action": "restore"}).status_code,
+            200,
+        )
+        t_old.refresh_from_db()
+        t_new.refresh_from_db()
+        self.assertTrue(t_old.archived)
+        self.assertFalse(t_new.archived)
+        k_item.refresh_from_db()
+        self.assertNotIn("_archived_active_targets", k_item.payload)
+        sc = selection.resolve_scope({"collections": [self.col2.pk]})
+        ready_ids = set(selection.ready_targets(sc).values_list("pk", flat=True))
+        self.assertIn(t_new.pk, ready_ids)
+        self.assertNotIn(t_old.pk, ready_ids)
+
+        # Archiving without a snapshot (e.g. external DB archive) queues decompose on restore
+        # rather than reviving historical core:old.
+        k_item.archived = True
+        k_item.save(update_fields=["archived"])
+        k_item.targets.update(archived=True)
+        jobs_before = Job.objects.filter(item=k_item, kind="decompose").count()
+        self.assertEqual(
+            post(self.staff, "admin/item", {"id": k_item.pk, "action": "restore"}).status_code,
+            200,
+        )
+        t_old.refresh_from_db()
+        self.assertTrue(t_old.archived)
+        self.assertEqual(
+            Job.objects.filter(item=k_item, kind="decompose").count(), jobs_before + 1
         )

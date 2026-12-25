@@ -31,7 +31,7 @@ def _iter_yaml_files(root: Path) -> list[Path]:
 def _load_yaml_mapping(path: Path) -> dict:
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeError, yaml.YAMLError, RecursionError) as exc:
         raise CommandError(f"Failed to read YAML {path}: {exc}")
     if not isinstance(raw, dict):
         raise CommandError(f"Expected a YAML mapping in {path}.")
@@ -211,6 +211,7 @@ class Command(BaseCommand):
 
         parsed_entries: list[tuple[str, content.ParsedItem]] = []
         seen_source_ids: set[str] = set()
+        seen_texts: dict[str, tuple[str, str]] = {}
         for label, doc in docs:
             try:
                 parsed = content.parse_item({**doc, "type": "classical"})
@@ -220,7 +221,14 @@ class Command(BaseCommand):
                 raise CommandError(
                     f"Duplicate source_id {parsed.source_id!r} in import batch ({label})."
                 )
+            if parsed.text in seen_texts:
+                prev_sid, prev_label = seen_texts[parsed.text]
+                raise CommandError(
+                    f"Duplicate classical source text in import batch: "
+                    f"{label} ({parsed.source_id}) matches {prev_label} ({prev_sid})."
+                )
             seen_source_ids.add(parsed.source_id)
+            seen_texts[parsed.text] = (parsed.source_id, label)
             parsed_entries.append((label, parsed))
 
         dry_run = bool(opts["dry_run"])

@@ -47,7 +47,7 @@ def endpoint(method="GET", *, admin=False, public=False):
                     try:
                         text = request.body.decode("utf-8")
                         data = yaml.safe_load(text)
-                    except (UnicodeError, yaml.YAMLError):
+                    except (UnicodeError, yaml.YAMLError, RecursionError):
                         raise Problem("Invalid YAML.")
                     if not isinstance(data, dict):
                         raise Problem("Expected a YAML mapping.")
