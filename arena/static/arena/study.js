@@ -32,17 +32,13 @@ export async function studySetup(root, preselect = {}) {
       `<div class="narrow panel"><h2 data-msg>Choose your practice set</h2><p class="muted" data-msg>Due reviews come first, filled randomly from new items and shuffled.</p><form id="setup">${scopePicker(lib.collections)}${lib.collections.length ? field('Questions', '<input type="number" min="1" max="100" name="count" value="20" required>') : ''}<div class="actions"><button class="accent" data-msg>Start studying</button>${current.prompt ? '<a class="btn secondary" href="#practice" data-msg>Resume session</a>' : ''}</div></form></div>`
   );
   const form = root.querySelector('#setup');
+  const startBtn = form.querySelector('button.accent');
   const picker = bindScopePicker(form);
-  if (preselect?.itemId) {
-    await picker.preselectItem(preselect.itemId);
-  } else if (preselect?.collectionId) {
-    const boxes = root.querySelectorAll('[name=collections]');
-    boxes.forEach((el) => (el.checked = el.value === String(preselect.collectionId)));
-    boxes[0]?.dispatchEvent(new Event('change', { bubbles: true }));
-  }
+  let preselecting = Boolean(preselect?.itemId);
   formAction(
     '#setup',
     async (e) => {
+      if (preselecting) return;
       const sc = await picker.payload();
       await api('study/start', {
         ...sc,
@@ -52,6 +48,19 @@ export async function studySetup(root, preselect = {}) {
     },
     root
   );
+  if (preselect?.itemId) {
+    if (startBtn) startBtn.disabled = true;
+    try {
+      await picker.preselectItem(preselect.itemId);
+    } finally {
+      preselecting = false;
+      if (startBtn && root.isConnected) startBtn.disabled = false;
+    }
+  } else if (preselect?.collectionId) {
+    const boxes = root.querySelectorAll('[name=collections]');
+    boxes.forEach((el) => (el.checked = el.value === String(preselect.collectionId)));
+    boxes[0]?.dispatchEvent(new Event('change', { bubbles: true }));
+  }
 }
 export async function practice(root, signal) {
   let card = await api('study/current'),

@@ -138,21 +138,19 @@ export async function arena(root, signal) {
     async () => {
       const mode = form.elements.mode.value;
       const invite = mode === 'invite';
-      const scopeData = invite ? await picker.payload() : { collections: selected(form) };
-      const body = invite
+      const fields = invite
         ? {
             mode,
             player: form.elements.player.value,
-            size: form.elements.size.value,
-            ...scopeData
+            size: form.elements.size.value
           }
         : {
             mode,
             minimum: form.elements.minimum.value,
-            maximum: form.elements.maximum.value,
-            ...scopeData
+            maximum: form.elements.maximum.value
           };
-      const result = await api('arena/enter', body);
+      const scopeData = invite ? await picker.payload() : { collections: selected(form) };
+      const result = await api('arena/enter', { ...fields, ...scopeData });
       if (result.room) go('room/' + result.room);
       else await refresh();
     },

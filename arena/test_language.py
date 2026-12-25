@@ -5037,29 +5037,112 @@ comprehension:
         self.assertEqual(start_bodies[-1]["items"], [self.item.pk])
         self.expect(page.locator(".meta")).to_have_text("第 1 张，共 1 张")
 
-        # (c) Delayed per-collection load cannot overwrite an explicit single-item pin.
-        held = []
+        # (c) Same-form race: holding initial item lookup gates Start (no native GET reload),
+        # and a delayed per-collection load on that SAME form cannot overwrite the pin.
+        held_init = []
+        held_col = []
 
-        def delay_col_items(route):
-            if "collection=" in route.request.url:
-                held.append((route, route.fetch()))
+        def hold_scopes(route):
+            url = route.request.url
+            if "collection=" in url:
+                held_col.append((route, route.fetch()))
+                return
+            held_init.append((route, route.fetch()))
+
+        page.route("**/api/scope/items*", hold_scopes)
+        page.evaluate(f"location.hash = 'study/item/{self.item.pk}'")
+        deadline = time.time() + 5
+        while not held_init and time.time() < deadline:
+            page.wait_for_timeout(50)
+        self.assertTrue(held_init)
+        start_btn = page.locator("#setup button.accent")
+        self.expect(start_btn).to_be_disabled()
+        page.locator("#setup [name=count]").fill("4")
+        page.evaluate("document.querySelector('#setup').requestSubmit()")
+        page.wait_for_timeout(200)
+        self.expect(page).to_have_url(re.compile(rf"#study/item/{self.item.pk}$"))
+
+        page.locator("details.scope-items > summary").click()
+        deadline = time.time() + 5
+        while not held_col and time.time() < deadline:
+            page.wait_for_timeout(50)
+        self.assertTrue(held_col)
+
+        # Release initial item lookup first -> pins self.item.pk and unchecks extra_pk.
+        held_init[0][0].fulfill(response=held_init[0][1])
+        self.expect(start_btn).to_be_enabled()
+        self.expect(page.locator(f'input[name="items"][value="{self.item.pk}"]')).to_be_checked()
+        self.expect(page.locator(f'input[name="items"][value="{extra_pk}"]')).not_to_be_checked()
+
+        # Now release the delayed per-collection response -> must be dropped.
+        held_col[0][0].fulfill(response=held_col[0][1])
+        page.wait_for_timeout(200)
+        self.expect(page.locator(f'input[name="items"][value="{extra_pk}"]')).not_to_be_checked()
+        start_btn.click()
+        self.expect(page).to_have_url(re.compile(r"#practice$"))
+        self.assertEqual(start_bodies[-1]["items"], [self.item.pk])
+
+    def test_invite_mode_switch_during_pending_scope_fetch(self):
+        extra = Item.objects.create(
+            collection=self.collection, kind="knowledge", title="Extra", text="Extra text"
+        )
+        Card.objects.create(target=ensure_default_target(extra), content=self.content)
+        other_col = Collection.objects.create(name="Other")
+        other_item = Item.objects.create(
+            collection=other_col, kind="knowledge", title="Other item", text="Other text"
+        )
+        Card.objects.create(target=ensure_default_target(other_item), content=self.content)
+
+        self.open_browser()
+        page = self.page(self.live_server_url, 1280)
+        self.login(page, self.admin)
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        enter_bodies = []
+
+        def capture_enter(route):
+            enter_bodies.append(json.loads(route.request.post_data or "{}"))
+            route.continue_()
+
+        held_other = []
+
+        def hold_other(route):
+            if f"collection={other_col.pk}" in route.request.url:
+                held_other.append((route, route.fetch()))
                 return
             route.continue_()
 
-        page.route("**/api/scope/items*", delay_col_items)
+        page.route("**/api/arena/enter", capture_enter)
+        page.route("**/api/scope/items*", hold_other)
+        self.addCleanup(lambda: page.unroute("**/api/arena/enter"))
         self.addCleanup(lambda: page.unroute("**/api/scope/items*"))
-        page.evaluate("location.hash = 'study'")
-        page.locator("details.scope-items > summary").click()
+
+        page.evaluate("location.hash = 'arena'")
+        page.locator('select[name="mode"]').select_option("invite")
+        page.locator(f'details.scope-items[data-collection="{self.collection.pk}"] > summary').click()
+        self.expect(page.locator(f'input[name="items"][value="{extra.pk}"]')).to_be_checked()
+        page.locator(f'input[name="items"][value="{extra.pk}"]').uncheck()
+        page.locator('select[name="player"]').select_option(str(self.student.pk))
+        page.locator('input[name="size"]').fill("1")
+        page.locator("#join-button").click()
+
         deadline = time.time() + 5
-        while not held and time.time() < deadline:
+        while not held_other and time.time() < deadline:
             page.wait_for_timeout(50)
-        self.assertTrue(held)
-        page.evaluate(f"location.hash = 'study/item/{self.item.pk}'")
-        self.expect(page.locator(f'input[name="items"][value="{self.item.pk}"]')).to_be_checked()
-        self.expect(page.locator(f'input[name="items"][value="{extra_pk}"]')).not_to_be_checked()
-        held[0][0].fulfill(response=held[0][1])
-        page.wait_for_timeout(200)
-        self.expect(page.locator(f'input[name="items"][value="{extra_pk}"]')).not_to_be_checked()
+        self.assertTrue(held_other)
+        # Switch to matchmaking while collapsed collection fetch is pending.
+        page.locator('select[name="mode"]').select_option("match")
+        held_other[0][0].fulfill(response=held_other[0][1])
+
+        self.expect(page).to_have_url(re.compile(r"#room/\d+$"))
+        self.assertEqual(page_errors, [])
+        self.assertEqual(len(enter_bodies), 1)
+        self.assertEqual(enter_bodies[0]["mode"], "invite")
+        self.assertEqual(enter_bodies[0]["player"], str(self.student.pk))
+        self.assertEqual(enter_bodies[0]["size"], "1")
+        self.assertEqual(
+            sorted(enter_bodies[0]["items"]), sorted([self.item.pk, other_item.pk])
+        )
 
     def test_upload_errors_format_badges_source_limit_and_mobile_long_key(self):
         import tempfile
@@ -5085,13 +5168,14 @@ comprehension:
         self.expect(page.locator(".scope-item-list")).to_contain_text("所选知识集中有一项不可用。")
         page.unroute("**/api/scope/items*")
 
-        # JSON upload errors (missing source_id & non-object source) localize cleanly.
+        # JSON upload errors (missing source_id, non-object source, note type, gloss meaning) localize cleanly in both languages.
         page.evaluate("location.hash = 'admin'")
         page.locator('#import select[name="format"]').select_option("classical")
-        for payload_obj, expected_zh in (
+        for payload_obj, expected_zh, expected_en in (
             (
                 {"type": "classical", "translation": {}, "comprehension": {}},
                 "请输入有效的篇目 ID（最多 120 个字符）。",
+                "Enter a valid source_id (up to 120 characters).",
             ),
             (
                 {
@@ -5112,6 +5196,61 @@ comprehension:
                     },
                 },
                 "古诗文 source 必须是对象。",
+                "Classical source must be an object.",
+            ),
+            (
+                {
+                    "type": "classical",
+                    "source_id": "bad_note_37",
+                    "translation": {
+                        "source_id": "bad_note_37",
+                        "category": "古诗词",
+                        "title": "X",
+                        "units": [
+                            {
+                                "id": 1,
+                                "original": "x",
+                                "translation": "y",
+                                "notes": [{"explanation": "e"}],
+                            }
+                        ],
+                    },
+                    "comprehension": {
+                        "source_id": "bad_note_37",
+                        "category": "古诗词",
+                        "title": "X",
+                        "theme": {"core": "c"},
+                    },
+                },
+                "请输入有效的注释类型（最多 64 个字符）。",
+                "Enter a valid note type (up to 64 characters).",
+            ),
+            (
+                {
+                    "type": "classical",
+                    "source_id": "bad_gloss_37",
+                    "translation": {
+                        "source_id": "bad_gloss_37",
+                        "category": "古诗词",
+                        "title": "X",
+                        "units": [
+                            {
+                                "id": 1,
+                                "original": "x",
+                                "translation": "y",
+                                "glosses": [{"term": "今宵"}],
+                            }
+                        ],
+                    },
+                    "comprehension": {
+                        "source_id": "bad_gloss_37",
+                        "category": "古诗词",
+                        "title": "X",
+                        "theme": {"core": "c"},
+                    },
+                },
+                "请输入有效的释义内容（最多 1000 个字符）。",
+                "Enter a valid gloss meaning (up to 1000 characters).",
             ),
         ):
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
@@ -5122,6 +5261,9 @@ comprehension:
             self.expect(page.locator("#import button.accent")).to_be_enabled()
             page.locator("#import button.accent").click()
             self.expect(page.locator("#notice")).to_contain_text(expected_zh)
+            self.switch(page, "en")
+            self.expect(page.locator("#notice")).to_contain_text(expected_en)
+            self.switch(page, "zh-CN")
 
         # Passage Source maxlength=120 matches backend on both import and edit.
         page.locator('#import select[name="format"]').select_option("passage")

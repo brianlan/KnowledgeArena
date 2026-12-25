@@ -1147,11 +1147,6 @@ button.full {
   background: #fafbf8;
   min-width: 0;
 }
-.target-row code {
-  font: 0.78rem var(--mono);
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
 .target-row .actions {
   margin-top: 0.6rem;
 }
@@ -1164,8 +1159,7 @@ button.full {
   min-width: 0;
   max-width: 100%;
 }
-.item-meta code,
-.snapshot-box code {
+.item-meta code {
   font: 0.78rem var(--mono);
   color: var(--muted);
   overflow-wrap: anywhere;

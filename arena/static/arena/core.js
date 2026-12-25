@@ -84,7 +84,6 @@ export function bindScopePicker(form) {
   const loadSeq = new Map();
   let pinnedItemId = null;
   let failedPreselect = false;
-  let preselectSeq = 0;
 
   const syncToggleLabel = () => {
     const fieldset = form.querySelector('fieldset.scope');
@@ -133,7 +132,6 @@ export function bindScopePicker(form) {
   }
   return {
     async preselectItem(itemId) {
-      const token = ++preselectSeq;
       for (const details of detailsList) {
         const colId = details.dataset.collection;
         loadSeq.set(colId, (loadSeq.get(colId) || 0) + 1);
@@ -142,7 +140,6 @@ export function bindScopePicker(form) {
       try {
         data = await api('scope/items');
       } catch (err) {
-        if (preselectSeq !== token) return false;
         pinnedItemId = null;
         failedPreselect = true;
         form.querySelectorAll('input[name="collections"]').forEach((box) => {
@@ -152,7 +149,6 @@ export function bindScopePicker(form) {
         notify(err.message);
         return false;
       }
-      if (preselectSeq !== token) return false;
       const target = (data.items || []).find((x) => x.id === itemId);
       if (!target) {
         pinnedItemId = null;
