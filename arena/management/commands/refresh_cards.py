@@ -1,6 +1,8 @@
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
+from arena import content, selection
+from arena.common import Problem
 from arena.models import Collection, Item, Job, ensure_default_target
 
 
@@ -39,12 +41,12 @@ def _resolve_items(item_ids):
 
 
 class Command(BaseCommand):
-    help = "Safely enqueue card regeneration jobs for active learning items."
+    help = "Safely enqueue card regeneration jobs or redecompose active learning items."
 
     def add_arguments(self, parser):
         parser.add_argument(
             "--kind",
-            choices=["knowledge", "passage", "all"],
+            choices=["knowledge", "passage", "classical", "all"],
             default="knowledge",
             help="Item type to refresh (default: knowledge).",
         )
@@ -65,6 +67,11 @@ class Command(BaseCommand):
             "--all",
             action="store_true",
             help="Target all non-archived items matching --kind.",
+        )
+        parser.add_argument(
+            "--redecompose",
+            action="store_true",
+            help="Re-decompose matching items into targets (sync for passage/classical, queued decompose jobs for knowledge).",
         )
         parser.add_argument(
             "--dry-run",
@@ -101,8 +108,47 @@ class Command(BaseCommand):
                 self.stdout.write(
                     f"#{item.id} [{item.kind}] {item.collection.name}: {label}"
                 )
+            if opts["redecompose"]:
+                self.stdout.write(
+                    f"Dry run: {len(items)} item(s) would be redecomposed."
+                )
+            else:
+                self.stdout.write(
+                    f"Dry run: {len(items)} item(s) would be queued for refresh."
+                )
+            return
+
+        if opts["redecompose"]:
+            with transaction.atomic():
+                items = list(qs)
+                synced_items = 0
+                decompose_jobs = 0
+                t_added = t_updated = t_archived = 0
+                for item in items:
+                    item.revision += 1
+                    item.save(update_fields=["revision"])
+                    if item.kind == "knowledge":
+                        Job.objects.create(
+                            kind="decompose",
+                            item=item,
+                            target=None,
+                            revision=item.revision,
+                        )
+                        decompose_jobs += 1
+                    else:
+                        try:
+                            plan = content.plan_targets(item)
+                        except Problem as exc:
+                            raise CommandError(f"Item #{item.id}: {exc}")
+                        summary = selection.sync_targets(item, plan.targets)
+                        synced_items += 1
+                        t_added += summary.added
+                        t_updated += summary.updated
+                        t_archived += summary.archived
             self.stdout.write(
-                f"Dry run: {len(items)} item(s) would be queued for refresh."
+                f"Redecomposed {synced_items} item(s) synchronously "
+                f"(targets +{t_added} ~{t_updated} -{t_archived}); "
+                f"queued {decompose_jobs} decompose job(s)."
             )
             return
 
@@ -116,15 +162,26 @@ class Command(BaseCommand):
                     item.targets.filter(archived=False).order_by("order", "id")
                 )
                 if not targets:
-                    targets = [ensure_default_target(item)]
+                    if item.kind == "knowledge":
+                        targets = [ensure_default_target(item)]
+                    else:
+                        try:
+                            plan = content.plan_targets(item)
+                        except Problem as exc:
+                            raise CommandError(f"Item #{item.id}: {exc}")
+                        summary = selection.sync_targets(
+                            item, plan.targets, replace_cards=True
+                        )
+                        jobs_queued += summary.jobs_queued
+                        continue
                 for target in targets:
-                    target.revision = item.revision
+                    target.revision += 1
                     target.save(update_fields=["revision"])
                     Job.objects.create(
                         kind="card",
                         item=item,
                         target=target,
-                        revision=item.revision,
+                        revision=target.revision,
                     )
                     jobs_queued += 1
 

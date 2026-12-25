@@ -1,10 +1,16 @@
 import json
 from functools import wraps
 
+import yaml
 from django.http import JsonResponse
 from django.views.decorators.cache import never_cache
 
 from . import ai
+
+YAML_CONTENT_TYPES = frozenset(
+    {"application/yaml", "application/x-yaml", "text/yaml"}
+)
+MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024
 
 
 class Problem(Exception):
@@ -26,12 +32,25 @@ def endpoint(method="GET", *, admin=False, public=False):
                 if admin and not request.user.is_staff:
                     raise Problem("Administrator access required.", 403)
                 if request.content_type == "application/json":
+                    if len(request.body) > MAX_REQUEST_BODY_BYTES:
+                        raise Problem("Request body must be under 4 MB.")
                     try:
                         data = json.loads(request.body)
                     except (ValueError, UnicodeError):
                         raise Problem("Invalid JSON.")
                     if not isinstance(data, dict):
                         raise Problem("Expected a JSON object.")
+                    request.payload = data
+                elif request.content_type in YAML_CONTENT_TYPES:
+                    if len(request.body) > MAX_REQUEST_BODY_BYTES:
+                        raise Problem("Request body must be under 4 MB.")
+                    try:
+                        text = request.body.decode("utf-8")
+                        data = yaml.safe_load(text)
+                    except (UnicodeError, yaml.YAMLError):
+                        raise Problem("Invalid YAML.")
+                    if not isinstance(data, dict):
+                        raise Problem("Expected a YAML mapping.")
                     request.payload = data
                 else:
                     request.payload = request.POST

@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import random
 import sqlite3
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+import yaml
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
@@ -27,7 +29,7 @@ from django.utils import timezone
 from fsrs import Card as Memory
 from fsrs import Rating, Scheduler
 
-from . import ai, jobs
+from . import ai, catalog, common, jobs, selection
 from .duels import advance, grade_submission, maintain_rooms
 from .feedback import REASON_CATEGORY
 from .models import (
@@ -92,10 +94,26 @@ class ArenaTests(TestCase):
         }
         self.assertEqual(post(self.ca, "admin/import", rows).status_code, 403)
         self.assertEqual(
-            post(self.staff, "admin/import", rows).json(), {"added": 1, "skipped": 0}
+            post(self.staff, "admin/import", rows).json(),
+            {
+                "added": 1,
+                "updated": 0,
+                "skipped": 0,
+                "targets_added": 2,
+                "targets_updated": 0,
+                "targets_archived": 0,
+            },
         )
         self.assertEqual(
-            post(self.staff, "admin/import", rows).json(), {"added": 0, "skipped": 1}
+            post(self.staff, "admin/import", rows).json(),
+            {
+                "added": 0,
+                "updated": 0,
+                "skipped": 1,
+                "targets_added": 0,
+                "targets_updated": 0,
+                "targets_archived": 0,
+            },
         )
         rows["items"] = [
             {"type": "knowledge", "text": "new"},
@@ -112,10 +130,15 @@ class ArenaTests(TestCase):
             },
         )
         self.assertEqual(r.json()["added"], 1)
+        self.assertEqual(r.json()["targets_added"], 2)
         self.assertTrue(
             Item.objects.filter(text="Line 1\nLine 2", title="Test").exists()
         )
-        self.assertEqual(Job.objects.count(), 2)
+        # Passages are planned and rendered synchronously with 0 LLM jobs.
+        self.assertEqual(Job.objects.count(), 0)
+        self.assertEqual(
+            Card.objects.filter(target__item__kind="passage", active=True).count(), 4
+        )
         self.assertNotIn(
             "card", self.ca.get("/api/library?manage=1").json()["items"][0]
         )
@@ -147,7 +170,20 @@ class ArenaTests(TestCase):
             content_type="application/json",
             HTTP_AUTHORIZATION="Bearer test-secret",
         )
-        self.assertEqual(r.json(), {"added": 1, "skipped": 0})
+        self.assertEqual(
+            r.json(),
+            {
+                "added": 1,
+                "updated": 0,
+                "skipped": 0,
+                "targets_added": 0,
+                "targets_updated": 0,
+                "targets_archived": 0,
+            },
+        )
+        self.assertTrue(
+            Job.objects.filter(kind="decompose", item__text="new item").exists()
+        )
 
     def test_generation_preserves_old_card_on_failure_and_superseded_job(self):
         self.assertEqual(
@@ -156,13 +192,23 @@ class ArenaTests(TestCase):
             ).status_code,
             200,
         )
-        with patch("arena.ai.generate", side_effect=ai.ModelError("Unavailable")):
+        with patch(
+            "arena.ai.render_target_card", side_effect=ai.ModelError("Unavailable")
+        ):
             jobs.work_one()
         self.card.refresh_from_db()
         self.assertTrue(self.card.active)
         post(self.staff, "admin/item", {"action": "refresh", "id": self.item.id})
         Job.objects.update(available=timezone.now())
-        with patch("arena.ai.generate", return_value=CONTENT):
+        refreshed = {
+            "format": "cloze",
+            "prompt": "Combining ___ and ___ produces water.",
+            "answers": ["hydrogen", "oxygen"],
+            "explanation": "Both elements form water.",
+        }
+        with patch(
+            "arena.ai.render_target_card", return_value=(refreshed, {"card_model": "t"})
+        ):
             jobs.work_one()
             jobs.work_one()
         self.assertEqual(Job.objects.filter(state="obsolete").count(), 1)
@@ -240,11 +286,15 @@ class ArenaTests(TestCase):
         self.assertEqual(geo_item.revision, 3)
 
         new_content = {
+            "format": "cloze",
             "prompt": "澳大利亚的首都是___。",
             "answers": ["堪培拉"],
             "explanation": "堪培拉是澳大利亚的首都。",
         }
-        with patch("arena.ai.generate", return_value=new_content):
+        with patch(
+            "arena.ai.render_target_card",
+            return_value=(new_content, {"card_model": "test"}),
+        ):
             while jobs.work_one():
                 pass
 
@@ -506,12 +556,20 @@ class ArenaTests(TestCase):
 
     def test_duel_generation_ignores_active_study_card_previous_prompt(self):
         Job.objects.create(item=self.item, revision=self.item.revision)
-        with patch("arena.ai.generate", return_value=CONTENT) as gen_study:
+        refreshed = {
+            "format": "cloze",
+            "prompt": "Water is made of ___ and ___.",
+            "answers": ["hydrogen", "oxygen"],
+            "explanation": "Both elements form water.",
+        }
+        with patch(
+            "arena.ai.render_target_card",
+            return_value=(refreshed, {"card_model": "test"}),
+        ) as gen_study:
             self.assertTrue(jobs.work_one())
         self.assertEqual(
-            gen_study.call_args.kwargs, {"duel": False}
+            gen_study.call_args.kwargs, {"previous": self.card.content["prompt"]}
         )
-        self.assertEqual(gen_study.call_args.args[1], self.card.content["prompt"])
 
         duel = Duel.objects.create(a=self.a, b=self.b, scope=[self.collection.pk], size=1, mode="invite", state="generating")
         turn = Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item))
@@ -2902,17 +2960,23 @@ class FeedbackTests(TestCase):
         def fake_request(role, messages):
             payload = json.loads(messages[1]["content"])
             payloads.append(payload)
-            if payload["source"]["type"] == "passage":
+            if "source" in payload:
                 return {
-                    "prompt": "ignored",
+                    "concept_type": "single",
+                    "core_focus": "water formation",
+                    "ignored_examples": ["sea examples"],
+                    "prompt": "Water forms from ___ and ___.",
+                    "answers": ["hydrogen", "oxygen"],
+                    "explanation": "Elements form water.",
+                }
+            if payload["item"]["type"] == "passage":
+                return {
+                    "prompt": "___\nLine two",
                     "answers": ["Line one"],
                     "explanation": "x",
                 }
             return {
-                "concept_type": "single",
-                "core_focus": "water formation",
-                "ignored_examples": ["sea examples"],
-                "prompt": "Water forms from ___ and ___.",
+                "prompt": "Combining ___ and ___ produces water.",
                 "answers": ["hydrogen", "oxygen"],
                 "explanation": "Elements form water.",
             }
@@ -2937,7 +3001,7 @@ class FeedbackTests(TestCase):
 
         knowledge = Card.objects.get(target__item=self.item, active=True)
         self.assertEqual(
-            set(knowledge.content), {"prompt", "answers", "explanation"}
+            set(knowledge.content), {"format", "prompt", "answers", "explanation"}
         )
         self.assertEqual(
             knowledge.meta,
@@ -2945,22 +3009,22 @@ class FeedbackTests(TestCase):
                 "card_model": "test-card-model",
                 "reasoning_effort": "high",
                 "previous_prompt": CONTENT["prompt"],
-                "duel": False,
-                "concept_type": "single",
-                "core_focus": "water formation",
-                "ignored_examples": ["sea examples"],
+                "dimension": "core",
                 "selection_offset": payloads[2]["selection_offset"],
             },
         )
         legacy = Card.objects.filter(target__item=passage, active=True).first()
-        self.assertEqual(set(legacy.content), {"prompt", "answers", "explanation"})
+        self.assertEqual(
+            set(legacy.content), {"format", "prompt", "answers", "explanation"}
+        )
         self.assertEqual(
             legacy.meta,
             {
                 "card_model": "test-card-model",
                 "reasoning_effort": "high",
                 "previous_prompt": None,
-                "duel": False,
+                "dimension": "recitation",
+                "selection_offset": payloads[1]["selection_offset"],
             },
         )
         turn.refresh_from_db()
@@ -5111,11 +5175,22 @@ class TargetSchemaTests(TestCase):
             },
         )
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json(), {"added": 2, "skipped": 1})
+        self.assertEqual(
+            r.json(),
+            {
+                "added": 2,
+                "updated": 0,
+                "skipped": 1,
+                "targets_added": 1,
+                "targets_updated": 0,
+                "targets_archived": 0,
+            },
+        )
         item = Item.objects.get(
             collection=self.collection, kind="knowledge", text="Shared line"
         )
-        target = item.targets.get()
+        self.assertTrue(Job.objects.filter(kind="decompose", item=item).exists())
+        target = ensure_default_target(item)
         self.assertEqual((target.key, target.dimension), ("legacy:default", "core"))
         # ensure_default_target resolves legacy:default by name even if another target has order=0.
         Target.objects.create(item=item, key="alt:first", order=0)
@@ -5136,7 +5211,8 @@ class TargetSchemaTests(TestCase):
         self.assertTrue(archived_row["archived"])
         self.assertFalse(archived_row["ready"])
         self.assertEqual(archived_row["card"], CONTENT)
-        # Learners do not see archived items and readiness count excludes them.
+        # Learners do not see archived items and readiness count excludes them
+        # (only the synchronously created passage target is ready).
         learner_items = learner_client.get(
             f"/api/library?collection={self.collection.pk}"
         ).json()["items"]
@@ -5144,7 +5220,7 @@ class TargetSchemaTests(TestCase):
         home_cols = {
             c["id"]: c for c in learner_client.get("/api/home").json()["collections"]
         }
-        self.assertEqual(home_cols[self.collection.pk]["ready"], 0)
+        self.assertEqual(home_cols[self.collection.pk]["ready"], 1)
 
         self.assertEqual(
             post(staff_client, "admin/item", {"id": item.pk, "action": "restore"}).status_code,
@@ -5520,3 +5596,1056 @@ class TargetMigrationTests(unittest.TestCase):
                 connections[alias].close()
                 del connections[alias]
                 connections.databases.pop(alias, None)
+
+
+def _sample_classical_yaml(
+    source_id="POEM_001",
+    title="乞巧",
+    *,
+    gloss_meaning="碧蓝的天空。",
+    extra_gloss=False,
+    include_misconception=True,
+):
+    glosses = [
+        {"term": "今宵", "category": "固定词组", "meaning": "今晚、今天夜里。"},
+        {
+            "term": "碧霄",
+            "category": "固定词组",
+            "pinyin": "bì xiāo",
+            "meaning": gloss_meaning,
+            "note": "注意“宵”和“霄”的区别。",
+        },
+    ]
+    if extra_gloss:
+        glosses.append(
+            {"term": "河桥", "category": "固定词组", "meaning": "天河上的鹊桥。"}
+        )
+    comp = {
+        "key_details": [
+            {
+                "focus": "前两句写了什么画面？",
+                "insight": "写七夕夜晚人们仰望星空并联想牛郎织女鹊桥相会。",
+                "evidence_unit_ids": [1],
+            }
+        ],
+        "theme": {
+            "core_message": "表达古人对美好生活与智慧巧手的向往。",
+            "evidence_unit_ids": [1, 2],
+        },
+    }
+    if include_misconception:
+        comp["misconceptions"] = [
+            {
+                "myth": "认为这首诗主要是在抒发牛郎织女被迫分离的悲伤。",
+                "correction": "全诗基调喜悦热闹、充满期盼，并非渲染离愁别绪。",
+                "evidence_unit_ids": [2],
+            }
+        ]
+    return {
+        "schema_version": 1,
+        "id": source_id,
+        "category": "古诗词",
+        "title": title,
+        "attribution": {"author": "林杰", "period": "唐"},
+        "source": {
+            "text": "七夕今宵看碧霄，\n牵牛织女渡河桥。\n家家乞巧望秋月，\n穿尽红丝几万条。"
+        },
+        "translation": {
+            "context_note": "农历七月初七是七夕节。",
+            "full_translation": "七夕夜仰望碧蓝天空，家家对月穿针乞巧。",
+            "units": [
+                {
+                    "id": 1,
+                    "original": "七夕今宵看碧霄，\n牵牛织女渡河桥。",
+                    "translation": "七夕的夜晚仰望碧蓝天空，仿佛看见牛郎织女渡过鹊桥。",
+                    "notes": [
+                        {
+                            "type": "用典",
+                            "explanation": "化用牛郎织女七夕鹊桥相会的传说。",
+                        }
+                    ],
+                    "glosses": glosses,
+                },
+                {
+                    "id": 2,
+                    "original": "家家乞巧望秋月，\n穿尽红丝几万条。",
+                    "translation": "家家户户望着秋月乞巧，穿过的红丝线多达几万条。",
+                    "glosses": [
+                        {"term": "乞巧", "category": "固定词组", "meaning": "向织女乞求灵巧。"}
+                    ],
+                },
+            ],
+        },
+        "comprehension": comp,
+    }
+
+
+class SelectionImportWorkerCLITests(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user("Admin35", first_name="Admin", is_staff=True)
+        self.a = User.objects.create_user("Alice35", first_name="Alice")
+        self.b = User.objects.create_user("Bea35", first_name="Bea")
+        self.c = User.objects.create_user("Cara35", first_name="Cara")
+        self.d = User.objects.create_user("Dan35", first_name="Dan")
+        self.staff = Client()
+        self.staff.force_login(self.admin)
+        self.learner = Client()
+        self.learner.force_login(self.a)
+        self.col1 = Collection.objects.create(name="五年级古文", tags=["语文"])
+        self.col2 = Collection.objects.create(name="自然科学", tags=["科学"])
+
+    def _make_ready_targets(self, col, item_specs):
+        """Create items with ready targets (active cards) for scheduler tests."""
+        created_items = []
+        for idx, (title, n_targets) in enumerate(item_specs, 1):
+            item = Item.objects.create(
+                collection=col,
+                kind="classical",
+                source_id=f"SYN_{col.pk}_{idx}",
+                title=title,
+                text=f"{title} 原文 {idx}",
+            )
+            targets = []
+            for k in range(n_targets):
+                t = Target.objects.create(
+                    item=item,
+                    key=f"gloss:u1:t{k}",
+                    dimension="gloss",
+                    question_format="cloze",
+                    order=k,
+                )
+                Card.objects.create(
+                    target=t,
+                    content={
+                        "format": "cloze",
+                        "prompt": f"《{title}》词{k}的意思是___。",
+                        "answers": [f"释义{k}"],
+                        "explanation": "解析。",
+                    },
+                    active=True,
+                )
+                targets.append(t)
+            created_items.append((item, targets))
+        return created_items
+
+    def test_resolve_scope_validation_and_ready_targets(self):
+        items_c1 = self._make_ready_targets(self.col1, [("甲", 2), ("乙", 2)])
+        items_c2 = self._make_ready_targets(self.col2, [("丙", 2)])
+        archived_item = Item.objects.create(
+            collection=self.col1, kind="knowledge", text="已归档", archived=True
+        )
+        # Add an unready target (no active card) and an archived target under active item.
+        Target.objects.create(item=items_c1[0][0], key="unready:0", order=99)
+        t_arch = Target.objects.create(
+            item=items_c1[0][0], key="arch:0", archived=True, order=100
+        )
+        Card.objects.create(target=t_arch, content=CONTENT, active=True)
+
+        sc_all = selection.resolve_scope({"collections": [self.col1.pk, self.col1.pk]})
+        self.assertEqual(sc_all.collections, [self.col1.pk])
+        self.assertEqual(sc_all.items, [])
+        self.assertEqual(selection.ready_targets(sc_all).count(), 4)
+
+        sc_item = selection.resolve_scope(
+            {"collections": [self.col1.pk], "items": [items_c1[0][0].pk]}
+        )
+        self.assertEqual(sc_item.items, [items_c1[0][0].pk])
+        self.assertEqual(selection.ready_targets(sc_item).count(), 2)
+
+        for bad in (
+            {},
+            {"collections": []},
+            {"collections": [999999]},
+            {"collections": [self.col1.pk], "items": "not-a-list"},
+            {"collections": [self.col1.pk], "items": [archived_item.pk]},
+            {"collections": [self.col1.pk], "items": [items_c2[0][0].pk]},
+            {"collections": [self.col1.pk], "items": [999999]},
+        ):
+            with self.assertRaises(common.Problem):
+                selection.resolve_scope(bad)
+
+    def test_sync_targets_fsrs_preservation_and_idempotent_classical_upsert(self):
+        doc_v1 = _sample_classical_yaml()
+        r1 = self.staff.post(
+            f"/api/admin/import?collection={self.col1.pk}",
+            data=yaml.safe_dump(doc_v1, allow_unicode=True).encode("utf-8"),
+            content_type="application/yaml",
+        )
+        self.assertEqual(r1.status_code, 200)
+        body1 = r1.json()
+        self.assertEqual((body1["added"], body1["updated"], body1["skipped"]), (1, 0, 0))
+        item = Item.objects.get(collection=self.col1, kind="classical", source_id="POEM_001")
+        # 3 gloss + 2 unit_trans + 1 note + 1 key_detail + 1 theme + 1 misconception = 9 targets
+        self.assertEqual(item.targets.count(), 9)
+        self.assertEqual(Card.objects.filter(target__item=item, active=True).count(), 7)
+        self.assertEqual(
+            Job.objects.filter(item=item, kind="card", state="queued").count(), 2
+        )
+
+        # Record student FSRS Progress on 3 targets: unchanged gloss, modified gloss, removed misconception.
+        t_unchanged = item.targets.get(key="gloss:u1:今宵")
+        t_modified = item.targets.get(key="gloss:u1:碧霄")
+        t_removed = item.targets.get(key="misconception:0")
+        card_unchanged_before = Card.objects.get(target=t_unchanged, active=True)
+        card_modified_before = Card.objects.get(target=t_modified, active=True)
+        due = timezone.now() + timedelta(days=3)
+        p1 = Progress.objects.create(user=self.a, target=t_unchanged, memory={"s": 1}, due=due)
+        p2 = Progress.objects.create(user=self.a, target=t_modified, memory={"s": 2}, due=due)
+        p3 = Progress.objects.create(user=self.a, target=t_removed, memory={"s": 3}, due=due)
+
+        # Strict no-op re-import before worker runs: zero card/job/revision churn!
+        rev_before = item.revision
+        jobs_before = Job.objects.count()
+        cards_before = Card.objects.count()
+        r_noop = self.staff.post(
+            f"/api/admin/import?collection={self.col1.pk}",
+            data=yaml.safe_dump(doc_v1, allow_unicode=True).encode("utf-8"),
+            content_type="application/yaml",
+        )
+        self.assertEqual(r_noop.status_code, 200)
+        self.assertEqual(
+            r_noop.json(),
+            {
+                "added": 0,
+                "updated": 0,
+                "skipped": 1,
+                "targets_added": 0,
+                "targets_updated": 0,
+                "targets_archived": 0,
+            },
+        )
+        item.refresh_from_db()
+        self.assertEqual(item.revision, rev_before)
+        self.assertEqual(Job.objects.count(), jobs_before)
+        self.assertEqual(Card.objects.count(), cards_before)
+
+        # Revised YAML: modify 碧霄 gloss, add 河桥 gloss, remove misconception.
+        doc_v2 = _sample_classical_yaml(
+            gloss_meaning="青蓝高远的天空。",
+            extra_gloss=True,
+            include_misconception=False,
+        )
+        r2 = self.staff.post(
+            f"/api/admin/import?collection={self.col1.pk}",
+            data=yaml.safe_dump(doc_v2, allow_unicode=True).encode("utf-8"),
+            content_type="application/yaml",
+        )
+        self.assertEqual(r2.status_code, 200)
+        body2 = r2.json()
+        self.assertEqual((body2["added"], body2["updated"], body2["skipped"]), (0, 1, 0))
+        self.assertEqual(body2["targets_added"], 1)
+        self.assertGreaterEqual(body2["targets_updated"], 1)
+        self.assertEqual(body2["targets_archived"], 1)
+
+        # Unchanged target kept exact Card.pk and Progress.
+        self.assertEqual(
+            Card.objects.get(target=t_unchanged, active=True).pk,
+            card_unchanged_before.pk,
+        )
+        self.assertEqual(Progress.objects.get(pk=p1.pk).memory, {"s": 1})
+
+        # Modified gloss preserved Progress and replaced active Card (keeping old inactive card).
+        t_modified.refresh_from_db()
+        self.assertEqual(t_modified.revision, 2)
+        card_modified_before.refresh_from_db()
+        self.assertFalse(card_modified_before.active)
+        card_modified_after = Card.objects.get(target=t_modified, active=True)
+        self.assertNotEqual(card_modified_after.pk, card_modified_before.pk)
+        self.assertEqual(card_modified_after.content["answers"], ["青蓝高远的天空"])
+        self.assertEqual(Progress.objects.get(pk=p2.pk).memory, {"s": 2})
+
+        # Added gloss exists and is immediately ready.
+        t_added = item.targets.get(key="gloss:u1:河桥")
+        self.assertFalse(t_added.archived)
+        self.assertTrue(Card.objects.filter(target=t_added, active=True).exists())
+
+        # Removed misconception is archived (not deleted), preserving Progress.
+        t_removed.refresh_from_db()
+        self.assertTrue(t_removed.archived)
+        self.assertEqual(Progress.objects.get(pk=p3.pk).memory, {"s": 3})
+
+    @patch.dict("os.environ", {"ARENA_IMPORT_TOKEN": "yaml-token"})
+    def test_yaml_json_csv_import_api_and_web_uploads(self):
+        c = Client(enforce_csrf_checks=True)
+        auth = {"HTTP_AUTHORIZATION": "Bearer yaml-token"}
+
+        # Single classical YAML via X-Collection header with application/x-yaml and text/yaml.
+        doc = _sample_classical_yaml(source_id="API_YAML_1")
+        r = c.post(
+            "/api/v1/items/import",
+            data=yaml.safe_dump(doc, allow_unicode=True).encode("utf-8"),
+            content_type="application/x-yaml",
+            HTTP_X_COLLECTION=str(self.col1.pk),
+            **auth,
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["added"], 1)
+
+        # Batch YAML via text/yaml mixing knowledge + passage with attribution.
+        batch_yaml = yaml.safe_dump(
+            {
+                "collection": self.col1.pk,
+                "items": [
+                    {"type": "knowledge", "title": "水", "text": "水由氢和氧组成。"},
+                    {
+                        "type": "passage",
+                        "title": "静夜思",
+                        "text": "床前明月光，\n疑是地上霜。",
+                        "attribution": {"author": "李白", "period": "唐"},
+                    },
+                ],
+            },
+            allow_unicode=True,
+        ).encode("utf-8")
+        r_batch = c.post(
+            "/api/v1/items/import",
+            data=batch_yaml,
+            content_type="text/yaml",
+            **auth,
+        )
+        self.assertEqual(r_batch.status_code, 200)
+        self.assertEqual(r_batch.json()["added"], 2)
+        self.assertEqual(r_batch.json()["targets_added"], 3)  # 2 lines + 1 attribution
+        passage = Item.objects.get(collection=self.col1, kind="passage", title="静夜思")
+        self.assertEqual(
+            passage.payload["attribution"], {"author": "李白", "period": "唐"}
+        )
+        self.assertEqual(
+            list(passage.targets.order_by("order").values_list("key", flat=True)),
+            ["line:1", "line:2", "attribution"],
+        )
+        self.assertEqual(Job.objects.filter(item=passage).count(), 0)
+
+        # Malformed YAML, non-mapping YAML, and oversized YAML return HTTP 400.
+        r_bad_yaml = c.post(
+            "/api/v1/items/import",
+            data=b"collection: [unclosed",
+            content_type="application/yaml",
+            **auth,
+        )
+        self.assertEqual(r_bad_yaml.status_code, 400)
+        self.assertIn("Invalid YAML", r_bad_yaml.json()["error"])
+
+        r_list_yaml = c.post(
+            "/api/v1/items/import",
+            data=b"- one\n- two\n",
+            content_type="application/yaml",
+            **auth,
+        )
+        self.assertEqual(r_list_yaml.status_code, 400)
+        self.assertIn("YAML mapping", r_list_yaml.json()["error"])
+
+        r_big = c.post(
+            "/api/v1/items/import",
+            data=b"a: " + (b"x" * (common.MAX_REQUEST_BODY_BYTES + 16)),
+            content_type="application/yaml",
+            **auth,
+        )
+        self.assertEqual(r_big.status_code, 400)
+
+        # CSV upload with author, period, source columns for passage.
+        csv_bytes = (
+            "type,title,text,author,period,source\n"
+            'passage,咏鹅,"鹅，鹅，鹅，\n曲项向天歌。",骆宾王,唐,全唐诗\n'
+        ).encode("utf-8")
+        r_csv = self.staff.post(
+            "/api/admin/import",
+            {
+                "collection": self.col1.pk,
+                "file": SimpleUploadedFile("passages.csv", csv_bytes),
+            },
+        )
+        self.assertEqual(r_csv.status_code, 200)
+        self.assertEqual(r_csv.json()["added"], 1)
+        goose = Item.objects.get(title="咏鹅")
+        self.assertEqual(
+            goose.payload["attribution"],
+            {"author": "骆宾王", "period": "唐", "source": "全唐诗"},
+        )
+
+        # .yaml and .json file uploads in import_web.
+        doc_file = _sample_classical_yaml(source_id="FILE_YAML_1", title="乞巧二")
+        doc_file["source"]["text"] = "七夕今宵看碧霄，\n牵牛织女渡河桥。（二）"
+        r_yf = self.staff.post(
+            "/api/admin/import",
+            {
+                "collection": self.col2.pk,
+                "file": SimpleUploadedFile(
+                    "poem.yaml",
+                    yaml.safe_dump(doc_file, allow_unicode=True).encode("utf-8"),
+                ),
+            },
+        )
+        self.assertEqual(r_yf.status_code, 200)
+        self.assertEqual(r_yf.json()["added"], 1)
+
+        r_jf = self.staff.post(
+            "/api/admin/import",
+            {
+                "collection": self.col2.pk,
+                "file": SimpleUploadedFile(
+                    "batch.json",
+                    json.dumps(
+                        {
+                            "items": [
+                                {"type": "knowledge", "title": "光速", "text": "真空中光速约30万公里每秒。"}
+                            ]
+                        }
+                    ).encode("utf-8"),
+                ),
+            },
+        )
+        self.assertEqual(r_jf.status_code, 200)
+        self.assertEqual(r_jf.json()["added"], 1)
+
+        # Atomic batch rollback on invalid second row.
+        count_before = Item.objects.count()
+        r_fail = c.post(
+            "/api/v1/items/import",
+            data=json.dumps(
+                {
+                    "collection": self.col2.pk,
+                    "items": [
+                        {"type": "knowledge", "text": "应回滚的条目"},
+                        {"type": "classical", "title": "缺少内容"},
+                    ],
+                }
+            ),
+            content_type="application/json",
+            **auth,
+        )
+        self.assertEqual(r_fail.status_code, 400)
+        self.assertIn("Row 2:", r_fail.json()["error"])
+        self.assertEqual(Item.objects.count(), count_before)
+
+    def test_select_study_cards_due_first_round_robin_and_item_scope(self):
+        # 6 items x 5 targets each = 30 fresh ready targets.
+        created = self._make_ready_targets(
+            self.col1, [(f"古文{i}", 5) for i in range(1, 7)]
+        )
+        scope = selection.resolve_scope({"collections": [self.col1.pk]})
+
+        # Fresh round-robin with count=6 must pick exactly 1 target from each of the 6 items.
+        picked6 = selection.select_study_cards(
+            self.a, scope, count=6, rng=random.Random(7)
+        )
+        self.assertEqual(len(picked6), 6)
+        picked_items = set(
+            Card.objects.filter(pk__in=picked6).values_list("target__item_id", flat=True)
+        )
+        self.assertEqual(len(picked_items), 6)
+
+        # Due targets strictly precede fresh targets (ordered by due, target_id),
+        # while future (not-yet-due) Progress targets are excluded.
+        now = timezone.now()
+        due_t1 = created[0][1][0]
+        due_t2 = created[1][1][0]
+        future_t = created[2][1][0]
+        Progress.objects.create(
+            user=self.a, target=due_t1, memory={}, due=now - timedelta(hours=2)
+        )
+        Progress.objects.create(
+            user=self.a, target=due_t2, memory={}, due=now - timedelta(hours=1)
+        )
+        Progress.objects.create(
+            user=self.a, target=future_t, memory={}, due=now + timedelta(days=5)
+        )
+        picked2 = selection.select_study_cards(
+            self.a, scope, count=2, rng=random.Random(1)
+        )
+        expected_due_cards = set(
+            Card.objects.filter(target__in=[due_t1, due_t2], active=True).values_list(
+                "pk", flat=True
+            )
+        )
+        self.assertEqual(set(picked2), expected_due_cards)
+
+        # Future target never appears even when count >= total targets.
+        all_picked = selection.select_study_cards(
+            self.a, scope, count=50, rng=random.Random(3)
+        )
+        future_card_id = Card.objects.get(target=future_t, active=True).pk
+        self.assertNotIn(future_card_id, all_picked)
+        self.assertEqual(len(all_picked), 29)
+
+        # Item-scoped narrowing returns cards strictly from the chosen item.
+        narrow = selection.resolve_scope(
+            {"collections": [self.col1.pk], "items": [created[0][0].pk]}
+        )
+        narrow_cards = selection.select_study_cards(
+            self.a, narrow, count=10, rng=random.Random(9)
+        )
+        self.assertEqual(len(narrow_cards), 5)
+        self.assertEqual(
+            set(
+                Card.objects.filter(pk__in=narrow_cards).values_list(
+                    "target__item_id", flat=True
+                )
+            ),
+            {created[0][0].pk},
+        )
+
+    def test_select_duel_targets_full_coverage_balance_single_item_and_isolation(self):
+        # 2 classical texts totaling 25 targets (13 + 12).
+        pair_items = self._make_ready_targets(
+            self.col1, [("古诗甲", 13), ("古文乙", 12)]
+        )
+        item_a_id, item_b_id = pair_items[0][0].pk, pair_items[1][0].pk
+        scope = selection.resolve_scope({"collections": [self.col1.pk]})
+        rng = random.Random(42)
+
+        seen_targets = []
+        match_1_targets = set()
+        base_time = timezone.now() - timedelta(hours=5)
+
+        # Play 5 back-to-back 5-question duels -> all 25 targets covered before ANY repeat,
+        # and each duel stays balanced (2–3 targets per text).
+        for m in range(5):
+            targets = selection.select_duel_targets(
+                [self.a.pk, self.b.pk], scope, size=5, rng=rng
+            )
+            self.assertEqual(len(targets), 5)
+            self.assertEqual(len({t.pk for t in targets}), 5)
+            count_a = sum(1 for t in targets if t.item_id == item_a_id)
+            count_b = sum(1 for t in targets if t.item_id == item_b_id)
+            self.assertIn(count_a, (2, 3))
+            self.assertIn(count_b, (2, 3))
+
+            duel = Duel.objects.create(
+                a=self.a,
+                b=self.b,
+                scope=scope.collections,
+                size=5,
+                mode="invite",
+                state="finished",
+                created=base_time + timedelta(minutes=m * 10),
+            )
+            for num, t in enumerate(targets, 1):
+                Round.objects.create(duel=duel, number=num, target=t, outcome="a")
+            if m == 0:
+                match_1_targets = {t.pk for t in targets}
+            seen_targets.extend(t.pk for t in targets)
+
+        self.assertEqual(len(seen_targets), 25)
+        self.assertEqual(len(set(seen_targets)), 25)
+
+        # Match 6 must pick the oldest-played targets (from match 1) first!
+        match_6 = selection.select_duel_targets(
+            [self.a.pk, self.b.pk], scope, size=5, rng=rng
+        )
+        self.assertEqual({t.pk for t in match_6}, match_1_targets)
+
+        # Unplayed rounds (outcome="") do NOT count as exposure.
+        unplayed_duel = Duel.objects.create(
+            a=self.c,
+            b=self.d,
+            scope=scope.collections,
+            size=5,
+            mode="invite",
+            state="cancelled",
+        )
+        for num, t in enumerate(pair_items[0][1][:5], 1):
+            Round.objects.create(duel=unplayed_duel, number=num, target=t, outcome="")
+        # Fresh pair (C, D) is isolated from (A, B)'s exposure AND ignores unplayed rounds.
+        cd_seen = set()
+        for m in range(5):
+            picks = selection.select_duel_targets(
+                [self.c.pk, self.d.pk], scope, size=5, rng=random.Random(100 + m)
+            )
+            duel = Duel.objects.create(
+                a=self.c,
+                b=self.d,
+                scope=scope.collections,
+                size=5,
+                mode="invite",
+                state="finished",
+                created=base_time + timedelta(minutes=m),
+            )
+            for num, t in enumerate(picks, 1):
+                Round.objects.create(duel=duel, number=num, target=t, outcome="b")
+            cd_seen.update(t.pk for t in picks)
+        self.assertEqual(len(cd_seen), 25)
+
+        # Single-text 10-question duel (1 item with 15 targets, size=10) succeeds with 10 distinct targets.
+        single_items = self._make_ready_targets(self.col2, [("长篇古文", 15)])
+        single_scope = selection.resolve_scope(
+            {"collections": [self.col2.pk], "items": [single_items[0][0].pk]}
+        )
+        ten = selection.select_duel_targets(
+            [self.a.pk, self.b.pk], single_scope, size=10, rng=random.Random(5)
+        )
+        self.assertEqual(len(ten), 10)
+        self.assertEqual(len({t.pk for t in ten}), 10)
+        self.assertEqual({t.item_id for t in ten}, {single_items[0][0].pk})
+
+        # Uneven items (15 + 3 = 18 targets, size=5 across 4 matches) covers all 18 before repeating.
+        col3 = Collection.objects.create(name="不均衡集合")
+        uneven = self._make_ready_targets(col3, [("大篇", 15), ("小篇", 3)])
+        uneven_scope = selection.resolve_scope({"collections": [col3.pk]})
+        u_seen = set()
+        for m in range(4):
+            picks = selection.select_duel_targets(
+                [self.a.pk, self.b.pk], uneven_scope, size=5, rng=random.Random(20 + m)
+            )
+            duel = Duel.objects.create(
+                a=self.a,
+                b=self.b,
+                scope=uneven_scope.collections,
+                size=5,
+                mode="invite",
+                state="finished",
+                created=base_time + timedelta(minutes=m),
+            )
+            for num, t in enumerate(picks, 1):
+                Round.objects.create(duel=duel, number=num, target=t, outcome="a")
+            if m < 3:
+                u_seen.update(t.pk for t in picks)
+            else:
+                # Match 4 starts with the 3 remaining unseen targets from 大篇, then balances with 小篇.
+                u_seen.update(t.pk for t in picks)
+                small_id = uneven[1][0].pk
+                self.assertEqual(
+                    sum(1 for t in picks if t.item_id == small_id), 2
+                )
+        self.assertEqual(len(u_seen), 18)
+
+        # Insufficient ready targets raises Problem.
+        with self.assertRaises(common.Problem):
+            selection.select_duel_targets([self.a.pk, self.b.pk], single_scope, size=16)
+
+    def test_worker_decompose_and_card_jobs_retry_obsolete_and_refresh(self):
+        # 1) Knowledge decompose job: 1 item -> 2 atomic targets + active cards.
+        r = post(
+            self.staff,
+            "admin/import",
+            {
+                "collection": self.col2.pk,
+                "items": [
+                    {
+                        "type": "knowledge",
+                        "title": "水的组成与沸点",
+                        "text": "水由氢和氧组成。标准大气压下水的沸点是100℃。",
+                    }
+                ],
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        k_item = Item.objects.get(title="水的组成与沸点")
+        job = Job.objects.get(item=k_item, kind="decompose")
+
+        # Retry on transient failure -> queued -> fails after 3 attempts if persistent.
+        with patch(
+            "arena.ai.decompose_knowledge", side_effect=ai.ModelError("timeout")
+        ):
+            self.assertTrue(jobs.work_one())
+        job.refresh_from_db()
+        self.assertEqual((job.state, job.attempts), ("queued", 1))
+
+        # Successful decompose creates 2 targets + 2 active cards.
+        Job.objects.filter(pk=job.pk).update(available=timezone.now())
+        decomposed = (
+            [
+                {
+                    "key": "water_elements",
+                    "core_focus": "水的组成元素",
+                    "concept_type": "group",
+                    "source_quote": "水由氢和氧组成",
+                    "group_items": ["氢", "氧"],
+                    "prompt": "水由___和___组成。",
+                    "answers": ["氢", "氧"],
+                    "explanation": "水由氢元素和氧元素组成。",
+                },
+                {
+                    "key": "boiling_point",
+                    "core_focus": "标准大气压下水的沸点",
+                    "concept_type": "single",
+                    "source_quote": "标准大气压下水的沸点是100℃",
+                    "prompt": "标准大气压下水的沸点是___。",
+                    "answers": ["100℃"],
+                    "explanation": "标准大气压下水的沸点是100℃。",
+                },
+            ],
+            {"card_model": "test-card"},
+        )
+        with patch("arena.ai.decompose_knowledge", return_value=decomposed):
+            self.assertTrue(jobs.work_one())
+        job.refresh_from_db()
+        self.assertEqual(job.state, "done")
+        self.assertEqual(k_item.targets.filter(archived=False).count(), 2)
+        self.assertEqual(Card.objects.filter(target__item=k_item, active=True).count(), 2)
+
+        # Obsolete revision guard on decompose job.
+        stale_job = Job.objects.create(
+            kind="decompose", item=k_item, target=None, revision=k_item.revision
+        )
+        k_item.revision += 1
+        k_item.save(update_fields=["revision"])
+        self.assertTrue(jobs.work_one())
+        stale_job.refresh_from_db()
+        self.assertEqual(stale_job.state, "obsolete")
+
+        # 2) Classical note/misconception card jobs + single-target refresh via /api/admin/target.
+        doc = _sample_classical_yaml(source_id="WORKER_POEM")
+        self.staff.post(
+            f"/api/admin/import?collection={self.col1.pk}",
+            data=yaml.safe_dump(doc, allow_unicode=True).encode("utf-8"),
+            content_type="application/yaml",
+        )
+        c_item = Item.objects.get(source_id="WORKER_POEM")
+        note_target = c_item.targets.get(key="note:u1:0")
+        mis_target = c_item.targets.get(key="misconception:0")
+
+        def fake_render(kind, item_ctx, target_spec, *, previous=None):
+            dim = target_spec["dimension"]
+            if dim == "note":
+                return (
+                    {
+                        "format": "open_qa",
+                        "prompt": (
+                            "《乞巧》前两句化用了什么典故？请说明判断依据。"
+                            if previous is None
+                            else "请结合《乞巧》前两句，说明诗中运用了什么典故及依据？"
+                        ),
+                        "reference": "化用牛郎织女七夕鹊桥相会的传说。",
+                        "key_points": ["用典", "牛郎织女鹊桥相会"],
+                        "explanation": "化用牛郎织女七夕鹊桥相会的传说。",
+                    },
+                    {"card_model": "test-card", "dimension": "note"},
+                )
+            return (
+                {
+                    "format": "open_qa",
+                    "prompt": "《乞巧》中，有人认为这首诗主要是在抒发牛郎织女被迫分离的悲伤，你同意吗？为什么？",
+                    "reference": "全诗基调喜悦热闹、充满期盼，并非渲染离愁别绪。",
+                    "key_points": ["全诗基调喜悦热闹、充满期盼，并非渲染离愁别绪。"],
+                    "explanation": "解析。",
+                },
+                {"card_model": "test-card", "dimension": "misconception"},
+            )
+
+        with patch("arena.ai.render_target_card", side_effect=fake_render):
+            while jobs.work_one():
+                pass
+
+        note_card1 = Card.objects.get(target=note_target, active=True)
+        self.assertEqual(note_card1.content["format"], "open_qa")
+        self.assertTrue(Card.objects.filter(target=mis_target, active=True).exists())
+
+        # Single-target refresh via POST /api/admin/target swaps active card and keeps history.
+        r_ref = post(self.staff, "admin/target", {"id": note_target.pk, "action": "refresh"})
+        self.assertEqual(r_ref.status_code, 200)
+        with patch("arena.ai.render_target_card", side_effect=fake_render):
+            self.assertTrue(jobs.work_one())
+        note_card1.refresh_from_db()
+        self.assertFalse(note_card1.active)
+        self.assertEqual(Card.objects.filter(target=note_target).count(), 2)
+        self.assertEqual(Card.objects.filter(target=note_target, active=True).count(), 1)
+
+    def test_catalog_counts_library_targets_scope_items_and_admin_target_guards(self):
+        doc = _sample_classical_yaml(source_id="CAT_POEM")
+        self.staff.post(
+            f"/api/admin/import?collection={self.col1.pk}",
+            data=yaml.safe_dump(doc, allow_unicode=True).encode("utf-8"),
+            content_type="application/yaml",
+        )
+        c_item = Item.objects.get(source_id="CAT_POEM")
+
+        # collection_rows distinguishes items_total (1) vs target total (9) vs ready (7).
+        rows = {c["id"]: c for c in catalog.collection_rows()}
+        self.assertEqual(rows[self.col1.pk]["items_total"], 1)
+        self.assertEqual(rows[self.col1.pk]["total"], 9)
+        self.assertEqual(rows[self.col1.pk]["ready"], 7)
+
+        # GET /api/scope/items returns lightweight summaries.
+        sc_resp = self.learner.get(f"/api/scope/items?collections={self.col1.pk}")
+        self.assertEqual(sc_resp.status_code, 200)
+        sc_items = sc_resp.json()["items"]
+        self.assertEqual(len(sc_items), 1)
+        self.assertEqual(sc_items[0]["source_id"], "CAT_POEM")
+        self.assertEqual(sc_items[0]["target_count"], 9)
+        self.assertEqual(sc_items[0]["ready_count"], 7)
+        self.assertEqual(sc_items[0]["genre"], "古诗词")
+        self.assertEqual(self.learner.get("/api/scope/items?collections=99999").status_code, 400)
+
+        # GET /api/library?manage=1 exposes nested targets for staff, hidden for learner.
+        staff_lib = self.staff.get(f"/api/library?manage=1&collection={self.col1.pk}").json()
+        entry = staff_lib["items"][0]
+        self.assertEqual(entry["target_count"], 9)
+        self.assertEqual(entry["ready_count"], 7)
+        self.assertEqual(len(entry["targets"]), 9)
+        learner_lib = self.learner.get(f"/api/library?manage=1&collection={self.col1.pk}").json()
+        self.assertNotIn("targets", learner_lib["items"][0])
+        self.assertNotIn("card", learner_lib["items"][0])
+
+        # POST /api/admin/target enforces admin authorization and archived-parent guards.
+        target = c_item.targets.get(key="gloss:u1:今宵")
+        anon = Client()
+        self.assertEqual(
+            post(anon, "admin/target", {"id": target.pk, "action": "refresh"}).status_code, 401
+        )
+        self.assertEqual(
+            post(self.learner, "admin/target", {"id": target.pk, "action": "refresh"}).status_code,
+            403,
+        )
+
+        # Archive target -> reduces collection total & ready by 1; cannot refresh archived target.
+        self.assertEqual(
+            post(self.staff, "admin/target", {"id": target.pk, "action": "archive"}).status_code,
+            200,
+        )
+        rows2 = {c["id"]: c for c in catalog.collection_rows()}
+        self.assertEqual((rows2[self.col1.pk]["total"], rows2[self.col1.pk]["ready"]), (8, 6))
+        self.assertEqual(
+            post(self.staff, "admin/target", {"id": target.pk, "action": "refresh"}).status_code,
+            400,
+        )
+
+        # Archive parent item -> cannot refresh or restore target under archived parent item!
+        self.assertEqual(
+            post(self.staff, "admin/item", {"id": c_item.pk, "action": "archive"}).status_code,
+            200,
+        )
+        for blocked_action in ("refresh", "restore"):
+            r_blk = post(
+                self.staff, "admin/target", {"id": target.pk, "action": blocked_action}
+            )
+            self.assertEqual(r_blk.status_code, 400)
+            self.assertIn("parent item", r_blk.json()["error"])
+
+        # Restore parent item -> targets unarchived and counts restored without resurrecting removed targets.
+        removed_target = Target.objects.create(
+            item=c_item, key="removed:old", archived=True, order=999
+        )
+        self.assertEqual(
+            post(self.staff, "admin/item", {"id": c_item.pk, "action": "restore"}).status_code,
+            200,
+        )
+        removed_target.refresh_from_db()
+        self.assertTrue(removed_target.archived)
+        rows3 = {c["id"]: c for c in catalog.collection_rows()}
+        self.assertEqual((rows3[self.col1.pk]["total"], rows3[self.col1.pk]["ready"]), (9, 7))
+
+        # Edit passage attribution via POST /api/admin/item and redecompose action.
+        p_item = Item.objects.create(
+            collection=self.col1,
+            kind="passage",
+            title="早发白帝城",
+            text="朝辞白帝彩云间，\n千里江陵一日还。",
+        )
+        ensure_default_target(p_item)
+        r_red = post(
+            self.staff, "admin/item", {"id": p_item.pk, "action": "redecompose"}
+        )
+        self.assertEqual(r_red.status_code, 200)
+        self.assertEqual(r_red.json()["targets_added"], 2)
+        self.assertEqual(r_red.json()["targets_archived"], 1)  # legacy:default archived
+
+        r_edit = post(
+            self.staff,
+            "admin/item",
+            {
+                "id": p_item.pk,
+                "action": "edit",
+                "title": "早发白帝城",
+                "text": "朝辞白帝彩云间，\n千里江陵一日还。",
+                "attribution": {"author": "李白", "period": "唐"},
+            },
+        )
+        self.assertEqual(r_edit.status_code, 200)
+        self.assertTrue(p_item.targets.filter(key="attribution", archived=False).exists())
+
+    def test_import_classical_and_refresh_cards_cli_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trans_dir = root / "translations" / "古诗词"
+            comp_dir = root / "comprehension" / "古诗词"
+            trans_dir.mkdir(parents=True)
+            comp_dir.mkdir(parents=True)
+
+            doc = _sample_classical_yaml(source_id="CLI_001")
+            trans_yaml = {
+                "schema_version": 1,
+                "source_id": "CLI_001",
+                "category": "古诗词",
+                "title": doc["title"],
+                "attribution": doc["attribution"],
+                **doc["translation"],
+            }
+            comp_yaml = {
+                "schema_version": 1,
+                "source_id": "CLI_001",
+                "category": "古诗词",
+                "title": doc["title"],
+                **doc["comprehension"],
+            }
+            (trans_dir / "CLI_001.yaml").write_text(
+                yaml.safe_dump(trans_yaml, allow_unicode=True), encoding="utf-8"
+            )
+            (comp_dir / "CLI_001.yaml").write_text(
+                yaml.safe_dump(comp_yaml, allow_unicode=True), encoding="utf-8"
+            )
+
+            # Dry run reports expected counts and does NOT write collection or items to DB.
+            dry_out = io.StringIO()
+            call_command(
+                "import_classical",
+                str(root),
+                "--collection",
+                "古文新集合",
+                "--dry-run",
+                stdout=dry_out,
+            )
+            self.assertIn("items +1 ~0 =0", dry_out.getvalue())
+            self.assertFalse(Collection.objects.filter(name="古文新集合").exists())
+            self.assertFalse(Item.objects.filter(source_id="CLI_001").exists())
+
+            # Real paired import creates collection, item, deterministic cards, and LLM jobs.
+            out1 = io.StringIO()
+            call_command(
+                "import_classical",
+                str(root),
+                "--collection",
+                "古文新集合",
+                stdout=out1,
+            )
+            self.assertIn("items +1 ~0 =0", out1.getvalue())
+            self.assertTrue(Collection.objects.filter(name="古文新集合").exists())
+            cli_item = Item.objects.get(source_id="CLI_001")
+            self.assertEqual(cli_item.targets.count(), 9)
+            self.assertEqual(Card.objects.filter(target__item=cli_item, active=True).count(), 7)
+
+            # Second run is strictly idempotent (zero churn).
+            out2 = io.StringIO()
+            call_command(
+                "import_classical",
+                str(root),
+                "--collection",
+                "古文新集合",
+                stdout=out2,
+            )
+            self.assertIn("items +0 ~0 =1; targets +0 ~0 -0; cards=0, jobs=0", out2.getvalue())
+
+            # Unpaired file fails fast by default, succeeds with warning when --skip-unpaired is set.
+            (trans_dir / "CLI_UNPAIRED.yaml").write_text(
+                yaml.safe_dump({**trans_yaml, "source_id": "CLI_UNPAIRED"}, allow_unicode=True),
+                encoding="utf-8",
+            )
+            with self.assertRaises(CommandError) as exc:
+                call_command("import_classical", str(root), "--collection", "古文新集合")
+            self.assertIn("CLI_UNPAIRED", str(exc.exception))
+
+            warn_err = io.StringIO()
+            skip_out = io.StringIO()
+            call_command(
+                "import_classical",
+                str(root),
+                "--collection",
+                "古文新集合",
+                "--skip-unpaired",
+                stdout=skip_out,
+                stderr=warn_err,
+            )
+            self.assertIn("CLI_UNPAIRED", warn_err.getvalue())
+            self.assertIn("items +0 ~0 =1", skip_out.getvalue())
+
+            # Merged single-file import also works cleanly.
+            merged_file = root / "merged.yaml"
+            merged_doc = _sample_classical_yaml(source_id="CLI_MERGED", title="乞巧合并")
+            merged_doc["source"]["text"] = "七夕今宵看碧霄，\n牵牛织女渡河桥。（合并）"
+            merged_file.write_text(
+                yaml.safe_dump(merged_doc, allow_unicode=True), encoding="utf-8"
+            )
+            out_m = io.StringIO()
+            call_command(
+                "import_classical",
+                str(merged_file),
+                "--collection",
+                str(self.col1.pk),
+                stdout=out_m,
+            )
+            self.assertIn("items +1 ~0 =0", out_m.getvalue())
+            self.assertTrue(Item.objects.filter(source_id="CLI_MERGED").exists())
+
+        # refresh_cards --kind classical queues card jobs for all active targets of classical items.
+        rc_out = io.StringIO()
+        call_command(
+            "refresh_cards",
+            "--kind",
+            "classical",
+            "--collection",
+            "古文新集合",
+            stdout=rc_out,
+        )
+        self.assertIn("Queued 9 refresh job(s).", rc_out.getvalue())
+
+        # refresh_cards --redecompose --kind passage --all upgrades legacy:default passages cleanly!
+        legacy_passage = Item.objects.create(
+            collection=self.col1,
+            kind="passage",
+            title="春晓",
+            text="春眠不觉晓，\n处处闻啼鸟。",
+            payload={"attribution": {"author": "孟浩然", "period": "唐"}},
+        )
+        legacy_t = ensure_default_target(legacy_passage)
+        Progress.objects.create(
+            user=self.a, target=legacy_t, memory={"s": 1}, due=timezone.now()
+        )
+        dry_re = io.StringIO()
+        call_command(
+            "refresh_cards",
+            "--redecompose",
+            "--kind",
+            "passage",
+            "--all",
+            "--dry-run",
+            stdout=dry_re,
+        )
+        self.assertIn("would be redecomposed", dry_re.getvalue())
+        self.assertEqual(legacy_passage.targets.count(), 1)
+
+        re_out = io.StringIO()
+        call_command(
+            "refresh_cards",
+            "--redecompose",
+            "--kind",
+            "passage",
+            "--all",
+            stdout=re_out,
+        )
+        self.assertIn("Redecomposed 1 item(s) synchronously", re_out.getvalue())
+        legacy_t.refresh_from_db()
+        self.assertTrue(legacy_t.archived)
+        self.assertEqual(
+            list(
+                legacy_passage.targets.filter(archived=False)
+                .order_by("order")
+                .values_list("key", flat=True)
+            ),
+            ["line:1", "line:2", "attribution"],
+        )
+        self.assertEqual(
+            Card.objects.filter(
+                target__item=legacy_passage, target__archived=False, active=True
+            ).count(),
+            3,
+        )
+        # Historical Progress on legacy:default is preserved!
+        self.assertTrue(Progress.objects.filter(user=self.a, target=legacy_t).exists())
+
+        # refresh_cards --redecompose --kind knowledge --all queues decompose jobs.
+        k_item = Item.objects.create(
+            collection=self.col2, kind="knowledge", text="地球绕太阳公转。"
+        )
+        k_out = io.StringIO()
+        call_command(
+            "refresh_cards",
+            "--redecompose",
+            "--kind",
+            "knowledge",
+            "--all",
+            stdout=k_out,
+        )
+        self.assertIn("queued 1 decompose job(s)", k_out.getvalue())
+        self.assertTrue(
+            Job.objects.filter(item=k_item, kind="decompose", state="queued").exists()
+        )
