@@ -14,11 +14,13 @@ from django.conf import settings
 
 from .ai import (
     ModelError,
+    _BOOK_MARK_STRIP,
     _check_open_qa_leaks,
+    _norm_compare,
     _prompt_reveals_attribution,
     _select_attribution_fields,
     _validate_decomposed_targets,
-    _validate_knowledge_atomicity,
+    _validate_knowledge_target_refresh,
     _validate_recitation_card,
 )
 from .common import Problem
@@ -347,7 +349,7 @@ class _KnowledgeAdapter:
         raw_targets, meta = llm.decompose_knowledge(
             {"type": "knowledge", "title": title, "text": text}
         )
-        validated = _validate_decomposed_targets(raw_targets)
+        validated = _validate_decomposed_targets(raw_targets, source_text=text)
         used_keys = set()
         specs = []
         for idx, entry in enumerate(validated, 1):
@@ -364,7 +366,12 @@ class _KnowledgeAdapter:
             spec = {
                 "core_focus": entry["core_focus"],
                 "concept_type": entry["concept_type"],
+                "answers": list(card["answers"]),
             }
+            if entry.get("source_quote"):
+                spec["source_quote"] = entry["source_quote"]
+            if entry.get("group_items"):
+                spec["group_items"] = list(entry["group_items"])
             card_meta = {
                 **(meta or {}),
                 "concept_type": entry["concept_type"],
@@ -389,10 +396,12 @@ class _KnowledgeAdapter:
         card, meta = _render_via_llm(
             item, target, previous=previous, llm=llm, max_blanks=3
         )
-        concept_type = spec.get("concept_type")
-        if concept_type in ("single", "group"):
-            _validate_knowledge_atomicity(concept_type, card["answers"])
+        _validate_knowledge_target_refresh(spec, card, previous=previous)
         return card, meta
+
+
+def _has_word_char(text: str) -> bool:
+    return any(ch.isalnum() for ch in text)
 
 
 def _split_passage_spans(text: str) -> list[tuple[int, int, str]]:
@@ -420,37 +429,61 @@ def _split_passage_spans(text: str) -> list[tuple[int, int, str]]:
             if (start, end) == prev:
                 break
         span = text[start:end]
-        if span and any(ch.isalnum() for ch in span):
+        if span and _has_word_char(span):
             spans.append((start, end, span))
 
     if len(spans) >= 2:
         return spans
 
-    # Single-line / single-sentence passage: mask an inner clause so prompt != "___".
+    # Single-line / single-sentence passage: mask an inner word-bearing clause/span
+    # so prompt != "___" and the answer is never pure punctuation.
     if len(spans) == 1:
         start, end, span = spans[0]
         clause_splits = [m.start() for m in re.finditer(r"[，、,;:]", span)]
-        if clause_splits:
-            cut = clause_splits[-1] + 1
+        for cut_idx in reversed(clause_splits):
+            cut = cut_idx + 1
             sub = span[cut:].strip()
-            if (
-                sub
-                and any(ch.isalnum() for ch in sub)
-                and span[:cut].strip()
-                and any(ch.isalnum() for ch in span[:cut])
-            ):
+            if _has_word_char(sub) and _has_word_char(span[:cut]):
                 offset = span.find(sub, cut)
-                return [(start + offset, start + offset + len(sub), sub)]
-        words = list(re.finditer(r"\S+", span))
-        if len(words) >= 2:
-            half = len(words) // 2
-            sub_start = start + words[half].start()
-            sub_end = start + words[-1].end()
-            return [(sub_start, sub_end, text[sub_start:sub_end])]
-        if len(span) >= 2:
-            half = len(span) // 2
-            return [(start + half, end, span[half:])]
-        return [(start, end, span)]
+                # Trim trailing non-word punctuation from sub while keeping offsets synced.
+                sub_start = start + offset
+                sub_end = sub_start + len(sub)
+                while sub_end > sub_start and not text[sub_end - 1].isalnum():
+                    sub_end -= 1
+                while sub_start < sub_end and not text[sub_start].isalnum():
+                    sub_start += 1
+                if sub_end > sub_start and _has_word_char(text[sub_start:sub_end]):
+                    return [(sub_start, sub_end, text[sub_start:sub_end])]
+        word_tokens = [
+            m for m in re.finditer(r"\S+", span) if _has_word_char(m.group(0))
+        ]
+        if len(word_tokens) >= 2:
+            half = len(word_tokens) // 2
+            sub_start = start + word_tokens[half].start()
+            sub_end = start + word_tokens[-1].end()
+            while sub_end > sub_start and not text[sub_end - 1].isalnum():
+                sub_end -= 1
+            while sub_start < sub_end and not text[sub_start].isalnum():
+                sub_start += 1
+            if (
+                sub_end > sub_start
+                and _has_word_char(text[start:sub_start])
+                and _has_word_char(text[sub_start:sub_end])
+            ):
+                return [(sub_start, sub_end, text[sub_start:sub_end])]
+        # Trim outer non-word punctuation from the single span so punctuation stays context.
+        core_start, core_end = start, end
+        while core_start < core_end and not text[core_start].isalnum():
+            core_start += 1
+        while core_end > core_start and not text[core_end - 1].isalnum():
+            core_end -= 1
+        core = text[core_start:core_end]
+        word_positions = [i for i, ch in enumerate(core) if ch.isalnum()]
+        if len(word_positions) >= 2:
+            split_idx = word_positions[len(word_positions) // 2]
+            sub_start = core_start + split_idx
+            return [(sub_start, core_end, text[sub_start:core_end])]
+        return [(core_start, core_end, core)]
     return []
 
 
@@ -483,6 +516,20 @@ def _render_passage_recitation(text: str, title: str, spec: dict) -> dict:
     )
 
 
+def _strip_answer_tokens(text: str, answers: list[str]) -> str:
+    cleaned = text
+    for ans in answers:
+        core = ans.strip().strip(_BOOK_MARK_STRIP)
+        if not core:
+            continue
+        pattern = rf"[《“\"‘「『（(]*{re.escape(core)}[》”\"’」』）)]*"
+        cleaned = re.sub(pattern, " ", cleaned, flags=re.I)
+        if len(core) >= 2 and core.endswith(("朝", "代")):
+            stem = core[:-1]
+            cleaned = re.sub(rf"[《“\"‘「『（(]*{re.escape(stem)}[》”\"’」』）)]*", " ", cleaned, flags=re.I)
+    return cleaned
+
+
 def _non_leaking_passage_cue(title: str, text: str, answers: list[str]) -> str:
     if title:
         title_cue = f"《{title}》"
@@ -490,17 +537,22 @@ def _non_leaking_passage_cue(title: str, text: str, answers: list[str]) -> str:
             return title_cue
     for line in text.splitlines():
         cleaned = line.strip().rstrip(_TRAILING_PUNCT)
-        if not cleaned or not any(ch.isalnum() for ch in cleaned):
+        if not cleaned or not _has_word_char(cleaned):
             continue
         candidate = f"「{cleaned[:24]}」"
         if not _prompt_reveals_attribution(candidate, answers):
             return candidate
         for clause in re.split(r"[，。！？；：、,.;:!?]+", cleaned):
             clause = clause.strip()
-            if clause and any(ch.isalnum() for ch in clause):
+            if clause and _has_word_char(clause):
                 clause_cue = f"「{clause[:24]}」"
                 if not _prompt_reveals_attribution(clause_cue, answers):
                     return clause_cue
+        stripped = _strip_answer_tokens(cleaned, answers).strip(" \t·：:，。！？；、,.;:!?-—")
+        if stripped and _has_word_char(stripped):
+            excerpt_cue = f"「{stripped[:24]}」"
+            if not _prompt_reveals_attribution(excerpt_cue, answers):
+                return excerpt_cue
     return "这段原文"
 
 
@@ -587,7 +639,7 @@ class _PassageAdapter:
                 )
             )
         attr = (payload or {}).get("attribution") or {}
-        tested_fields, expected_answers = _select_attribution_fields(attr)
+        tested_fields, _ = _select_attribution_fields(attr)
         if tested_fields:
             card = _render_passage_attribution(title, text, attr)
             specs.append(
@@ -595,11 +647,7 @@ class _PassageAdapter:
                     key="attribution",
                     dimension="attribution",
                     question_format="cloze",
-                    spec={
-                        "attribution": dict(attr),
-                        "tested_fields": tested_fields,
-                        "expected_answers": expected_answers,
-                    },
+                    spec={"attribution": dict(attr)},
                     order=len(specs),
                     card=card,
                     meta={"generator": "template", "dimension": "attribution"},
@@ -624,18 +672,18 @@ class _PassageAdapter:
             item, target, previous=previous, llm=llm, max_blanks=max_blanks
         )
         if dimension == "recitation" and spec.get("span"):
-            _validate_recitation_card(text, spec, card)
+            _validate_recitation_card(text, spec, card, previous=previous)
         elif dimension == "attribution":
-            expected = spec.get("expected_answers")
-            if not expected:
-                attr = spec.get("attribution") or (payload or {}).get("attribution") or {}
-                _, expected = _select_attribution_fields(attr)
+            attr = spec.get("attribution") or (payload or {}).get("attribution") or {}
+            _, expected = _select_attribution_fields(attr)
             if expected and card["answers"] != expected:
                 raise ModelError(
                     "The generated attribution card did not preserve the target attribution fields."
                 )
             if _prompt_reveals_attribution(card["prompt"], card["answers"]):
                 raise ModelError("The generated attribution prompt revealed an answer.")
+            if previous and _norm_compare(card["prompt"]) == _norm_compare(previous):
+                raise ModelError("The refreshed attribution prompt did not change wording.")
         return card, meta
 
 
@@ -643,23 +691,33 @@ def _cn_ordinal(n: int) -> str:
     return _CN_ORDINAL_WORDS.get(n, f"第{n}") + "个"
 
 
-def _parse_pos_num(marker: str, total_occ: int) -> int | None:
+def _parse_pos_nums(marker: str, total_occ: int) -> set[int]:
     if marker in ("最后一个", "后一个"):
-        return total_occ
+        return {total_occ} if total_occ >= 1 else set()
     if marker == "前一个":
-        return 1
+        return {1} if total_occ >= 1 else set()
     m = re.match(r"^第([一二两三四五六七八九十\d]+)个$", marker)
     if m:
         token = m.group(1)
-        if token.isdigit():
-            val = int(token)
-            return val if 1 <= val <= total_occ else None
-        val = _CN_NUMS.get(token)
-        return val if val and 1 <= val <= total_occ else None
-    return None
+        val = int(token) if token.isdigit() else _CN_NUMS.get(token)
+        return {val} if val and 1 <= val <= total_occ else set()
+    m_pre = re.match(r"^前([一二两三四五六七八九十\d]+)个$", marker)
+    if m_pre:
+        token = m_pre.group(1)
+        val = int(token) if token.isdigit() else _CN_NUMS.get(token)
+        if val and val >= 1:
+            return set(range(1, min(val, total_occ) + 1))
+    m_post = re.match(r"^后([一二两三四五六七八九十\d]+)个$", marker)
+    if m_post:
+        token = m_post.group(1)
+        val = int(token) if token.isdigit() else _CN_NUMS.get(token)
+        if val and val >= 1:
+            return set(range(max(1, total_occ - val + 1), total_occ + 1))
+    return set()
 
 
 def _extract_gloss_context_quote(orig: str, term: str, meaning: str, note: str) -> str:
+    """Extract a contextual quote ONLY if it uniquely locates one occurrence of term."""
     if not note:
         return ""
     clean_meaning = _clean_answer(meaning)
@@ -670,7 +728,7 @@ def _extract_gloss_context_quote(orig: str, term: str, meaning: str, note: str) 
             quote
             and len(quote) > len(term)
             and len(quote) < len(orig)
-            and term in quote
+            and quote.count(term) == 1
             and quote in orig
         ):
             if len(clean_meaning) >= 2 and clean_meaning in quote:
@@ -678,8 +736,7 @@ def _extract_gloss_context_quote(orig: str, term: str, meaning: str, note: str) 
             candidates.append(quote)
     if not candidates:
         return ""
-    # Prefer the most specific quote (fewest occurrences of term, then shortest).
-    candidates.sort(key=lambda q: (q.count(term), len(q)))
+    candidates.sort(key=len)
     return candidates[0]
 
 
@@ -709,7 +766,7 @@ def _extract_gloss_position(term: str, meaning: str, pinyin: str, note: str) -> 
 
 
 def _plan_unit_gloss_specs(uid: str, orig: str, glosses: list[dict]) -> list[tuple[str, dict]]:
-    """Build collision-free keys and unambiguous disambiguators for glosses in one unit."""
+    """Resolve collision-free keys and unambiguous cues once during planning."""
     escaped_uid = _escape_key_part(uid, max_len=32)
     term_totals: dict[str, int] = {}
     for g in glosses:
@@ -727,7 +784,7 @@ def _plan_unit_gloss_specs(uid: str, orig: str, glosses: list[dict]) -> list[tup
         occ_count = len(occ_starts)
 
         context_quote = (gloss.get("context_quote") or "").strip()
-        if context_quote and (term not in context_quote or context_quote not in orig):
+        if context_quote and (context_quote.count(term) != 1 or context_quote not in orig):
             context_quote = ""
         if not context_quote and occ_count > 1:
             context_quote = _extract_gloss_context_quote(orig, term, meaning, note)
@@ -736,7 +793,7 @@ def _plan_unit_gloss_specs(uid: str, orig: str, glosses: list[dict]) -> list[tup
         occ_idx: int | None = gloss.get("occurrence")
         if not position and isinstance(occ_idx, int) and 1 <= occ_idx <= occ_count:
             position = _cn_ordinal(occ_idx)
-        if not position and (not context_quote or context_quote.count(term) > 1) and occ_count > 1:
+        if not position and not context_quote and occ_count > 1:
             position = _extract_gloss_position(term, meaning, pinyin, note)
 
         claimed = claimed_by_term.setdefault(term, set())
@@ -750,9 +807,7 @@ def _plan_unit_gloss_specs(uid: str, orig: str, glosses: list[dict]) -> list[tup
                     if q_start <= pos and pos + len(term) <= q_end:
                         claimed.add(i)
         elif position:
-            parsed_num = _parse_pos_num(position, occ_count)
-            if parsed_num is not None:
-                claimed.add(parsed_num)
+            claimed.update(_parse_pos_nums(position, occ_count))
 
         prelim.append(
             {
@@ -764,7 +819,7 @@ def _plan_unit_gloss_specs(uid: str, orig: str, glosses: list[dict]) -> list[tup
             }
         )
 
-    # Pass 2: guarantee distinct prompts when the same term is glossed multiple times.
+    # Pass 2: ensure every multi-occurrence or repeated-gloss term gets a unique cue.
     seen_terms: dict[str, int] = {}
     used_disambig: dict[str, set[tuple[str, str, str]]] = {}
     results: list[tuple[str, dict]] = []
@@ -780,7 +835,8 @@ def _plan_unit_gloss_specs(uid: str, orig: str, glosses: list[dict]) -> list[tup
         sense_label = entry["sense_label"]
         used = used_disambig.setdefault(term, set())
 
-        if term_totals[term] > 1:
+        needs_cue = occ_count > 1 or term_totals[term] > 1
+        if needs_cue:
             if not context_quote and not position:
                 claimed = claimed_by_term.setdefault(term, set())
                 unclaimed = [i for i in range(1, occ_count + 1) if i not in claimed]
@@ -789,11 +845,7 @@ def _plan_unit_gloss_specs(uid: str, orig: str, glosses: list[dict]) -> list[tup
                     claimed.add(pick)
                     position = _cn_ordinal(pick)
                 else:
-                    cat = (gloss.get("category") or "").strip()
-                    candidate_label = cat if cat else f"义项{count}"
-                    if ("", "", candidate_label) in used:
-                        candidate_label = f"义项{count}"
-                    sense_label = candidate_label
+                    sense_label = f"义项{count}"
             elif (context_quote, position, sense_label) in used:
                 claimed = claimed_by_term.setdefault(term, set())
                 unclaimed = [i for i in range(1, occ_count + 1) if i not in claimed]
@@ -844,14 +896,7 @@ def _render_classical_gloss(title: str, spec: dict) -> dict:
     position = (spec.get("position") or "").strip()
     sense_label = (spec.get("sense_label") or "").strip()
 
-    if not context_quote and not position and orig.count(term) > 1 and note:
-        context_quote = _extract_gloss_context_quote(orig, term, meaning, note)
-        if not context_quote:
-            position = _extract_gloss_position(term, meaning, pinyin, note)
-
-    if context_quote and position and context_quote.count(term) > 1:
-        prompt = f"《{title}》：“{orig}”中“{context_quote}”里{position}“{term}”的意思是___。"
-    elif context_quote:
+    if context_quote:
         prompt = f"《{title}》：“{orig}”中“{context_quote}”里的“{term}”的意思是___。"
     elif position:
         prompt = f"《{title}》：“{orig}”中{position}“{term}”的意思是___。"
@@ -1097,7 +1142,7 @@ class _ClassicalAdapter:
             if val:
                 norm_translation[opt_k] = val
 
-        norm_comprehension = _normalize_comprehension(comprehension)
+        norm_comprehension = _normalize_comprehension(comprehension, seen_unit_ids)
 
         raw_source = raw.get("source")
         canonical_text = ""
@@ -1334,35 +1379,23 @@ class _ClassicalAdapter:
         _, dimension, _, spec = _target_fields(target)
         genre = (payload or {}).get("genre", "")
 
-        if previous is None:
-            if dimension == "gloss":
-                return _render_classical_gloss(title, spec), {
-                    "generator": "template",
-                    "dimension": "gloss",
-                }
-            if dimension == "unit_translation":
-                return _render_classical_unit_translation(title, genre, spec), {
-                    "generator": "template",
-                    "dimension": "unit_translation",
-                }
-            if dimension == "key_detail":
-                return _render_classical_key_detail(title, spec), {
-                    "generator": "template",
-                    "dimension": "key_detail",
-                }
-            if dimension == "theme":
-                return _render_classical_theme(title, spec), {
-                    "generator": "template",
-                    "dimension": "theme",
-                }
-            if dimension == "character":
-                return _render_classical_character(title, spec), {
-                    "generator": "template",
-                    "dimension": "character",
-                }
+        template_card = None
+        if dimension == "gloss":
+            template_card = _render_classical_gloss(title, spec)
+        elif dimension == "unit_translation":
+            template_card = _render_classical_unit_translation(title, genre, spec)
+        elif dimension == "key_detail":
+            template_card = _render_classical_key_detail(title, spec)
+        elif dimension == "theme":
+            template_card = _render_classical_theme(title, spec)
+        elif dimension == "character":
+            template_card = _render_classical_character(title, spec)
+
+        if previous is None and template_card is not None:
+            return template_card, {"generator": "template", "dimension": dimension}
 
         requires_points = dimension in ("note", "misconception")
-        return _render_via_llm(
+        card, meta = _render_via_llm(
             item,
             target,
             previous=previous,
@@ -1371,9 +1404,87 @@ class _ClassicalAdapter:
             min_key_points=1 if requires_points else 0,
             max_key_points=3 if requires_points else None,
         )
+        if previous and _norm_compare(card["prompt"]) == _norm_compare(previous):
+            raise ModelError("The refreshed classical prompt did not change wording.")
+        if template_card is not None:
+            card = _anchor_classical_rephrase(dimension, title, spec, template_card, card)
+        return card, meta
 
 
-def _normalize_comprehension(comp: dict) -> dict:
+def _anchor_classical_rephrase(
+    dimension: str, title: str, spec: dict, template_card: dict, card: dict
+) -> dict:
+    """Keep fixed source quote, grading answers/reference, and back context on rephrase."""
+    prompt = card["prompt"]
+    norm_prompt = _norm_compare(prompt)
+    if dimension == "gloss":
+        term = spec["term"].strip()
+        if term not in prompt:
+            raise ModelError("The refreshed gloss prompt dropped the tested term.")
+        if card["answers"] != template_card["answers"]:
+            raise ModelError("The refreshed gloss card changed the target meaning.")
+        if spec.get("context_quote") and spec["context_quote"] not in prompt:
+            raise ModelError("The refreshed gloss prompt dropped the locating quote.")
+        if spec.get("position") and spec["position"] not in prompt:
+            raise ModelError("The refreshed gloss prompt dropped the occurrence cue.")
+        expected_norm = _norm_compare(template_card["answers"][0])
+        if len(expected_norm) >= 2 and expected_norm in norm_prompt:
+            raise ModelError("The refreshed gloss prompt revealed the answer.")
+        return {
+            **template_card,
+            "prompt": prompt,
+        }
+
+    if dimension == "unit_translation":
+        orig = spec["original"].strip()
+        if _norm_compare(orig) not in norm_prompt:
+            raise ModelError(
+                "The refreshed translation prompt did not keep the assigned unit's original text."
+            )
+        if _norm_compare(card["reference"]) != _norm_compare(template_card["reference"]):
+            raise ModelError(
+                "The refreshed translation card changed the assigned unit's grading reference."
+            )
+        ref_norm = _norm_compare(template_card["reference"])
+        if len(ref_norm) >= 4 and ref_norm in norm_prompt:
+            raise ModelError("The refreshed translation prompt revealed the translation.")
+        return {
+            **template_card,
+            "prompt": prompt,
+        }
+
+    if dimension == "character":
+        name = spec["name"].strip()
+        if name not in prompt:
+            raise ModelError("The refreshed character prompt dropped the character name.")
+    elif dimension == "theme" and title and title not in prompt:
+        raise ModelError("The refreshed theme prompt dropped the work title.")
+
+    if _norm_compare(card["reference"]) != _norm_compare(template_card["reference"]):
+        raise ModelError("The refreshed classical card changed the target grading reference.")
+    ref_norm = _norm_compare(template_card["reference"])
+    if len(ref_norm) >= 4 and ref_norm in norm_prompt:
+        raise ModelError("The refreshed classical prompt revealed the reference answer.")
+    return {
+        **template_card,
+        "prompt": prompt,
+    }
+
+
+def _opt_unit_ids(value, name: str, valid_unit_ids: set[str]) -> list:
+    raw = _opt_list(value, name)
+    normalized = []
+    for entry in raw:
+        if isinstance(entry, bool) or not isinstance(entry, (int, str)):
+            raise Problem(f"{name} entries must be unit IDs.")
+        uid_str = str(entry).strip()
+        if not uid_str or uid_str not in valid_unit_ids:
+            raise Problem(f"{name} references unknown unit id: {uid_str!r}.")
+        normalized.append(entry if isinstance(entry, int) else uid_str)
+    return normalized
+
+
+def _normalize_comprehension(comp: dict, valid_unit_ids: set[str]) -> dict:
     result = {}
 
     raw_details = _opt_list(comp.get("key_details"), "Classical comprehension key_details")
@@ -1390,8 +1501,8 @@ def _normalize_comprehension(comp: dict) -> dict:
             _reject_blank_markers(quote, "Classical key_detail evidence_quote")
             entry["evidence_quote"] = quote
         if d.get("evidence_unit_ids") is not None:
-            entry["evidence_unit_ids"] = _opt_list(
-                d.get("evidence_unit_ids"), "key_detail evidence_unit_ids"
+            entry["evidence_unit_ids"] = _opt_unit_ids(
+                d.get("evidence_unit_ids"), "key_detail evidence_unit_ids", valid_unit_ids
             )
         details.append(entry)
     if details:
@@ -1408,8 +1519,10 @@ def _normalize_comprehension(comp: dict) -> dict:
             if bg:
                 theme_entry["background"] = bg
             if raw_theme.get("evidence_unit_ids") is not None:
-                theme_entry["evidence_unit_ids"] = _opt_list(
-                    raw_theme.get("evidence_unit_ids"), "theme evidence_unit_ids"
+                theme_entry["evidence_unit_ids"] = _opt_unit_ids(
+                    raw_theme.get("evidence_unit_ids"),
+                    "theme evidence_unit_ids",
+                    valid_unit_ids,
                 )
             result["theme"] = theme_entry
 
@@ -1429,8 +1542,8 @@ def _normalize_comprehension(comp: dict) -> dict:
             raise Problem("Each character entry requires traits or analysis.")
         entry = {"name": name, "traits": clean_traits, "analysis": analysis}
         if c.get("evidence_unit_ids") is not None:
-            entry["evidence_unit_ids"] = _opt_list(
-                c.get("evidence_unit_ids"), "character evidence_unit_ids"
+            entry["evidence_unit_ids"] = _opt_unit_ids(
+                c.get("evidence_unit_ids"), "character evidence_unit_ids", valid_unit_ids
             )
         chars.append(entry)
     if chars:
@@ -1449,8 +1562,10 @@ def _normalize_comprehension(comp: dict) -> dict:
         )
         entry = {"myth": myth, "correction": correction}
         if m.get("evidence_unit_ids") is not None:
-            entry["evidence_unit_ids"] = _opt_list(
-                m.get("evidence_unit_ids"), "misconception evidence_unit_ids"
+            entry["evidence_unit_ids"] = _opt_unit_ids(
+                m.get("evidence_unit_ids"),
+                "misconception evidence_unit_ids",
+                valid_unit_ids,
             )
         misconceptions.append(entry)
     if misconceptions:

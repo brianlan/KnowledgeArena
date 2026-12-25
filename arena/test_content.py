@@ -361,10 +361,11 @@ class ContentStrategyTests(SimpleTestCase):
             d_by_key["gloss:u1:知#2"].card["prompt"],
         )
 
-        # Two repeated glosses with no notes at all still get distinct prompts.
-        no_notes_raw = {
+        # Two repeated glosses with an ambiguous shared quote (containing term twice)
+        # must resolve occurrence once in planning and never re-extract the ambiguous note on render.
+        ambig_quote_raw = {
             "type": "classical",
-            "source_id": "PROSE_NO_NOTES",
+            "source_id": "PROSE_AMBIG_QUOTE",
             "genre": "文言文",
             "title": "读书",
             "translation": {
@@ -373,22 +374,57 @@ class ContentStrategyTests(SimpleTestCase):
                         "id": 1,
                         "original": "余尝谓读书有三到，谓心到、眼到、口到。",
                         "glosses": [
-                            {"term": "谓", "meaning": "说。"},
-                            {"term": "谓", "meaning": "指的是。"},
+                            {
+                                "term": "谓",
+                                "meaning": "说。",
+                                "note": "见“谓读书有三到，谓心到”。",
+                            },
+                            {
+                                "term": "谓",
+                                "meaning": "指的是。",
+                                "note": "见“谓读书有三到，谓心到”。",
+                            },
                         ],
                     }
                 ]
             },
             "comprehension": {},
         }
-        nn_plan = content.plan_targets(content.parse_item(no_notes_raw))
-        nn_keys = [t.key for t in nn_plan.targets]
-        self.assertEqual(len(nn_keys), len(set(nn_keys)))
+        aq_parsed = content.parse_item(ambig_quote_raw)
+        aq_plan = content.plan_targets(aq_parsed)
+        aq_keys = [t.key for t in aq_plan.targets]
+        self.assertEqual(len(aq_keys), len(set(aq_keys)))
+        self.assertNotIn("“谓读书有三到，谓心到”", aq_plan.targets[0].card["prompt"])
+        self.assertNotIn("“谓读书有三到，谓心到”", aq_plan.targets[1].card["prompt"])
         self.assertNotEqual(
-            nn_plan.targets[0].card["prompt"], nn_plan.targets[1].card["prompt"]
+            aq_plan.targets[0].card["prompt"], aq_plan.targets[1].card["prompt"]
         )
-        self.assertIn("第一个“谓”", nn_plan.targets[0].card["prompt"])
-        self.assertIn("第二个“谓”", nn_plan.targets[1].card["prompt"])
+        self.assertIn("第一个“谓”", aq_plan.targets[0].card["prompt"])
+        self.assertIn("第二个“谓”", aq_plan.targets[1].card["prompt"])
+        # Re-rendering through render_card uses the planned spec rather than re-inferring from note.
+        rerendered_2, _ = content.render_card(aq_parsed, aq_plan.targets[1])
+        self.assertEqual(rerendered_2["prompt"], aq_plan.targets[1].card["prompt"])
+
+        # A lone gloss for a term appearing multiple times without a note still gets an occurrence cue.
+        lone_multi_raw = {
+            "type": "classical",
+            "source_id": "PROSE_LONE_MULTI",
+            "genre": "文言文",
+            "title": "读书",
+            "translation": {
+                "units": [
+                    {
+                        "id": 1,
+                        "original": "余尝谓读书有三到，谓心到、眼到、口到。",
+                        "glosses": [{"term": "谓", "meaning": "说。"}],
+                    }
+                ]
+            },
+            "comprehension": {},
+        }
+        lm_plan = content.plan_targets(content.parse_item(lone_multi_raw))
+        self.assertEqual(len(lm_plan.targets), 1)
+        self.assertIn("第一个“谓”", lm_plan.targets[0].card["prompt"])
 
         # Notes and misconceptions are marked needs_llm=True.
         self.assertTrue(by_key["note:u1:0"].needs_llm)
@@ -482,6 +518,55 @@ class ContentStrategyTests(SimpleTestCase):
         }
         with self.assertRaises(Problem):
             content.parse_item(bad_mismatch)
+
+        # Invalid evidence_unit_ids elements (dict or unknown unit id) raise Problem.
+        for bad_ev_ids in ([{"id": 1}], [999], [True]):
+            bad_ev = {
+                "type": "classical",
+                "source_id": "BAD_EV",
+                "genre": "文言文",
+                "title": "篇",
+                "translation": {
+                    "units": [{"id": 1, "original": "学而时习之。", "translation": "学习。"}]
+                },
+                "comprehension": {
+                    "misconceptions": [
+                        {
+                            "myth": "误解。",
+                            "correction": "正解。",
+                            "evidence_unit_ids": bad_ev_ids,
+                        }
+                    ]
+                },
+            }
+            with self.assertRaises(Problem):
+                content.parse_item(bad_ev)
+
+        # Gloss category containing ___ stays on the card back and never breaks parse/plan.
+        cat_blanks = {
+            "type": "classical",
+            "source_id": "CAT_BLANKS",
+            "genre": "文言文",
+            "title": "篇",
+            "translation": {
+                "units": [
+                    {
+                        "id": 1,
+                        "original": "学而时习之。",
+                        "glosses": [
+                            {"term": "习", "category": "___", "meaning": "温习。"},
+                            {"term": "习", "category": "___", "meaning": "实践。"},
+                        ],
+                    }
+                ]
+            },
+            "comprehension": {},
+        }
+        cat_plan = content.plan_targets(content.parse_item(cat_blanks))
+        self.assertEqual(len(cat_plan.targets), 2)
+        for t in cat_plan.targets:
+            self.assertEqual(t.card["prompt"].count("___"), 1)
+            self.assertIn("词类：___", t.card["explanation"])
 
         # Zero testable targets (unit has original only, empty translation/glosses/notes/comprehension)
         empty_targets = {
@@ -590,7 +675,22 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertNotIn("论语", overlap_attr["prompt"])
         self.assertIn("学而时习之", overlap_attr["prompt"])
 
-        # All three fields -> prefers 2 blanks (period + author), keeps source in explanation.
+        # Overlapping title, source, and text prefix still extracts usable excerpt after source name.
+        overlap_prefix = content.parse_item(
+            {
+                "type": "passage",
+                "title": "论语",
+                "text": "《论语》学而时习之不亦说乎。",
+                "attribution": {"source": "论语"},
+            }
+        )
+        overlap_prefix_attr = content.plan_targets(overlap_prefix).targets[-1].card
+        self.assertEqual(overlap_prefix_attr["answers"], ["论语"])
+        self.assertNotIn("论语", overlap_prefix_attr["prompt"])
+        self.assertNotIn("这段原文", overlap_prefix_attr["prompt"])
+        self.assertIn("学而时习之不亦说乎", overlap_prefix_attr["prompt"])
+
+        # All three fields -> prefers 2 blanks (period + author), keeps single source of truth in spec.
         triple = content.parse_item(
             {
                 "type": "passage",
@@ -603,7 +703,10 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertEqual(triple_target.card["answers"], ["宋", "朱熹"])
         self.assertEqual(triple_target.card["prompt"].count("___"), 2)
         self.assertIn("《训学斋规》", triple_target.card["explanation"])
-        self.assertEqual(triple_target.spec["tested_fields"], ["period", "author"])
+        self.assertEqual(
+            triple_target.spec,
+            {"attribution": {"author": "朱熹", "period": "宋", "source": "《训学斋规》"}},
+        )
 
         # Period-only attribution -> 1 blank
         period_only = content.parse_item(
@@ -647,6 +750,24 @@ class ContentStrategyTests(SimpleTestCase):
             card = plan.targets[0].card
             content.validate_card_content("cloze", card, max_blanks=1)
             self.assertNotEqual(card["prompt"].strip(), "___", text)
+            self.assertTrue(any(ch.isalnum() for ch in card["answers"][0]), text)
+
+        # Short lines with punctuation keep punctuation as visible context and ask for words.
+        punct_cases = [
+            ("微风 ——", "风", "微___ ——"),
+            ("微风——", "风", "微___——"),
+            ("—— 微风", "风", "—— 微___"),
+            ("A——B", "B", "A——___"),
+            ("—— X ——", "X", "—— ___ ——"),
+        ]
+        for text, expected_ans, expected_prompt in punct_cases:
+            item = content.parse_item({"type": "passage", "text": text})
+            plan = content.plan_targets(item)
+            self.assertEqual(len(plan.targets), 1, text)
+            t = plan.targets[0]
+            self.assertEqual(t.card["answers"], [expected_ans], text)
+            self.assertEqual(t.card["prompt"], expected_prompt, text)
+            self.assertEqual(text[t.spec["start"] : t.spec["end"]], expected_ans, text)
 
     def test_knowledge_plan_and_ai_decompose_knowledge(self):
         item = content.parse_item(
@@ -669,6 +790,7 @@ class ContentStrategyTests(SimpleTestCase):
                 {
                     "key": "builder",
                     "core_focus": "都江堰修建者",
+                    "source_quote": "李冰主持修建了都江堰水利工程",
                     "concept_type": "single",
                     "prompt": "战国时期主持修建都江堰水利工程的是___。",
                     "answers": ["李冰"],
@@ -692,6 +814,7 @@ class ContentStrategyTests(SimpleTestCase):
                 {
                     "key": "builder",
                     "core_focus": "都江堰修建者",
+                    "source_quote": "李冰主持修建了都江堰水利工程",
                     "concept_type": "single",
                     "prompt": "战国时期主持修建都江堰水利工程的是___。",
                     "answers": ["李冰"],
@@ -700,6 +823,7 @@ class ContentStrategyTests(SimpleTestCase):
                 {
                     "key": "builder",
                     "core_focus": "都江堰受益地区",
+                    "source_quote": "使成都平原成为天府之国",
                     "concept_type": "single",
                     "prompt": "都江堰水利工程使___成为天府之国。",
                     "answers": ["成都平原"],
@@ -715,7 +839,7 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertEqual(plan.targets[0].card["answers"], ["李冰"])
         self.assertEqual(plan.targets[1].card["answers"], ["成都平原"])
 
-        # Malformed or non-atomic LLM decomposition raises ModelError.
+        # Malformed, duplicate-fact, packed-list, or answer-leaking decomposition raises ModelError.
         bad_cases = (
             {"targets": []},
             {"targets": [mocked_response["targets"][0]] * 5},
@@ -725,6 +849,7 @@ class ContentStrategyTests(SimpleTestCase):
                     {
                         "key": "nofocus",
                         "core_focus": "   ",
+                        "source_quote": "李冰主持修建了都江堰水利工程",
                         "concept_type": "single",
                         "prompt": "修建者是___。",
                         "answers": ["李冰"],
@@ -738,6 +863,7 @@ class ContentStrategyTests(SimpleTestCase):
                     {
                         "key": "two_blanks",
                         "core_focus": "都江堰修建者与地区",
+                        "source_quote": "李冰主持修建了都江堰水利工程，使成都平原成为天府之国",
                         "concept_type": "single",
                         "prompt": "___修建了都江堰，受益的是___。",
                         "answers": ["李冰", "成都平原"],
@@ -751,6 +877,7 @@ class ContentStrategyTests(SimpleTestCase):
                     {
                         "key": "one_blank_group",
                         "core_focus": "都江堰修建者",
+                        "source_quote": "李冰主持修建了都江堰水利工程",
                         "concept_type": "group",
                         "prompt": "修建者是___。",
                         "answers": ["李冰"],
@@ -758,25 +885,55 @@ class ContentStrategyTests(SimpleTestCase):
                     }
                 ]
             },
-            # Duplicate normalized core_focus with different keys
+            # Two rephrasings of the same source fact with different keys/focuses/prompts
             {
                 "targets": [
                     {
-                        "key": "k1",
+                        "key": "builder_a",
                         "core_focus": "都江堰修建者",
+                        "source_quote": "李冰主持修建了都江堰水利工程",
                         "concept_type": "single",
-                        "prompt": "主持修建都江堰的是___。",
+                        "prompt": "战国时期主持修建都江堰水利工程的是___。",
                         "answers": ["李冰"],
                         "explanation": "解析1。",
                     },
                     {
-                        "key": "k2",
-                        "core_focus": "都江堰修建者。",
+                        "key": "builder_b",
+                        "core_focus": "主持兴建都江堰的人",
+                        "source_quote": "太守李冰主持修建了都江堰",
                         "concept_type": "single",
-                        "prompt": "谁主持修建了都江堰水利工程？___。",
+                        "prompt": "都江堰水利工程是由___主持兴建的。",
                         "answers": ["李冰"],
                         "explanation": "解析2。",
                     },
+                ]
+            },
+            # Packed list inside a single blank
+            {
+                "targets": [
+                    {
+                        "key": "packed",
+                        "core_focus": "修建者与地区",
+                        "source_quote": "李冰主持修建了都江堰水利工程，使成都平原成为天府之国",
+                        "concept_type": "single",
+                        "prompt": "相关名词是___。",
+                        "answers": ["李冰、成都平原"],
+                        "explanation": "解析。",
+                    }
+                ]
+            },
+            # Visible blanked answer leaked in prompt
+            {
+                "targets": [
+                    {
+                        "key": "leaked",
+                        "core_focus": "都江堰修建者",
+                        "source_quote": "李冰主持修建了都江堰水利工程",
+                        "concept_type": "single",
+                        "prompt": "蜀郡太守李冰修建了都江堰，主持修建都江堰的是___。",
+                        "answers": ["李冰"],
+                        "explanation": "解析。",
+                    }
                 ]
             },
             # Duplicate normalized card with different keys and different focus wording
@@ -785,6 +942,7 @@ class ContentStrategyTests(SimpleTestCase):
                     {
                         "key": "k1",
                         "core_focus": "都江堰修建者",
+                        "source_quote": "李冰主持修建了都江堰水利工程",
                         "concept_type": "single",
                         "prompt": "主持修建都江堰的是___。",
                         "answers": ["李冰"],
@@ -793,6 +951,7 @@ class ContentStrategyTests(SimpleTestCase):
                     {
                         "key": "k2",
                         "core_focus": "蜀郡太守姓名",
+                        "source_quote": "李冰主持修建了都江堰水利工程",
                         "concept_type": "single",
                         "prompt": "主持修建都江堰的是___",
                         "answers": ["李冰"],
@@ -806,6 +965,7 @@ class ContentStrategyTests(SimpleTestCase):
                     {
                         "key": "bad",
                         "core_focus": "修建者",
+                        "source_quote": "李冰主持修建了都江堰水利工程",
                         "concept_type": "single",
                         "prompt": "No blanks here.",
                         "answers": ["李冰"],
@@ -818,6 +978,29 @@ class ContentStrategyTests(SimpleTestCase):
             with patch("arena.ai.request_json", return_value=bad):
                 with self.assertRaises(ai.ModelError):
                     content.plan_targets(item, llm=ai)
+
+        # Packed list rejection also covers unrelated list strings like "商鞅、韩非子".
+        legalism = content.parse_item(
+            {"type": "knowledge", "title": "法家", "text": "战国法家代表人物包括商鞅、韩非子。"}
+        )
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "targets": [
+                    {
+                        "key": "reps",
+                        "core_focus": "法家代表人物",
+                        "source_quote": "商鞅、韩非子",
+                        "concept_type": "single",
+                        "prompt": "战国法家代表人物包括___。",
+                        "answers": ["商鞅、韩非子"],
+                        "explanation": "解析。",
+                    }
+                ]
+            },
+        ):
+            with self.assertRaises(ai.ModelError):
+                content.plan_targets(legalism, llm=ai)
 
     def test_validate_card_content_invariants(self):
         # Valid cloze normalizes 4+ underscores to ___
@@ -858,9 +1041,9 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertEqual(card["answers"], ["聪敏"])
         self.assertEqual(meta["generator"], "template")
 
-        # Classical note target calls llm.render_target_card and validates open_qa output.
+        # Classical note target calls llm.render_target_card and aligns prompt with rubric.
         llm_open_qa = {
-            "prompt": "《古人谈读书（一）》中“是知也”运用了什么文言句式？",
+            "prompt": "《古人谈读书（一）》中“是知也”运用了什么文言句式？请结合句中关键词说明依据。",
             "reference": "判断句，句尾“也”表判断。",
             "key_points": ["判断句", "“也”表判断"],
             "explanation": "“是知也”用句尾“也”表示判断。",
@@ -870,17 +1053,25 @@ class ContentStrategyTests(SimpleTestCase):
                 parsed, by_key["note:u1:0"], llm=ai
             )
         mock_req.assert_called_once()
+        note_sys = mock_req.call_args[0][1][0]["content"]
+        self.assertIn("textual basis", note_sys)
         self.assertEqual(note_card["format"], "open_qa")
         self.assertEqual(note_card["key_points"], ["判断句", "“也”表判断"])
         self.assertEqual(note_meta["dimension"], "note")
 
-        # Note prompt leaking note_type or missing/empty key_points raises ModelError.
+        # Note prompt leaking note_type, short reference/checkpoint, or missing key_points raises ModelError.
         for bad_note in (
             {
                 "prompt": "这是判断句，请指出它的句式。",
                 "reference": "判断句。",
                 "key_points": ["判断句"],
                 "explanation": "用“也”表判断。",
+            },
+            {
+                "prompt": "“是知也”的“也”表判断。请说说它的作用。",
+                "reference": "表判断",
+                "key_points": ["表判断"],
+                "explanation": "句尾“也”表判断。",
             },
             {
                 "prompt": "《古人谈读书（一）》中“是知也”是什么句式？",
@@ -946,11 +1137,11 @@ class ContentStrategyTests(SimpleTestCase):
                 with self.assertRaises(ai.ModelError):
                     content.render_card(parsed, by_key["misconception:0"], llm=ai)
 
-        # Explicit rephrase (previous set) delegates even template targets to llm.
+        # Explicit rephrase (previous set) delegates deterministic gloss target while keeping back/answer.
         rephrased_cloze = {
             "prompt": "在“敏而好学”这句话中，“敏”的含义是___。",
             "answers": ["聪敏"],
-            "explanation": "“敏”指天资聪敏。",
+            "explanation": "short",
         }
         with patch("arena.ai.request_json", return_value=rephrased_cloze) as mock_req:
             card2, meta2 = content.render_card(
@@ -961,9 +1152,173 @@ class ContentStrategyTests(SimpleTestCase):
             )
         mock_req.assert_called_once()
         self.assertEqual(card2["prompt"], rephrased_cloze["prompt"])
+        self.assertEqual(card2["explanation"], by_key["gloss:u2:敏"].card["explanation"])
         self.assertEqual(meta2["previous_prompt"], by_key["gloss:u2:敏"].card["prompt"])
 
-        # Passage recitation refresh MUST preserve line:1's target span and reject out-of-target answers.
+        # Classical unit_translation rephrase keeps original unit, grading reference, and back context.
+        poem_parsed = content.parse_item(POEM_FINAL_FIXTURE)
+        poem_by_key = {t.key: t for t in content.plan_targets(poem_parsed).targets}
+        u1_target = poem_by_key["unit_trans:u1"]
+        # Wrong-unit mock (switches to u2) must be rejected.
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "请翻译《示儿》中的“王师北定中原日，家祭无忘告乃翁。”",
+                "reference": "当朝廷军队向北平定中原那一天，家祭时千万别忘了告诉你们的父亲。",
+                "key_points": [],
+                "explanation": "译文。",
+            },
+        ):
+            with self.assertRaises(ai.ModelError):
+                content.render_card(
+                    poem_parsed, u1_target, previous=u1_target.card["prompt"], llm=ai
+                )
+        # Valid rephrase keeps u1 original, reference, key_points, and context_note/full_translation on back.
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "在《示儿》中，“死去元知万事空，\n但悲不见九州同。”这两句诗是什么意思？",
+                "reference": u1_target.card["reference"],
+                "key_points": [],
+                "explanation": "简化说明。",
+            },
+        ):
+            u1_rephrased, _ = content.render_card(
+                poem_parsed, u1_target, previous=u1_target.card["prompt"], llm=ai
+            )
+        self.assertNotEqual(u1_rephrased["prompt"], u1_target.card["prompt"])
+        self.assertEqual(u1_rephrased["reference"], u1_target.card["reference"])
+        self.assertEqual(u1_rephrased["key_points"], u1_target.card["key_points"])
+        self.assertIn("南宋诗人陆游临终绝笔。", u1_rephrased["explanation"])
+        self.assertIn("我本来就知道死后万事皆空……", u1_rephrased["explanation"])
+
+        # Targeted knowledge refresh stays on the assigned target (single & group rotation).
+        k_item = content.parse_item(
+            {
+                "type": "knowledge",
+                "title": "都江堰",
+                "text": "战国时期秦国蜀郡太守李冰主持修建了都江堰水利工程，使成都平原成为天府之国。",
+            }
+        )
+        chengdu_target = content.TargetSpec(
+            key="core:region",
+            dimension="core",
+            question_format="cloze",
+            spec={
+                "core_focus": "都江堰受益地区",
+                "concept_type": "single",
+                "answers": ["成都平原"],
+                "source_quote": "使成都平原成为天府之国",
+            },
+        )
+        # Wrong-target mock switching to 李冰 raises ModelError.
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "主持修建都江堰水利工程的是___。",
+                "answers": ["李冰"],
+                "explanation": "李冰主持修建都江堰。",
+            },
+        ) as mock_k_bad:
+            with self.assertRaises(ai.ModelError):
+                content.render_card(
+                    k_item,
+                    chengdu_target,
+                    previous="都江堰水利工程使___成为天府之国。",
+                    llm=ai,
+                )
+        self.assertNotIn("single most valuable", mock_k_bad.call_args[0][1][0]["content"])
+        # Packed-list or visible-answer refresh also raises ModelError.
+        for bad_k_refresh in (
+            {
+                "prompt": "成都平原得益于都江堰，___被称为天府之国。",
+                "answers": ["成都平原"],
+                "explanation": "解析。",
+            },
+            {
+                "prompt": "都江堰修建者与地区是___。",
+                "answers": ["李冰、成都平原"],
+                "explanation": "解析。",
+            },
+        ):
+            with patch("arena.ai.request_json", return_value=bad_k_refresh):
+                with self.assertRaises(ai.ModelError):
+                    content.render_card(
+                        k_item,
+                        chengdu_target,
+                        previous="都江堰水利工程使___成为天府之国。",
+                        llm=ai,
+                    )
+        # Valid rephrase preserves 成都平原 and changes prompt wording.
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "得益于都江堰水利工程的灌溉，___赢得了“天府之国”的美誉。",
+                "answers": ["成都平原"],
+                "explanation": "都江堰灌溉了成都平原。",
+            },
+        ):
+            k_rephrased, _ = content.render_card(
+                k_item,
+                chengdu_target,
+                previous="都江堰水利工程使___成为天府之国。",
+                llm=ai,
+            )
+        self.assertEqual(k_rephrased["answers"], ["成都平原"])
+        self.assertIn("美誉", k_rephrased["prompt"])
+
+        # Group target refresh allows rotation inside group_items and rejects outside answers.
+        group_item = content.parse_item(
+            {
+                "type": "knowledge",
+                "title": "四大发明",
+                "text": "中国古代四大发明是造纸术、印刷术、火药和指南针。",
+            }
+        )
+        group_target = content.TargetSpec(
+            key="core:four_inventions",
+            dimension="core",
+            question_format="cloze",
+            spec={
+                "core_focus": "中国古代四大发明",
+                "concept_type": "group",
+                "answers": ["造纸术", "印刷术"],
+                "group_items": ["造纸术", "印刷术", "火药", "指南针"],
+            },
+        )
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "中国古代四大发明除造纸术和印刷术外，还包括___和___。",
+                "answers": ["火药", "指南针"],
+                "explanation": "四大发明包括造纸术、印刷术、火药和指南针。",
+            },
+        ):
+            g_rot, _ = content.render_card(
+                group_item,
+                group_target,
+                previous="中国古代四大发明除火药和指南针外，还包括___和___。",
+                llm=ai,
+            )
+        self.assertEqual(g_rot["answers"], ["火药", "指南针"])
+
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "古代科技成就有___和___。",
+                "answers": ["地动仪", "火药"],
+                "explanation": "越界。",
+            },
+        ):
+            with self.assertRaises(ai.ModelError):
+                content.render_card(
+                    group_item,
+                    group_target,
+                    previous="中国古代四大发明除火药和指南针外，还包括___和___。",
+                    llm=ai,
+                )
+
+        # Passage recitation refresh preserves anchored offsets, rejects moved blanks & unchanged prompt.
         poem = content.parse_item(
             {"type": "passage", "title": "诗", "text": "第一句。\n第二句。"}
         )
@@ -979,41 +1334,87 @@ class ContentStrategyTests(SimpleTestCase):
             with self.assertRaises(ai.ModelError):
                 content.render_card(poem, line1, previous=line1.card["prompt"], llm=ai)
 
-        # Same-target recitation rephrase preserves span while changing prompt wording.
+        # Repeated-line recitation refresh rejects paraphrased wrong occurrence and unchanged prompt,
+        # and accepts framing around the anchored masked excerpt.
+        repeated = content.parse_item({"type": "passage", "text": "微风。\n微风。"})
+        rep_line2 = content.plan_targets(repeated).targets[1]
+        for bad_recite in (
+            {
+                "prompt": "请补全上句：___。\n下句是：微风。",
+                "answers": ["微风"],
+                "explanation": "paraphrased wrong occurrence",
+            },
+            {
+                "prompt": rep_line2.card["prompt"],
+                "answers": ["微风"],
+                "explanation": "unchanged response",
+            },
+        ):
+            with patch("arena.ai.request_json", return_value=bad_recite):
+                with self.assertRaises(ai.ModelError):
+                    content.render_card(
+                        repeated, rep_line2, previous=rep_line2.card["prompt"], llm=ai
+                    )
+
         with patch(
             "arena.ai.request_json",
             return_value={
-                "prompt": "请根据下句“第二句。”补全上句：___。",
-                "answers": ["第一句"],
-                "explanation": "上句原文为「第一句」。",
+                "prompt": "请根据前句背诵空缺处：\n微风。\n___。",
+                "answers": ["微风"],
+                "explanation": "第二句原文为「微风」。",
             },
         ) as mock_recite:
             p_card, _ = content.render_card(
-                poem, line1, previous=line1.card["prompt"], llm=ai
+                repeated, rep_line2, previous=rep_line2.card["prompt"], llm=ai
             )
         sent_recite = json.loads(mock_recite.call_args[0][1][1]["content"])
-        self.assertEqual(sent_recite["anchored_prompt"], "___。\n第二句。")
-        self.assertEqual(p_card["answers"], ["第一句"])
-        self.assertNotEqual(p_card["prompt"], line1.card["prompt"])
-        self.assertEqual(p_card["prompt"], "请根据下句“第二句。”补全上句：___。")
+        self.assertEqual(sent_recite["anchored_prompt"], "微风。\n___。")
+        self.assertEqual(p_card["answers"], ["微风"])
+        self.assertIn("微风。\n___。", p_card["prompt"])
+        self.assertNotEqual(p_card["prompt"], rep_line2.card["prompt"])
 
-        # Repeated-line recitation refresh rejects blanking the wrong occurrence.
-        repeated = content.parse_item({"type": "passage", "text": "微风。\n微风。"})
-        rep_line2 = content.plan_targets(repeated).targets[1]
+        # Passage attribution rephrase enforces deterministic slot order and non-leaking cues.
+        jingye = content.parse_item(
+            {
+                "type": "passage",
+                "title": "静夜思",
+                "text": "床前明月光，\n疑是地上霜。",
+                "attribution": {"author": "李白", "period": "唐"},
+            }
+        )
+        jingye_attr = content.plan_targets(jingye).targets[-1]
+        for bad_order in (
+            {
+                "prompt": "《静夜思》的作者是___，他生活在___代。",
+                "answers": ["唐", "李白"],
+                "explanation": "raw blanks invert order",
+            },
+            {
+                "prompt": "《静夜思》的作者是{author}，他生活在{period}代。",
+                "answers": ["唐", "李白"],
+                "explanation": "swapped named slots",
+            },
+        ):
+            with patch("arena.ai.request_json", return_value=bad_order):
+                with self.assertRaises(ai.ModelError):
+                    content.render_card(
+                        jingye, jingye_attr, previous=jingye_attr.card["prompt"], llm=ai
+                    )
+
         with patch(
             "arena.ai.request_json",
             return_value={
-                "prompt": "___。\n微风。",
-                "answers": ["微风"],
-                "explanation": "wrong occurrence",
+                "prompt": "《静夜思》是{period}代诗人{author}的代表作。",
+                "answers": ["唐", "李白"],
+                "explanation": "唐代李白。",
             },
         ):
-            with self.assertRaises(ai.ModelError):
-                content.render_card(
-                    repeated, rep_line2, previous=rep_line2.card["prompt"], llm=ai
-                )
+            jy_rephrased, _ = content.render_card(
+                jingye, jingye_attr, previous=jingye_attr.card["prompt"], llm=ai
+            )
+        self.assertEqual(jy_rephrased["prompt"], "《静夜思》是___代诗人___的代表作。")
+        self.assertEqual(jy_rephrased["answers"], ["唐", "李白"])
 
-        # Passage attribution rephrase preserves tested fields and rejects leaking/changed fields.
         attr_item = content.parse_item(
             {
                 "type": "passage",
@@ -1026,7 +1427,7 @@ class ContentStrategyTests(SimpleTestCase):
         with patch(
             "arena.ai.request_json",
             return_value={
-                "prompt": "名句「学而时习之」出自典籍___。",
+                "prompt": "名句「学而时习之」出自典籍{source}。",
                 "answers": ["《论语》"],
                 "explanation": "出自《论语》。",
             },
@@ -1034,17 +1435,18 @@ class ContentStrategyTests(SimpleTestCase):
             rephrased_attr, _ = content.render_card(
                 attr_item, attr_target, previous=attr_target.card["prompt"], llm=ai
             )
+        self.assertEqual(rephrased_attr["prompt"], "名句「学而时习之」出自典籍___。")
         self.assertEqual(rephrased_attr["answers"], ["《论语》"])
         self.assertNotIn("论语", rephrased_attr["prompt"])
 
         for bad_attr in (
             {
-                "prompt": "《论语》出自___。",
+                "prompt": "《论语》出自{source}。",
                 "answers": ["《论语》"],
                 "explanation": "leaks answer",
             },
             {
-                "prompt": "「学而时习之」的作者是___。",
+                "prompt": "「学而时习之」的作者是{author}。",
                 "answers": ["孔子"],
                 "explanation": "changed field",
             },
@@ -1122,7 +1524,8 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertEqual(captured["role"], "voice")
         open_inst = captured["messages"][0]["content"]
         self.assertIn("all listed key_points", open_inst)
-        self.assertIn("retains the core meaning", open_inst)
+        self.assertIn("partial ONLY if the student retains the core meaning", open_inst)
+        self.assertIn("misses the core meaning", open_inst)
         sent_payload = json.loads(captured["messages"][1]["content"][0]["text"])
         self.assertEqual(sent_payload["reference"], open_card["reference"])
         self.assertEqual(sent_payload["key_points"], open_card["key_points"])

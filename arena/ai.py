@@ -247,8 +247,10 @@ DECOMPOSE_KNOWLEDGE_TASK = (
     "mainstream curriculum concepts (never split out illustrative examples, minor trivia, or "
     "redundant rephrasings of the same fact).\n"
     "- Each target must have a short stable ASCII slug `key`, a concrete non-empty `core_focus`, "
-    "`concept_type` ('single' with strictly 1 blank, or 'group' with 2–3 blanks), self-contained "
-    "`prompt` using `___`, `answers` matching blank count, and `explanation`.\n"
+    "`source_quote` (a short verbatim substring copied from source.text grounding that specific fact "
+    "and containing the tested answer), `concept_type` ('single' with strictly 1 blank, or 'group' "
+    "with 2–3 blanks; for 'group' with 4+ members also include `group_items` listing all members), "
+    "self-contained `prompt` using `___`, `answers` matching blank count, and `explanation`.\n"
     "Return ONLY a JSON object with keys: ignored_examples (array of excluded example/trivia "
     "phrases, possibly empty), targets (array of 1–4 target objects)."
 )
@@ -257,6 +259,11 @@ _DEDUP_STRIP_RE = re.compile(
     r"[\s，。！？；：、,.;:!?\"'“”‘’「」『』（）()《》<>【】\-_]+"
 )
 _BOOK_MARK_STRIP = "《》<>“”\"'‘’「」『』 \t\r\n"
+_PACKED_LIST_RE = re.compile(r"[、，,;；/|]|\band\b", re.I)
+_POLARITY_QUESTION_RE = re.compile(
+    r"(?:对不对|是不是|正不正确|正确不正确|准不准确|准确不准确|合不合理|合理不合理)"
+)
+_ATTRIBUTION_SLOT_RE = re.compile(r"\{(period|author|source)\}")
 
 
 def _norm_compare(text):
@@ -297,28 +304,25 @@ def _select_attribution_fields(attr):
     return [], []
 
 
-def _expected_attribution_answers(spec):
-    explicit = spec.get("expected_answers")
-    if (
-        isinstance(explicit, list)
-        and 1 <= len(explicit) <= 2
-        and all(isinstance(a, str) and a.strip() for a in explicit)
-    ):
-        return [a.strip() for a in explicit]
-    _, answers = _select_attribution_fields(spec.get("attribution"))
-    return answers
-
-
 def _check_open_qa_leaks(dimension, spec, prompt, reference, key_points):
-    norm_prompt = _norm_compare(prompt)
+    cleaned_prompt = _POLARITY_QUESTION_RE.sub("", prompt)
+    norm_prompt = _norm_compare(cleaned_prompt)
 
-    def _reject(candidates, allowed, min_len, msg):
+    def _strip_allowed(text, allowed_parts):
+        stripped = text
+        for part in sorted(allowed_parts, key=len, reverse=True):
+            norm_part = _norm_compare(part or "")
+            if len(norm_part) >= 2:
+                stripped = stripped.replace(norm_part, "\0")
+        return stripped
+
+    def _reject(candidates, allowed_norm, stripped_prompt, min_len, msg):
         for candidate in candidates:
             norm_cand = _norm_compare(candidate or "")
             if (
                 len(norm_cand) >= min_len
-                and norm_cand not in allowed
-                and norm_cand in norm_prompt
+                and norm_cand not in allowed_norm
+                and norm_cand in stripped_prompt
             ):
                 raise ModelError(msg)
 
@@ -328,47 +332,63 @@ def _check_open_qa_leaks(dimension, spec, prompt, reference, key_points):
             raise ModelError(
                 "The generated note question leaked the tested note_type in the prompt."
             )
-        allowed = _norm_compare(spec.get("original") or "")
-        _reject([reference], allowed, 6, "The generated note question leaked the answer in the prompt.")
+        orig = spec.get("original") or ""
+        allowed_norm = _norm_compare(orig)
+        stripped_prompt = _strip_allowed(norm_prompt, [orig])
+        _reject(
+            [reference],
+            allowed_norm,
+            stripped_prompt,
+            2,
+            "The generated note question leaked the answer in the prompt.",
+        )
         _reject(
             [spec.get("explanation") or ""],
-            allowed,
-            8,
+            allowed_norm,
+            stripped_prompt,
+            6,
             "The generated note question leaked the answer in the prompt.",
         )
         _reject(
             key_points,
-            allowed,
-            4,
+            allowed_norm,
+            stripped_prompt,
+            2,
             "The generated note question leaked a grading checkpoint in the prompt.",
         )
     elif dimension == "misconception":
         myth = (spec.get("myth") or "").strip()
         correction = (spec.get("correction") or "").strip()
         quotes = [q for q in (spec.get("evidence_quotes") or []) if isinstance(q, str)]
-        allowed = _norm_compare(" ".join([myth, *quotes]))
+        allowed_parts = [myth, *quotes]
+        allowed_norm = _norm_compare(" ".join(allowed_parts))
+        stripped_prompt = _strip_allowed(norm_prompt, allowed_parts)
         _reject(
             [correction],
-            allowed,
-            4,
+            allowed_norm,
+            stripped_prompt,
+            2,
             "The generated misconception question leaked the correction in the prompt.",
         )
         _reject(
             re.split(r"[，。；;！!？?\n]+", correction),
-            allowed,
-            6,
+            allowed_norm,
+            stripped_prompt,
+            4,
             "The generated misconception question leaked part of the correction in the prompt.",
         )
         _reject(
             [reference],
-            allowed,
-            6,
+            allowed_norm,
+            stripped_prompt,
+            2,
             "The generated misconception question leaked the reference answer in the prompt.",
         )
         _reject(
             key_points,
-            allowed,
-            5,
+            allowed_norm,
+            stripped_prompt,
+            2,
             "The generated misconception question leaked a grading checkpoint in the prompt.",
         )
 
@@ -405,12 +425,49 @@ def _validate_knowledge_atomicity(concept_type, answers):
         raise ModelError("A 'group' knowledge target must have 2 to 3 blanks.")
 
 
-def _validate_decomposed_targets(raw_targets):
+def _check_knowledge_cloze_quality(prompt, answers):
+    """Reject packed list answers and blanked answers leaked visibly in the prompt."""
+    seen_answers = set()
+    norm_prompt = _norm_compare(prompt)
+    for ans in answers:
+        if _PACKED_LIST_RE.search(ans):
+            raise ModelError(
+                "A knowledge cloze blank must not pack multiple list items into one answer."
+            )
+        norm_ans = _norm_compare(ans)
+        if not norm_ans:
+            raise ModelError("Knowledge cloze answers must contain meaningful text.")
+        if norm_ans in seen_answers:
+            raise ModelError("Knowledge cloze answers must be distinct across blanks.")
+        seen_answers.add(norm_ans)
+        if norm_ans.isascii():
+            if re.search(rf"\b{re.escape(ans.strip())}\b", prompt, flags=re.I):
+                raise ModelError("The generated knowledge prompt revealed a blanked answer.")
+        elif norm_ans in norm_prompt:
+            raise ModelError("The generated knowledge prompt revealed a blanked answer.")
+
+
+def _find_source_span(norm_source, norm_quote):
+    if not norm_source or not norm_quote:
+        return None
+    idx = norm_source.find(norm_quote)
+    if idx < 0:
+        return None
+    return (idx, idx + len(norm_quote))
+
+
+def _spans_overlap(a, b):
+    return a[0] < b[1] and b[0] < a[1]
+
+
+def _validate_decomposed_targets(raw_targets, *, source_text=""):
     if not isinstance(raw_targets, list) or not 1 <= len(raw_targets) <= 4:
         raise ModelError("The model did not return 1 to 4 valid knowledge targets.")
+    norm_source = _norm_compare(source_text or "")
     validated = []
     seen_focuses = set()
     seen_cards = set()
+    seen_grounded = []
     for entry in raw_targets:
         if not isinstance(entry, dict):
             raise ModelError("A decomposed knowledge target was malformed.")
@@ -430,24 +487,76 @@ def _validate_decomposed_targets(raw_targets):
         concept_type = concept_type.strip()
         question, answers, explanation = _validate_cloze_payload(entry, max_answers=3)
         _validate_knowledge_atomicity(concept_type, answers)
+        _check_knowledge_cloze_quality(question, answers)
+
         norm_focus = _norm_compare(core_focus)
-        card_sig = (_norm_compare(question), tuple(_norm_compare(a) for a in answers))
+        norm_answers = tuple(_norm_compare(a) for a in answers)
+        ans_set = frozenset(norm_answers)
+        card_sig = (_norm_compare(question), norm_answers)
         if norm_focus in seen_focuses:
             raise ModelError("Decomposed knowledge targets must have distinct core focuses.")
         if card_sig in seen_cards:
             raise ModelError("Decomposed knowledge targets must not duplicate the same card.")
+
+        source_quote = ""
+        raw_quote = entry.get("source_quote")
+        if norm_source:
+            if not isinstance(raw_quote, str) or not raw_quote.strip():
+                raise ModelError(
+                    "Each decomposed knowledge target requires a source_quote grounded in source text."
+                )
+            source_quote = raw_quote.strip()
+            norm_quote = _norm_compare(source_quote)
+            span = _find_source_span(norm_source, norm_quote)
+            if span is None:
+                raise ModelError(
+                    "Decomposed knowledge target source_quote must come from source text."
+                )
+            if not any(na in norm_quote for na in norm_answers):
+                raise ModelError(
+                    "Decomposed knowledge target source_quote must ground its tested answer."
+                )
+            for prev_span, prev_ans_set in seen_grounded:
+                if _spans_overlap(span, prev_span) and ans_set == prev_ans_set:
+                    raise ModelError(
+                        "Decomposed knowledge targets must not repeat the same source fact."
+                    )
+            seen_grounded.append((span, ans_set))
+        elif isinstance(raw_quote, str) and raw_quote.strip():
+            source_quote = raw_quote.strip()
+
+        raw_group_items = entry.get("group_items")
+        group_items = []
+        if concept_type == "group":
+            if raw_group_items is not None:
+                if not isinstance(raw_group_items, list) or not all(
+                    isinstance(x, str) and x.strip() for x in raw_group_items
+                ):
+                    raise ModelError("Knowledge group_items must be a list of non-empty strings.")
+                group_items = [x.strip() for x in raw_group_items]
+            if not group_items:
+                group_items = list(answers)
+            else:
+                group_norm = {_norm_compare(g) for g in group_items}
+                if not all(na in group_norm for na in norm_answers):
+                    raise ModelError(
+                        "Group target answers must be members of group_items."
+                    )
+
         seen_focuses.add(norm_focus)
         seen_cards.add(card_sig)
-        validated.append(
-            {
-                "key": str(entry.get("key") or "").strip(),
-                "core_focus": core_focus,
-                "concept_type": concept_type,
-                "prompt": question,
-                "answers": answers,
-                "explanation": explanation,
-            }
-        )
+        item_out = {
+            "key": str(entry.get("key") or "").strip(),
+            "core_focus": core_focus,
+            "concept_type": concept_type,
+            "source_quote": source_quote,
+            "prompt": question,
+            "answers": answers,
+            "explanation": explanation,
+        }
+        if group_items:
+            item_out["group_items"] = group_items
+        validated.append(item_out)
     return validated
 
 
@@ -466,7 +575,9 @@ def decompose_knowledge(source):
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
         ],
     )
-    validated = _validate_decomposed_targets(data.get("targets"))
+    validated = _validate_decomposed_targets(
+        data.get("targets"), source_text=(source or {}).get("text", "")
+    )
     _, card_model, effort = card_provider()
     meta = {
         "card_model": card_model,
@@ -478,50 +589,101 @@ def decompose_knowledge(source):
 
 
 def _resolve_recitation_anchor(text, spec):
-    """Resolve stored span & anchored prompt for a passage recitation target."""
+    """Resolve stored span & anchored masked excerpt for a passage recitation target."""
     span = spec.get("span")
     if not isinstance(span, str) or not span.strip():
         return None
     expected_span = span.strip()
     start = spec.get("start")
     end = spec.get("end")
-    if isinstance(start, int) and isinstance(end, int) and not isinstance(start, bool) and not isinstance(end, bool):
+    if (
+        isinstance(start, int)
+        and isinstance(end, int)
+        and not isinstance(start, bool)
+        and not isinstance(end, bool)
+    ):
         if not (0 <= start < end <= len(text) and text[start:end] == expected_span):
             raise ModelError("Target recitation offsets do not match the item text.")
         anchored = text[:start] + "___" + text[end:]
-        remaining = (text[:start] + "\0" + text[end:]).count(expected_span)
-        wrong_masks = [
-            text[: m.start()] + "___" + text[m.end() :]
-            for m in re.finditer(re.escape(expected_span), text)
-            if m.start() != start
-        ]
-        return expected_span, anchored, remaining, wrong_masks
+        return expected_span, anchored
     if expected_span in text and expected_span != text:
         idx = text.find(expected_span)
         anchored = text[:idx] + "___" + text[idx + len(expected_span) :]
-        remaining = max(0, text.count(expected_span) - 1)
-        return expected_span, anchored, remaining, []
-    return expected_span, "背诵原文：___", 0, []
+        return expected_span, anchored
+    return expected_span, "背诵原文：___"
 
 
-def _validate_recitation_card(text, spec, card):
-    """Ensure a rendered passage recitation card stays anchored to its target span."""
+def _validate_recitation_card(text, spec, card, *, previous=None):
+    """Ensure a rendered passage recitation card stays anchored to its target offsets."""
     anchor = _resolve_recitation_anchor(text, spec)
     if anchor is None:
         return
-    expected_span, _, remaining_occ, wrong_masks = anchor
+    expected_span, anchored_masked = anchor
     answers = card.get("answers") or []
     prompt = card.get("prompt", "")
     if answers != [expected_span]:
         raise ModelError("The generated passage answer did not match the target span.")
-    if prompt.strip() == "___":
-        raise ModelError("The generated passage prompt must include visible context.")
-    if prompt.count(expected_span) > remaining_occ:
-        raise ModelError("The generated passage prompt leaked the target span.")
-    if any(wm in prompt for wm in wrong_masks):
+    if anchored_masked not in prompt:
         raise ModelError(
-            "The generated passage prompt blanked a different occurrence than the target."
+            "The generated passage prompt did not preserve the target's anchored blank."
         )
+    prefix, suffix = prompt.split(anchored_masked, 1)
+    if "___" in prefix or "___" in suffix:
+        raise ModelError("The generated passage prompt contained an extra blank.")
+    if expected_span in prefix or expected_span in suffix:
+        raise ModelError("The generated passage framing leaked the target span.")
+    if previous and _norm_compare(prompt) == _norm_compare(previous):
+        raise ModelError("The refreshed passage prompt did not change wording.")
+
+
+def _validate_knowledge_target_refresh(spec, card, *, previous=None):
+    """Verify a refreshed knowledge card stays on the assigned fact or group."""
+    prompt = card["prompt"]
+    answers = card["answers"]
+    _check_knowledge_cloze_quality(prompt, answers)
+    concept_type = spec.get("concept_type")
+    if concept_type in ("single", "group"):
+        _validate_knowledge_atomicity(concept_type, answers)
+    if concept_type == "single":
+        expected = spec.get("answers") or []
+        if expected and _norm_compare(answers[0]) != _norm_compare(expected[0]):
+            raise ModelError(
+                "The refreshed knowledge card switched away from the assigned target."
+            )
+    elif concept_type == "group":
+        members = spec.get("group_items") or spec.get("answers") or []
+        if members:
+            allowed = {_norm_compare(m) for m in members if isinstance(m, str) and m.strip()}
+            if not all(_norm_compare(a) in allowed for a in answers):
+                raise ModelError(
+                    "The refreshed group card included answers outside the assigned group."
+                )
+    if previous and _norm_compare(prompt) == _norm_compare(previous):
+        raise ModelError("The refreshed knowledge prompt did not change wording.")
+
+
+def _validate_attribution_slot_prompt(raw_prompt, tested_fields, expected_answers):
+    """Substitute ordered {period}/{author}/{source} slots into ___ deterministically."""
+    if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+        raise ModelError("The generated attribution prompt was empty.")
+    if "___" in raw_prompt:
+        raise ModelError(
+            "Attribution rephrase must use named {period}/{author}/{source} slots in order."
+        )
+    matches = list(_ATTRIBUTION_SLOT_RE.finditer(raw_prompt))
+    found_fields = [m.group(1) for m in matches]
+    if found_fields != tested_fields:
+        raise ModelError(
+            "The generated attribution prompt did not keep the target slots in order."
+        )
+    rendered = _ATTRIBUTION_SLOT_RE.sub("___", raw_prompt).strip()
+    if rendered.count("___") != len(expected_answers):
+        raise ModelError("The generated attribution prompt blank count was invalid.")
+    if _prompt_reveals_attribution(rendered, expected_answers):
+        raise ModelError("The generated attribution prompt revealed an answer.")
+    if not any(ch.isalnum() for ch in rendered.replace("___", "")):
+        raise ModelError("The generated attribution prompt must include a visible cue.")
+    return rendered
 
 
 def render_target_card(kind, item_context, target_spec, *, previous=None):
@@ -543,6 +705,7 @@ def render_target_card(kind, item_context, target_spec, *, previous=None):
     }
 
     recitation_anchor = None
+    tested_attr_fields = []
     expected_attr_answers = []
 
     if q_format == "open_qa":
@@ -551,46 +714,57 @@ def render_target_card(kind, item_context, target_spec, *, previous=None):
                 "Write ONE concise natural open-ended oral question (answerable aloud in 30 seconds) "
                 "testing the grammatical structure or rhetorical device described in target.spec. "
                 "Include the work title and relevant original sentence in the prompt for context. "
-                "NEVER leak target.spec.note_type or the exact answer inside the prompt. "
-                "Do NOT use ___ blanks. Return ONLY a JSON object with keys: prompt (string), "
-                "reference (concise 1–2 sentence ideal spoken answer), key_points (required array of "
-                "1–3 concise grading checkpoints), explanation (short explanation in the source language)."
+                "Ask for the textual basis/marker whenever it is part of key_points so the prompt "
+                "and grading rubric agree. NEVER leak target.spec.note_type, the reference answer, "
+                "or any grading checkpoint inside the prompt. Do NOT use ___ blanks. Return ONLY a "
+                "JSON object with keys: prompt (string), reference (concise 1–2 sentence ideal spoken "
+                "answer), key_points (required array of 1–3 concise grading checkpoints), explanation "
+                "(short explanation in the source language)."
             )
         elif dimension == "misconception":
             task = (
                 "Write ONE concise natural open-ended oral misconception-check question (answerable "
                 "aloud in 30 seconds) based strictly on target.spec.myth and target.spec.correction. "
                 "Include the work title and relevant quote/context in the prompt so it is self-contained. "
-                "Ask whether the misconception is right and why, without giving away the correction in "
-                "the prompt. Do NOT use ___ blanks. Return ONLY a JSON object with keys: prompt (string), "
-                "reference (concise 1–2 sentence ideal spoken answer), key_points (required array of "
-                "1–3 concise grading checkpoints), explanation (short explanation in the source language)."
+                "Ask whether the misconception is right and why, without giving away the correction or "
+                "grading checkpoints in the prompt. Do NOT use ___ blanks. Return ONLY a JSON object "
+                "with keys: prompt (string), reference (concise 1–2 sentence ideal spoken answer), "
+                "key_points (required array of 1–3 concise grading checkpoints), explanation (short "
+                "explanation in the source language)."
+            )
+        elif kind == "classical" and dimension == "unit_translation":
+            task = (
+                "Rephrase ONLY the question wording asking the learner to translate the exact "
+                "assigned unit target.spec.original into modern Chinese. Keep target.spec.original "
+                "verbatim in prompt, do NOT switch to any other unit, do NOT reveal "
+                "target.spec.translation in prompt, and keep reference equal to "
+                "target.spec.translation. Do NOT use ___ blanks. Return ONLY a JSON object with "
+                "keys: prompt, reference, key_points, explanation."
             )
         else:
             task = (
                 "Write ONE concise natural open-ended oral question (answerable aloud in 30 seconds) "
-                "strictly testing target.spec using only supplied facts. Include the work title and "
-                "relevant quote/context in the prompt. Do NOT use ___ blanks. Return ONLY a JSON object "
-                "with keys: prompt (string), reference (concise 1–2 sentence ideal spoken answer), "
+                "strictly testing target.spec using only supplied facts, keeping the exact assigned "
+                "target focus and grading reference unchanged. Include the work title and relevant "
+                "quote/context in the prompt. Do NOT use ___ blanks. Return ONLY a JSON object with "
+                "keys: prompt (string), reference (concise 1–2 sentence ideal spoken answer), "
                 "key_points (array of 0–4 concise grading checkpoints), explanation (short explanation "
                 "in the source language)."
             )
         if previous:
-            task += " Rephrase clearly so the wording differs from previous_prompt while testing the same target."
+            task += " Rephrase clearly so the wording differs from previous_prompt while testing the exact same target."
     elif kind == "passage" and dimension == "recitation":
         text = item_context.get("text", "")
         recitation_anchor = _resolve_recitation_anchor(text, spec)
         if recitation_anchor is not None:
             user_payload["anchored_prompt"] = recitation_anchor[1]
             task = (
-                "For verbatim recall of this assigned passage target, you MUST preserve target.spec.span "
-                "as the sole exact answer (`answers` must equal `[target.spec.span]`). Do NOT switch to "
-                "another sentence or span of item.text. Keep the blank anchored to anchored_prompt's "
-                "position while rephrasing the framing or contextual cue naturally compared to "
-                "previous_prompt, using exactly one ___ placeholder and without revealing the blanked span. "
-                "Return ONLY a JSON object with keys: prompt (using exactly one ___), answers "
-                "(1-element array equal to [target.spec.span]), explanation (short explanation in the "
-                "source language)."
+                "For verbatim recall of this assigned passage target, keep `anchored_prompt` "
+                "VERBATIM inside `prompt` and preserve `target.spec.span` as the sole exact answer "
+                "(`answers` must equal `[target.spec.span]`). Only add or vary brief framing wording "
+                "around `anchored_prompt` so `prompt` differs from `previous_prompt`, without adding "
+                "extra blanks or revealing `target.spec.span` in the framing. Return ONLY a JSON "
+                "object with keys: prompt, answers, explanation."
             )
         else:
             task = (
@@ -600,41 +774,52 @@ def render_target_card(kind, item_context, target_spec, *, previous=None):
                 "(array of 1 non-empty string), explanation (short explanation in the source language)."
             )
     elif kind == "passage" and dimension == "attribution":
-        expected_attr_answers = _expected_attribution_answers(spec)
-        if expected_attr_answers:
-            user_payload["expected_answers"] = expected_attr_answers
+        tested_attr_fields, expected_attr_answers = _select_attribution_fields(
+            spec.get("attribution")
+        )
+        slot_tokens = [f"{{{f}}}" for f in tested_attr_fields]
+        user_payload["slot_order"] = slot_tokens
+        user_payload["expected_answers"] = expected_attr_answers
         task = (
             "Write ONE concise attribution cloze question testing ONLY the assigned attribution fields "
-            "in target.spec. Preserve expected_answers verbatim and in order (`answers` must equal "
-            "expected_answers, using 1 or 2 ___ blanks). Pick a cue (work title or short excerpt from "
+            f"in this exact order: {' then '.join(slot_tokens)}. Use the literal named placeholders "
+            f"{', '.join(slot_tokens)} in prompt (NOT ___) in that exact order so the application can "
+            "place the blanks deterministically. Pick a cue (work title or non-leaking excerpt from "
             "item.text) that NEVER reveals any answer. Return ONLY a JSON object with keys: prompt "
-            "(using exactly ___ per blank), answers (ordered array matching expected_answers), "
+            "(using the named placeholders in order), answers (ordered array matching expected_answers), "
             "explanation (short explanation in the source language)."
         )
         if previous:
             task += (
-                " Rephrase the prompt naturally compared to previous_prompt while preserving the exact "
-                "same tested attribution fields and answers."
+                " Rephrase the prompt wording naturally compared to previous_prompt while keeping "
+                "the exact same slots in order."
             )
     else:
         concept_type = spec.get("concept_type") if kind == "knowledge" else None
         if concept_type == "single":
-            blank_rule = "strictly 1 blank"
+            blank_rule = (
+                "strictly 1 blank keeping the exact assigned answer in target.spec.answers"
+            )
         elif concept_type == "group":
-            blank_rule = "2 to 3 blanks"
+            blank_rule = (
+                "2 to 3 blanks drawn ONLY from target.spec.group_items (you may rotate which "
+                "members of that group are blanked vs. shown)"
+            )
         else:
             blank_rule = "at most 3 blank(s)"
         task = (
-            KNOWLEDGE_TASK
-            + f"\nFocus strictly on the single assigned target in target.spec (using {blank_rule}). "
-            "Return ONLY a JSON object with keys: prompt (self-contained cloze using "
-            "exactly ___ for each blank), answers (ordered array of concise non-empty strings), "
-            "explanation (short explanation in the source language)."
+            "You are rephrasing ONE already-assigned flashcard target (`target.spec`). "
+            "Do NOT switch to any other concept or fact from the source.\n"
+            + _KNOWLEDGE_CARD_RULES
+            + f"\nFocus strictly on target.spec ({blank_rule}). Return ONLY a JSON object with "
+            "keys: prompt (self-contained cloze using exactly ___ for each blank), answers "
+            "(ordered array of concise non-empty strings), explanation (short explanation in the "
+            "source language)."
         )
         if previous:
             task += (
-                " Rephrase the prompt naturally compared to previous_prompt while keeping the exact "
-                "same core target."
+                " Rephrase the prompt wording naturally so it differs from previous_prompt while "
+                "testing the exact same target."
             )
 
     system_prompt = (
@@ -683,6 +868,8 @@ def render_target_card(kind, item_context, target_spec, *, previous=None):
             )
         question_clean = question.strip()
         reference_clean = reference.strip()
+        if previous and _norm_compare(question_clean) == _norm_compare(previous):
+            raise ModelError("The refreshed open Q&A prompt did not change wording.")
         _check_open_qa_leaks(
             dimension, spec, question_clean, reference_clean, cleaned_points
         )
@@ -707,7 +894,7 @@ def render_target_card(kind, item_context, target_spec, *, previous=None):
                 "answers": answers,
                 "explanation": explanation,
             }
-            _validate_recitation_card(text, spec, card)
+            _validate_recitation_card(text, spec, card, previous=previous)
             return card, meta
         answers = data.get("answers")
         explanation = data.get("explanation")
@@ -736,35 +923,46 @@ def render_target_card(kind, item_context, target_spec, *, previous=None):
         )
 
     if kind == "passage" and dimension == "attribution":
-        question, answers, explanation = _validate_cloze_payload(data, max_answers=2)
-        if expected_attr_answers and answers != expected_attr_answers:
-            raise ModelError(
-                "The generated attribution card did not preserve the target attribution fields."
-            )
-        if _prompt_reveals_attribution(question, answers):
-            raise ModelError("The generated attribution prompt revealed an answer.")
+        explanation = data.get("explanation")
+        if not isinstance(explanation, str) or not explanation.strip():
+            raise ModelError("The generated attribution explanation was incomplete.")
+        raw_answers = data.get("answers")
+        if raw_answers is not None:
+            if (
+                not isinstance(raw_answers, list)
+                or not all(isinstance(a, str) and a.strip() for a in raw_answers)
+                or [a.strip() for a in raw_answers] != expected_attr_answers
+            ):
+                raise ModelError(
+                    "The generated attribution card did not preserve the target attribution fields."
+                )
+        rendered_prompt = _validate_attribution_slot_prompt(
+            data.get("prompt"), tested_attr_fields, expected_attr_answers
+        )
+        if previous and _norm_compare(rendered_prompt) == _norm_compare(previous):
+            raise ModelError("The refreshed attribution prompt did not change wording.")
         return (
             {
                 "format": "cloze",
-                "prompt": question,
-                "answers": answers,
-                "explanation": explanation,
+                "prompt": rendered_prompt,
+                "answers": list(expected_attr_answers),
+                "explanation": explanation.strip(),
             },
             meta,
         )
 
     question, answers, explanation = _validate_cloze_payload(data, max_answers=3)
-    if kind == "knowledge" and spec.get("concept_type") in ("single", "group"):
-        _validate_knowledge_atomicity(spec["concept_type"], answers)
-    return (
-        {
-            "format": "cloze",
-            "prompt": question,
-            "answers": answers,
-            "explanation": explanation,
-        },
-        meta,
-    )
+    card = {
+        "format": "cloze",
+        "prompt": question,
+        "answers": answers,
+        "explanation": explanation,
+    }
+    if kind == "knowledge":
+        _validate_knowledge_target_refresh(spec, card, previous=previous)
+    elif previous and _norm_compare(question) == _norm_compare(previous):
+        raise ModelError("The refreshed prompt did not change wording.")
+    return card, meta
 
 
 def check_wav(audio):
@@ -808,10 +1006,10 @@ _OPEN_QA_JUDGE_RULE = (
     "Compare the student's spoken answer against the reference answer and key_points. Accept "
     "equivalent natural spoken phrasing and acoustically indistinguishable homophones. Return "
     "complete ONLY if the student covers the required meaning of the reference AND all listed "
-    "key_points (when key_points is non-empty); return partial if the student retains the core "
-    "meaning or covers part of the required key points while omitting other key points or "
-    "secondary details; return incorrect if the answer is wrong, contradicts the reference, "
-    "misses the core meaning and key points, or is silent."
+    "key_points (when key_points is non-empty); return partial ONLY if the student retains the "
+    "core meaning of the reference while omitting some listed key_points or secondary details; "
+    "return incorrect if the answer is wrong, contradicts the reference, misses the core meaning "
+    "(even if it mentions a minor detail), or is silent."
 )
 
 
