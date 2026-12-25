@@ -598,13 +598,19 @@ def export_sqlite_items(db_path):
         }
         if "target_id" in card_columns:
             sql = """
-            SELECT i.id, c.name, i.title, i.text, card.content
+            SELECT i.id, c.name, i.title, i.text,
+                   (
+                       SELECT card.content
+                       FROM arena_target t
+                       JOIN arena_card card ON card.target_id = t.id AND card.active = 1
+                       WHERE t.item_id = i.id AND t.archived = 0
+                       ORDER BY t."order", t.id
+                       LIMIT 1
+                   ) AS content
             FROM arena_item i
             JOIN arena_collection c ON c.id = i.collection_id
-            LEFT JOIN arena_target t ON t.item_id = i.id AND t.archived = 0
-            LEFT JOIN arena_card card ON card.target_id = t.id AND card.active = 1
             WHERE i.archived = 0 AND i.kind = 'knowledge'
-            ORDER BY i.id, t."order", t.id
+            ORDER BY i.id
             """
         else:
             sql = """

@@ -67,9 +67,6 @@ class Target(models.Model):
 
 
 def ensure_default_target(item):
-    target = item.targets.order_by("order", "id").first()
-    if target is not None:
-        return target
     target, _ = Target.objects.get_or_create(
         item=item,
         key="legacy:default",

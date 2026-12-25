@@ -9,7 +9,7 @@ from django.db.models import Count, Q
 from django.views.decorators.csrf import csrf_exempt
 
 from .common import Problem, endpoint, integer, string
-from .models import Card, Collection, Item, Job, Target, ensure_default_target
+from .models import Card, Collection, Item, Job, ensure_default_target
 
 
 def collection_rows():
@@ -61,8 +61,9 @@ def library(request):
     cards = {}
     for c in (
         Card.objects.select_related("target")
-        .filter(target__item__in=rows, target__archived=False, active=True)
-        .order_by("target__order", "target_id", "id")
+        .filter(target__item__in=rows, active=True)
+        .filter(Q(target__archived=False) | Q(target__item__archived=True))
+        .order_by("target__archived", "target__order", "target_id", "id")
     ):
         cards.setdefault(c.target.item_id, c)
     items = []
@@ -145,13 +146,7 @@ def import_rows(d, rows):
                     defaults={"title": title},
                 )
                 if created:
-                    target = Target.objects.create(
-                        item=item,
-                        key="legacy:default",
-                        dimension="recitation" if kind == "passage" else "core",
-                        question_format="cloze",
-                        revision=item.revision,
-                    )
+                    target = ensure_default_target(item)
                     Job.objects.create(
                         kind="card",
                         item=item,

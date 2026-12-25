@@ -41,9 +41,9 @@ def backfill_default_targets(apps, schema_editor):
         Job.objects.using(db_alias).filter(
             item_id=item_id, round_id__isnull=True
         ).update(kind="card", target_id=target_id)
-        Job.objects.using(db_alias).filter(
-            item_id=item_id, round_id__isnull=False
-        ).update(kind="duel", target_id=target_id)
+        Job.objects.using(db_alias).filter(round__item_id=item_id).update(
+            kind="duel", target_id=target_id
+        )
 
 
 class Migration(migrations.Migration):
