@@ -29,7 +29,7 @@ export async function studySetup(root, preselect = {}) {
   render(
     root,
     heading('Study') +
-      `<div class="narrow panel"><h2 data-msg>Choose your practice set</h2><p class="muted" data-msg>Due reviews come first, filled randomly from new items and shuffled.</p><form id="setup">${scopePicker(lib.collections, { allowItems: true })}${lib.collections.length ? field('Questions', '<input type="number" min="1" max="100" name="count" value="20" required>') : ''}<div class="actions"><button class="accent" data-msg>Start studying</button>${current.prompt ? '<a class="btn secondary" href="#practice" data-msg>Resume session</a>' : ''}</div></form></div>`
+      `<div class="narrow panel"><h2 data-msg>Choose your practice set</h2><p class="muted" data-msg>Due reviews come first, filled randomly from new items and shuffled.</p><form id="setup">${scopePicker(lib.collections)}${lib.collections.length ? field('Questions', '<input type="number" min="1" max="100" name="count" value="20" required>') : ''}<div class="actions"><button class="accent" data-msg>Start studying</button>${current.prompt ? '<a class="btn secondary" href="#practice" data-msg>Resume session</a>' : ''}</div></form></div>`
   );
   const form = root.querySelector('#setup');
   const picker = bindScopePicker(form);

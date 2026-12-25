@@ -1161,4 +1161,13 @@ button.full {
   gap: 0.5rem;
   align-items: center;
   margin-top: 0.35rem;
+  min-width: 0;
+  max-width: 100%;
+}
+.item-meta code,
+.snapshot-box code {
+  font: 0.78rem var(--mono);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  word-break: break-all;
 }

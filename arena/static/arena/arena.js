@@ -48,7 +48,7 @@ export async function arena(root, signal) {
   render(
     root,
     heading('Duel arena') +
-      `<div id="active-rooms"></div><div class="columns"><section class="panel"><h2 data-msg>Set up a duel</h2><form id="join">${scopePicker(home.collections, { allowItems: true })}
+      `<div id="active-rooms"></div><div class="columns"><section class="panel"><h2 data-msg>Set up a duel</h2><form id="join">${scopePicker(home.collections)}
     ${field('Play mode', '<select name="mode"><option value="match" data-msg>Random matchmaking</option><option value="invite" data-msg>Invite a player</option></select>')}
     <div id="mode-fields"></div><button class="accent" id="join-button" data-msg>Find a match</button></form></section><aside class="stack"><section class="panel"><p class="eyebrow" data-msg>Head to head</p><h2 data-msg>How to score</h2><p data-msg>Answer the same fill-in or open-ended question in 30 seconds. The earliest adjusted stop time wins the point: knowledge and classical answers allow a 3s partial penalty, while passages require a complete answer.</p><p class="muted" data-msg>Win the match to earn one medal. A tie awards none.</p></section><section><div class="section-head"><h2 data-msg>Recent matches</h2></div><div class="list" id="history"></div></section></aside></div>`
   );
@@ -136,12 +136,23 @@ export async function arena(root, signal) {
   formAction(
     '#join',
     async () => {
-      const invite = form.elements.mode.value === 'invite';
+      const mode = form.elements.mode.value;
+      const invite = mode === 'invite';
       const scopeData = invite ? await picker.payload() : { collections: selected(form) };
-      const result = await api('arena/enter', {
-        ...Object.fromEntries(new FormData(form)),
-        ...scopeData
-      });
+      const body = invite
+        ? {
+            mode,
+            player: form.elements.player.value,
+            size: form.elements.size.value,
+            ...scopeData
+          }
+        : {
+            mode,
+            minimum: form.elements.minimum.value,
+            maximum: form.elements.maximum.value,
+            ...scopeData
+          };
+      const result = await api('arena/enter', body);
       if (result.room) go('room/' + result.room);
       else await refresh();
     },

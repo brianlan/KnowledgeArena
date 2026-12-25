@@ -4785,8 +4785,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.assertLessEqual(second.evaluate("document.documentElement.scrollWidth"), 390)
 
         first.locator("#ready").click()
+        self.expect(first.locator("#ready")).to_have_count(0)
         second.locator("#ready").click()
-        self.expect(first.locator("#speak")).to_be_visible()
+        self.expect(second.locator("#ready")).to_have_count(0)
+        self.expect(first.locator("#speak")).to_be_visible(timeout=10000)
         self.expect(first.locator(".study-card .blank")).to_have_count(0)
         self.expect(first.locator(".question")).to_contain_text("<b>safe</b>")
         self.expect(first.locator(".eyebrow")).to_contain_text("主旨情感")
@@ -4943,4 +4945,255 @@ comprehension:
         self.expect(fb_card).to_have_count(1)
         self.expect(fb_card).to_contain_text("问题表述不清楚")
         self.expect(fb_card).to_contain_text("参考答案")
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
+
+    def test_invite_unchanged_item_list_and_match_body_omit_raw_items(self):
+        extra = Item.objects.create(
+            collection=self.collection,
+            kind="knowledge",
+            title="Second item",
+            text="Second text for invite scope test.",
+        )
+        Card.objects.create(target=ensure_default_target(extra), content=self.content)
+        self.open_browser()
+        page = self.page(self.live_server_url, 1280)
+        self.login(page, self.admin)
+        captured = []
+
+        def capture_enter(route):
+            captured.append(json.loads(route.request.post_data or "{}"))
+            route.continue_()
+
+        page.route("**/api/arena/enter", capture_enter)
+        self.addCleanup(lambda: page.unroute("**/api/arena/enter"))
+        page.evaluate("location.hash = 'arena'")
+        page.locator('select[name="mode"]').select_option("invite")
+        page.locator("details.scope-items > summary").click()
+        self.expect(page.locator(f'input[name="items"][value="{extra.pk}"]')).to_be_checked()
+        page.locator('select[name="player"]').select_option(str(self.student.pk))
+        page.locator('input[name="size"]').fill("1")
+        page.locator("#join-button").click()
+        self.expect(page).to_have_url(re.compile(r"#room/\d+$"))
+        self.assertEqual(len(captured), 1)
+        self.assertNotIn("items", captured[0])
+        self.assertEqual(captured[0]["collections"], [self.collection.pk])
+
+        # Switching back to matchmaking after narrowing in invite omits items too.
+        page.evaluate("location.hash = 'arena'")
+        page.locator('select[name="mode"]').select_option("invite")
+        page.locator("details.scope-items > summary").click()
+        self.expect(page.locator(f'input[name="items"][value="{extra.pk}"]')).to_be_checked()
+        page.locator(f'input[name="items"][value="{extra.pk}"]').uncheck()
+        page.locator('select[name="mode"]').select_option("match")
+        self.expect(page.locator("details.scope-items")).to_be_hidden()
+        page.locator("#join-button").click()
+        self.expect(page.locator("#leave")).to_be_visible()
+        self.assertEqual(len(captured), 2)
+        self.assertNotIn("items", captured[1])
+
+    def test_study_item_preselect_stale_singleton_and_delayed_load(self):
+        archived = Item.objects.create(
+            collection=self.collection,
+            kind="knowledge",
+            title="Archived",
+            text="Old item",
+            archived=True,
+        )
+        self.open_browser()
+        page = self.page(self.live_server_url, 390)
+        self.login(page, self.student)
+
+        # (a) Stale / archived #study/item/<id> unchecks collections and refuses to start.
+        page.evaluate(f"location.hash = 'study/item/{archived.pk}'")
+        self.expect(page.locator("#notice")).to_contain_text("找不到该条目")
+        self.expect(page.locator('input[name="collections"]:checked')).to_have_count(0)
+        page.locator("#setup button.accent").click()
+        self.expect(page).to_have_url(re.compile(rf"#study/item/{archived.pk}$"))
+
+        # (b) Singleton collection keeps items=[self.item.pk] even after a second item is added.
+        start_bodies = []
+
+        def capture_start(route):
+            start_bodies.append(json.loads(route.request.post_data or "{}"))
+            route.continue_()
+
+        page.route("**/api/study/start", capture_start)
+        self.addCleanup(lambda: page.unroute("**/api/study/start"))
+        page.evaluate(f"location.hash = 'study/item/{self.item.pk}'")
+        self.expect(page.locator(f'input[name="items"][value="{self.item.pk}"]')).to_be_checked()
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+
+        def add_second():
+            extra = Item.objects.create(
+                collection=self.collection, kind="knowledge", title="Late item", text="Late text"
+            )
+            Card.objects.create(target=ensure_default_target(extra), content=self.content)
+            return extra.pk
+
+        extra_pk = writer.submit(add_second).result()
+        page.locator("#setup button.accent").click()
+        self.expect(page).to_have_url(re.compile(r"#practice$"))
+        self.assertEqual(start_bodies[-1]["items"], [self.item.pk])
+        self.expect(page.locator(".meta")).to_have_text("第 1 张，共 1 张")
+
+        # (c) Delayed per-collection load cannot overwrite an explicit single-item pin.
+        held = []
+
+        def delay_col_items(route):
+            if "collection=" in route.request.url:
+                held.append((route, route.fetch()))
+                return
+            route.continue_()
+
+        page.route("**/api/scope/items*", delay_col_items)
+        self.addCleanup(lambda: page.unroute("**/api/scope/items*"))
+        page.evaluate("location.hash = 'study'")
+        page.locator("details.scope-items > summary").click()
+        deadline = time.time() + 5
+        while not held and time.time() < deadline:
+            page.wait_for_timeout(50)
+        self.assertTrue(held)
+        page.evaluate(f"location.hash = 'study/item/{self.item.pk}'")
+        self.expect(page.locator(f'input[name="items"][value="{self.item.pk}"]')).to_be_checked()
+        self.expect(page.locator(f'input[name="items"][value="{extra_pk}"]')).not_to_be_checked()
+        held[0][0].fulfill(response=held[0][1])
+        page.wait_for_timeout(200)
+        self.expect(page.locator(f'input[name="items"][value="{extra_pk}"]')).not_to_be_checked()
+
+    def test_upload_errors_format_badges_source_limit_and_mobile_long_key(self):
+        import tempfile
+
+        self.open_browser()
+        page = self.page(self.live_server_url, 390)
+        self.login(page, self.admin)
+
+        # Picker error is localized in zh-CN (not raw English).
+        def fail_scope(route):
+            if "collection=" in route.request.url:
+                route.fulfill(
+                    status=400,
+                    content_type="application/json",
+                    body=json.dumps({"error": "A selected collection is unavailable."}),
+                )
+                return
+            route.continue_()
+
+        page.route("**/api/scope/items*", fail_scope)
+        page.evaluate("location.hash = 'study'")
+        page.locator("details.scope-items > summary").click()
+        self.expect(page.locator(".scope-item-list")).to_contain_text("所选知识集中有一项不可用。")
+        page.unroute("**/api/scope/items*")
+
+        # JSON upload errors (missing source_id & non-object source) localize cleanly.
+        page.evaluate("location.hash = 'admin'")
+        page.locator('#import select[name="format"]').select_option("classical")
+        for payload_obj, expected_zh in (
+            (
+                {"type": "classical", "translation": {}, "comprehension": {}},
+                "请输入有效的篇目 ID（最多 120 个字符）。",
+            ),
+            (
+                {
+                    "type": "classical",
+                    "source_id": "bad_src_37",
+                    "source": "not-an-object",
+                    "translation": {
+                        "source_id": "bad_src_37",
+                        "category": "古诗词",
+                        "title": "X",
+                        "units": [{"id": 1, "original": "x", "translation": "y"}],
+                    },
+                    "comprehension": {
+                        "source_id": "bad_src_37",
+                        "category": "古诗词",
+                        "title": "X",
+                        "theme": {"core": "c"},
+                    },
+                },
+                "古诗文 source 必须是对象。",
+            ),
+        ):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
+                json.dump(payload_obj, tmp, ensure_ascii=False)
+                tmp_path = tmp.name
+            self.addCleanup(lambda p=tmp_path: os.path.exists(p) and os.unlink(p))
+            page.locator('#import input[type="file"]').set_input_files(tmp_path)
+            self.expect(page.locator("#import button.accent")).to_be_enabled()
+            page.locator("#import button.accent").click()
+            self.expect(page.locator("#notice")).to_contain_text(expected_zh)
+
+        # Passage Source maxlength=120 matches backend on both import and edit.
+        page.locator('#import select[name="format"]').select_option("passage")
+        self.expect(page.locator('#import input[name="source"]')).to_have_attribute("maxlength", "120")
+        page.locator('#import input[name="title"]').fill("源长度测试")
+        page.locator('#import input[name="source"]').fill("S" * 120)
+        page.locator('#import textarea[name="text"]').fill("第一句，\n第二句。")
+        page.locator("#import button.accent").click()
+        self.expect(page.locator("#report")).to_contain_text("已将 1 条加入出题队列")
+        page.evaluate("location.hash = 'manage'")
+        page.locator("details:has(> summary:text('编辑条目')) > summary").first.click()
+        self.expect(page.locator('.edit input[name="source"]')).to_have_attribute("maxlength", "120")
+
+        # 64-char target key wraps on 390px mobile and format badges localize.
+        long_key = "gloss:" + "a" * 58
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+
+        def seed_long_key():
+            it = Item.objects.create(
+                collection=self.collection,
+                kind="classical",
+                title="长键测试",
+                text="原文",
+                payload={"genre": "poem", "source_id": "longkey_37"},
+            )
+            tgt = Target.objects.create(
+                item=it, key=long_key, dimension="theme", question_format="open_qa"
+            )
+            card = Card.objects.create(
+                target=tgt,
+                content={
+                    "format": "open_qa",
+                    "prompt": "问题？",
+                    "reference": "答案。",
+                    "key_points": [],
+                    "explanation": "解释。",
+                },
+            )
+            Feedback.objects.create(
+                user=self.student,
+                item=it,
+                target=tgt,
+                scene="study",
+                card=card,
+                categories=["question"],
+                reasons=["unclear_question"],
+                categories_csv=",question,",
+                reasons_csv=",unclear_question,",
+                snapshot={
+                    "scene": "study",
+                    "target": {
+                        "id": tgt.pk,
+                        "key": long_key,
+                        "dimension": "theme",
+                        "question_format": "open_qa",
+                    },
+                    "content": card.content,
+                },
+            )
+            return it.pk
+
+        it_pk = writer.submit(seed_long_key).result()
+        page.reload()
+        entry = page.locator(f".entry[data-id='{it_pk}']")
+        entry.locator("details.targets-panel > summary").click()
+        self.expect(entry.locator(".target-row")).to_contain_text("口答题")
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
+        page.evaluate("location.hash = 'feedback'")
+        fb_card = page.locator(".fb-card")
+        self.expect(fb_card).to_contain_text("口答题")
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
+        self.switch(page, "en")
+        self.expect(fb_card).to_contain_text("Open Q&A")
         self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)

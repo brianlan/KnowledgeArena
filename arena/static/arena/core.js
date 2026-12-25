@@ -41,17 +41,16 @@ export async function api(path, body, signal) {
   }
   return data;
 }
-export function scopePicker(collections, { allowItems = false } = {}) {
+export function scopePicker(collections) {
   if (!collections.length)
     return '<p class="muted" data-msg>Your administrator can add collections in Manage.</p>';
   return (
     '<fieldset class="scope"><legend data-msg>Collections</legend><button type="button" class="link all-collections" data-msg>Clear selection</button>' +
     collections
-      .map((c) => {
-        const row = `<label class="check"><input type="checkbox" name="collections" value="${c.id}" checked><span>${esc(c.name)}</span><small>${msg('{count} ready', { count: c.ready })}</small></label>`;
-        if (!allowItems) return row;
-        return `<div class="scope-collection" data-collection="${c.id}">${row}<details class="scope-items" data-collection="${c.id}"><summary data-msg>Narrow items</summary><div class="scope-item-list" data-loaded="0"><p class="muted" data-msg>Loading…</p></div></details></div>`;
-      })
+      .map(
+        (c) =>
+          `<div class="scope-collection" data-collection="${c.id}"><label class="check"><input type="checkbox" name="collections" value="${c.id}" checked><span>${esc(c.name)}</span><small>${msg('{count} ready', { count: c.ready })}</small></label><details class="scope-items" data-collection="${c.id}"><summary data-msg>Narrow items</summary><div class="scope-item-list" data-loaded="0"><p class="muted" data-msg>Loading…</p></div></details></div>`
+      )
       .join('') +
     '</fieldset>'
   );
@@ -75,18 +74,56 @@ function renderScopeItems(container, items, chosenSet = null) {
   localize(container);
 }
 export function bindScopePicker(form) {
+  if (!form) {
+    return {
+      preselectItem: async () => false,
+      payload: async () => ({ collections: [] })
+    };
+  }
   const detailsList = [...form.querySelectorAll('details.scope-items')];
-  const loadCollection = async (details, chosenSet = null) => {
+  const loadSeq = new Map();
+  let pinnedItemId = null;
+  let failedPreselect = false;
+  let preselectSeq = 0;
+
+  const syncToggleLabel = () => {
+    const fieldset = form.querySelector('fieldset.scope');
+    const btn = fieldset?.querySelector('.all-collections');
+    if (btn) {
+      setMessage(
+        btn,
+        fieldset.querySelector('input[name="collections"]:not(:checked)')
+          ? 'Select all'
+          : 'Clear selection'
+      );
+    }
+  };
+  const clearPin = () => {
+    pinnedItemId = null;
+    failedPreselect = false;
+  };
+  form.addEventListener('change', (e) => {
+    if (e.target.matches('input[name="collections"], input[name="items"]')) clearPin();
+  });
+  form.querySelector('.all-collections')?.addEventListener('click', clearPin);
+
+  const loadCollection = async (details) => {
+    const colId = details.dataset.collection;
     const list = details.querySelector('.scope-item-list');
     if (list.dataset.loaded === '1' || list.dataset.loading === '1') return;
+    const seq = (loadSeq.get(colId) || 0) + 1;
+    loadSeq.set(colId, seq);
     list.dataset.loading = '1';
     try {
-      const data = await api('scope/items?collection=' + details.dataset.collection);
-      renderScopeItems(list, data.items || [], chosenSet);
+      const data = await api('scope/items?collection=' + colId);
+      if (loadSeq.get(colId) !== seq) return;
+      renderScopeItems(list, data.items || []);
     } catch (err) {
-      list.innerHTML = `<p class="muted">${esc(err.message)}</p>`;
+      if (loadSeq.get(colId) !== seq) return;
+      list.innerHTML = `<p class="muted">${msg(err.message)}</p>`;
+      localize(list);
     } finally {
-      delete list.dataset.loading;
+      if (loadSeq.get(colId) === seq) delete list.dataset.loading;
     }
   };
   for (const details of detailsList) {
@@ -96,21 +133,49 @@ export function bindScopePicker(form) {
   }
   return {
     async preselectItem(itemId) {
-      const data = await api('scope/items');
+      const token = ++preselectSeq;
+      for (const details of detailsList) {
+        const colId = details.dataset.collection;
+        loadSeq.set(colId, (loadSeq.get(colId) || 0) + 1);
+      }
+      let data;
+      try {
+        data = await api('scope/items');
+      } catch (err) {
+        if (preselectSeq !== token) return false;
+        pinnedItemId = null;
+        failedPreselect = true;
+        form.querySelectorAll('input[name="collections"]').forEach((box) => {
+          box.checked = false;
+        });
+        syncToggleLabel();
+        notify(err.message);
+        return false;
+      }
+      if (preselectSeq !== token) return false;
       const target = (data.items || []).find((x) => x.id === itemId);
       if (!target) {
+        pinnedItemId = null;
+        failedPreselect = true;
+        form.querySelectorAll('input[name="collections"]').forEach((box) => {
+          box.checked = false;
+        });
+        syncToggleLabel();
         notify('Item not found.');
         return false;
       }
       const colId = String(target.collection);
-      const colBoxes = [...form.querySelectorAll('input[name="collections"]')];
-      colBoxes.forEach((box) => {
+      pinnedItemId = itemId;
+      failedPreselect = false;
+      loadSeq.set(colId, (loadSeq.get(colId) || 0) + 1);
+      form.querySelectorAll('input[name="collections"]').forEach((box) => {
         box.checked = box.value === colId;
       });
-      colBoxes[0]?.dispatchEvent(new Event('change', { bubbles: true }));
+      syncToggleLabel();
       const details = form.querySelector(`details.scope-items[data-collection="${colId}"]`);
       if (details) {
         const list = details.querySelector('.scope-item-list');
+        delete list.dataset.loading;
         const colItems = (data.items || []).filter((x) => String(x.collection) === colId);
         renderScopeItems(list, colItems, new Set([itemId]));
         details.open = true;
@@ -118,7 +183,9 @@ export function bindScopePicker(form) {
       return true;
     },
     async payload() {
+      if (failedPreselect) throw Error('Item not found.');
       const cols = selected(form);
+      if (pinnedItemId !== null) return { collections: cols, items: [pinnedItemId] };
       const colSet = new Set(cols.map(String));
       const narrowed = [];
       let anyNarrowed = false;
@@ -129,7 +196,7 @@ export function bindScopePicker(form) {
           const boxes = [...list.querySelectorAll('input[name="items"]')];
           const checkedBoxes = boxes.filter((b) => b.checked);
           if (boxes.length && checkedBoxes.length < boxes.length) anyNarrowed = true;
-          narrowed.push({ colId, loaded: true, boxes, checkedBoxes });
+          narrowed.push({ colId, loaded: true, checkedBoxes });
         } else {
           narrowed.push({ colId, loaded: false, details });
         }
@@ -176,6 +243,7 @@ const DIMENSION_LABELS = {
 };
 export const dimensionLabel = (value) =>
   DIMENSION_LABELS[value] ? msg(DIMENSION_LABELS[value]) : esc(value || '');
+export const formatLabel = (value) => msg(value === 'open_qa' ? 'Open Q&A' : 'Fill-in blank');
 export const blank = (text) =>
   esc(text)
     .split(/_{3,}/)

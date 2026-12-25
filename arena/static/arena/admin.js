@@ -4,6 +4,7 @@ import {
   heading,
   kind,
   dimensionLabel,
+  formatLabel,
   field,
   empty,
   formAction,
@@ -48,7 +49,7 @@ function targetRows(item) {
             : `<button type="button" class="secondary" data-target-id="${t.id}" data-target-action="refresh" data-msg>Refresh card</button><button type="button" class="outline danger" data-target-id="${t.id}" data-target-action="archive" data-msg>Archive</button>`;
         return (
           `<div class="target-row" data-target-row="${t.id}">` +
-          `<div class="row-between"><div class="item-meta"><strong>${dimensionLabel(t.dimension)}</strong><span class="tag">${esc(t.format)}</span><code>${esc(t.key)}</code></div><span class="tag">${msg(status)}</span></div>` +
+          `<div class="row-between"><div class="item-meta"><strong>${dimensionLabel(t.dimension)}</strong><span class="tag">${formatLabel(t.format)}</span><code>${esc(t.key)}</code></div><span class="tag">${msg(status)}</span></div>` +
           jobLine +
           preview +
           (buttons ? `<div class="actions">${buttons}</div>` : '') +
@@ -78,7 +79,7 @@ function editFormHtml(item, collections) {
         field('Author (optional)', `<input name="author" maxlength="120" value="${esc(attr.author || '')}">`) +
         field('Period (optional)', `<input name="period" maxlength="120" value="${esc(attr.period || '')}">`) +
         '</div>' +
-        field('Source (optional)', `<input name="source" maxlength="240" value="${esc(attr.source || '')}">`)
+        field('Source (optional)', `<input name="source" maxlength="120" value="${esc(attr.source || '')}">`)
       : '';
   return (
     `<details><summary data-msg>Edit item</summary><form class="edit">` +
@@ -100,6 +101,7 @@ export async function library(root, manage = false, initial = '') {
   let page = 1,
     filter = initial,
     term = '';
+  const expandedTargets = new Set();
   async function load() {
     const qs = new URLSearchParams({ page, collection: filter, q: term, manage: manage ? '1' : '0' });
     const data = await api('library?' + qs);
@@ -127,7 +129,7 @@ export async function library(root, manage = false, initial = '') {
               `<article class="entry panel" data-id="${i.id}"><div class="row-between"><span class="eyebrow">${kind(i.type, i.genre)} · ${esc(i.collection_name)}</span><span class="tag">${msg(i.archived ? 'Archived' : i.ready ? 'Ready' : i.job?.state === 'failed' ? 'Failed' : 'Preparing')}</span></div>${i.title ? `<h3>${esc(i.title)}</h3>` : ''}${attrLine || i.source_id ? `<div class="item-meta">${attrLine ? `<small>${esc(attrLine)}</small>` : ''}${manage && i.source_id ? `<code>${esc(i.source_id)}</code>` : ''}</div>` : ''}<p class="source">${esc(i.text)}</p><div class="item-meta"><small>${targetBadge}</small></div>${
                 manage
                   ? `<small>${msg('Generation')} · ${msg(i.job?.state || '—')} ${i.job?.error ? msg(i.job.error) : ''}</small>
-       <details class="targets-panel"><summary>${msg('Targets ({ready}/{total})', { ready: i.ready_count ?? 0, total: i.target_count ?? 0 })}</summary>${targetRows(i)}</details>
+       <details class="targets-panel"${expandedTargets.has(i.id) ? ' open' : ''}><summary>${msg('Targets ({ready}/{total})', { ready: i.ready_count ?? 0, total: i.target_count ?? 0 })}</summary>${targetRows(i)}</details>
        ${editFormHtml(i, data.collections)}
        <div class="actions">${i.archived ? '<button class="outline" data-job="restore" data-msg>Restore</button>' : '<button class="secondary" data-job="refresh" data-msg>Generate new card</button><button class="outline" data-job="redecompose" data-msg>Re-decompose</button><button class="outline danger" data-job="archive" data-msg>Archive</button>'}</div>`
                   : i.ready
@@ -187,6 +189,10 @@ export async function library(root, manage = false, initial = '') {
           el
         )
       );
+      el.querySelector('details.targets-panel')?.addEventListener('toggle', (e) => {
+        if (e.currentTarget.open) expandedTargets.add(id);
+        else expandedTargets.delete(id);
+      });
       el.querySelectorAll('[data-target-action]').forEach((btn) =>
         action(
           `[data-target-id="${btn.dataset.targetId}"][data-target-action="${btn.dataset.targetAction}"]`,
@@ -242,7 +248,7 @@ export async function admin(root) {
                 field('Author (optional)', '<input name="author" maxlength="120">') +
                 field('Period (optional)', '<input name="period" maxlength="120">') +
                 '</div>' +
-                field('Source (optional)', '<input name="source" maxlength="240">')
+                field('Source (optional)', '<input name="source" maxlength="120">')
               : '') +
               field(
                 fmt === 'passage' ? 'Original passage' : 'Knowledge points',
@@ -335,7 +341,7 @@ function fbSnapshot(fb) {
   const units =
     s.review?.units ?? s.round?.submissions?.find((x) => x.user_id === fb.user.id)?.units ?? [];
   const targetMeta = s.target
-    ? `<div class="item-meta"><span class="tag">${dimensionLabel(s.target.dimension)}</span><span class="tag">${esc(s.target.question_format || 'cloze')}</span><code>${esc(s.target.key || '')}</code></div>`
+    ? `<div class="item-meta"><span class="tag">${dimensionLabel(s.target.dimension)}</span><span class="tag">${formatLabel(s.target.question_format || 'cloze')}</span><code>${esc(s.target.key || '')}</code></div>`
     : '';
   const bodyHtml =
     s.content && (s.content.answers || s.content.reference) ? back(s.content, units) : '';
