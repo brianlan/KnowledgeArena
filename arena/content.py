@@ -14,7 +14,7 @@ from django.conf import settings
 
 from .ai import (
     ModelError,
-    _attribution_anchored_slots,
+    _attribution_stem,
     _check_open_qa_leaks,
     _non_leaking_passage_cue,
     _norm_compare,
@@ -22,7 +22,7 @@ from .ai import (
     _validate_attribution_rephrase,
     _validate_decomposed_targets,
     _validate_knowledge_target_refresh,
-    _validate_note_prompt_rubric_alignment,
+    _validate_open_qa_rubric_and_grounding,
     _validate_recitation_card,
 )
 from .common import Problem
@@ -253,10 +253,9 @@ def _render_via_llm(
         _check_open_qa_leaks(
             dimension, spec, card["prompt"], card["reference"], card["key_points"]
         )
-        if dimension == "note":
-            _validate_note_prompt_rubric_alignment(
-                card["prompt"], spec, card["key_points"]
-            )
+        _validate_open_qa_rubric_and_grounding(
+            dimension, spec, card["prompt"], card["reference"], card["key_points"]
+        )
     return card, meta
 
 
@@ -380,6 +379,8 @@ class _KnowledgeAdapter:
                 spec["source_quote"] = entry["source_quote"]
             if entry.get("group_items"):
                 spec["group_items"] = list(entry["group_items"])
+            if entry.get("completed_stem"):
+                spec["completed_stem"] = entry["completed_stem"]
             card_meta = {
                 **(meta or {}),
                 "concept_type": entry["concept_type"],
@@ -529,30 +530,25 @@ def _render_passage_attribution(title: str, text: str, attr: dict) -> dict:
     author = (attr.get("author") or "").strip()
     period = (attr.get("period") or "").strip()
     source = (attr.get("source") or "").strip()
-    period_suffix = "" if period.endswith(("代", "朝")) else "代"
-    slots = _attribution_anchored_slots(tested_fields, period)
+    prompt = _attribution_stem(title, text, attr)
 
     if tested_fields == ["period", "author"]:
-        prompt = f"{cue}：{slots}。"
-        explanation = f"{cue}的作者是{period}{period_suffix}的{author}"
+        explanation = f"{cue}：朝代/时期是{period}，作者是{author}"
         if source:
             explanation += f"（出自{source}）"
         explanation += "。"
     elif tested_fields == ["author"]:
-        prompt = f"{cue}的{slots}。"
         explanation = f"{cue}的作者是{author}"
         if source:
             explanation += f"（出自{source}）"
         explanation += "。"
     elif tested_fields == ["source"]:
-        prompt = f"{cue}{slots}。"
         explanation = f"{cue}出自{source}"
         if period:
-            explanation += f"（{period}{period_suffix}）"
+            explanation += f"（{period}）"
         explanation += "。"
     else:
-        prompt = f"{cue}{slots}。"
-        explanation = f"{cue}创作于{period}{period_suffix}。"
+        explanation = f"{cue}创作于{period}。"
 
     return validate_card_content(
         "cloze",
