@@ -1,17 +1,14 @@
 import hashlib
-import random
 import uuid
 from datetime import timedelta
 
-from django.conf import settings
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Subquery
 from django.utils import timezone
 from fsrs import Card as Memory
 from fsrs import Rating, Scheduler
 
-from . import ai
-from .common import Problem, audio_file, endpoint, integer, scope
+from . import ai, content, selection
+from .common import Problem, audio_file, endpoint, integer
 from .feedback import REASON_ORDER
 from .models import Card, Feedback, Progress, Review, Study
 
@@ -23,26 +20,6 @@ LABELS = {
     "D": "Correct recall",
     "E": "Quick recall",
 }
-
-
-def eligible(user, collections, count=20):
-    memory = Progress.objects.filter(user=user, target_id=OuterRef("target_id"))
-    cards = Card.objects.filter(
-        active=True,
-        target__archived=False,
-        target__item__archived=False,
-        target__item__collection_id__in=collections,
-    )
-    picked = list(
-        cards.filter(Exists(memory.filter(due__lte=timezone.now())))
-        .order_by(Subquery(memory.values("due")[:1]), "id")
-        .values_list("id", flat=True)[:count]
-    )
-    if len(picked) < count:
-        fresh = list(cards.filter(~Exists(memory)).values_list("id", flat=True))
-        picked += random.sample(fresh, min(len(fresh), count - len(picked)))
-    random.shuffle(picked)
-    return picked
 
 
 def reported_reasons(user, card):
@@ -79,6 +56,10 @@ def snapshot(study):
         )
         item = card.target.item
         if (not item.archived and not card.target.archived) or study.result:
+            card_format = (card.content or {}).get("format", "cloze")
+            policy = content.policy_for(
+                item.kind, card_format, dimension=card.target.dimension
+            )
             data = {
                 "id": study.pk,
                 "position": study.position,
@@ -86,13 +67,19 @@ def snapshot(study):
                 "skips": study.skips,
                 "prompt": card.content["prompt"],
                 "type": item.kind,
+                "format": card_format,
+                "dimension": card.target.dimension,
+                "target_id": card.target_id,
                 "collection": item.collection.name,
                 "back": study.result,
                 "card_id": card.pk,
                 "reported_reasons": reported_reasons(study.user, card),
             }
-            if study.result:
+            if item.kind == "classical":
+                data["genre"] = (item.payload or {}).get("genre", "")
+            if study.result or not policy.hide_title_on_front:
                 data["title"] = item.title
+            if study.result:
                 review = result_review(study, card)
                 if review:
                     data["review_id"] = review.pk
@@ -116,7 +103,8 @@ def start(request):
         if "count" in request.payload
         else 20
     )
-    ids = eligible(request.user, scope(request.payload), count)
+    sc = selection.resolve_scope(request.payload)
+    ids = selection.select_study_cards(request.user, sc, count)
     Study.objects.filter(user=request.user).delete()
     return snapshot(Study.objects.create(user=request.user, cards=ids))
 
@@ -128,12 +116,12 @@ def current(request):
     return snapshot(study) if study else {"done": True}
 
 
-def grade(units, elapsed):
+def grade(policy, card_content, units, elapsed):
     if "incorrect" in units:
         return "B"
     if "partial" in units:
         return "C"
-    threshold = settings.QUICK_SECONDS + (len(units) - 1) * settings.EXTRA_BLANK_SECONDS
+    threshold = policy.quick_seconds(card_content)
     return "E" if elapsed <= threshold * 1000 else "D"
 
 
@@ -219,8 +207,12 @@ def act(request):
         token = study.claim = uuid.uuid4().hex
         study.claimed_at = timezone.now()
         study.save(update_fields=["claim", "claimed_at"])
+    card_format = (card.content or {}).get("format", "cloze")
+    policy = content.policy_for(
+        item.kind, card_format, dimension=card.target.dimension
+    )
     try:
-        units, meta = ai.judge_with_meta(item.kind, card.content, audio)
+        units, meta = ai.judge_audio(policy, card.content, audio)
     except ai.ModelError:
         Study.objects.filter(pk=study.pk, claim=token).update(claim="")
         raise
@@ -232,7 +224,7 @@ def act(request):
         record(
             study,
             card,
-            grade(units, elapsed),
+            grade(policy, card.content, units, elapsed),
             units,
             elapsed,
             digest=digest,

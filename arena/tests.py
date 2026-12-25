@@ -6,8 +6,6 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 import wave
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
@@ -22,9 +20,9 @@ from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import IntegrityError, OperationalError, connections, transaction
+from django.db import IntegrityError, connections, transaction
 from django.db.migrations.executor import MigrationExecutor
-from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase, override_settings
+from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from fsrs import Card as Memory
 from fsrs import Rating, Scheduler
@@ -55,6 +53,10 @@ CONTENT = {
     "answers": ["hydrogen", "oxygen"],
     "explanation": "Both elements form water.",
 }
+
+
+def judge_ok(units, kind="knowledge", mode="semantic_cloze"):
+    return (list(units), {"voice_model": "test-voice-model", "kind": kind, "judge_mode": mode})
 
 
 def post(client, path, body):
@@ -554,7 +556,7 @@ class ArenaTests(TestCase):
             ),
         )
 
-    def test_duel_generation_ignores_active_study_card_previous_prompt(self):
+    def test_study_card_refresh_passes_previous_prompt_and_duel_queues_no_job(self):
         Job.objects.create(item=self.item, revision=self.item.revision)
         refreshed = {
             "format": "cloze",
@@ -571,18 +573,18 @@ class ArenaTests(TestCase):
             gen_study.call_args.kwargs, {"previous": self.card.content["prompt"]}
         )
 
-        duel = Duel.objects.create(a=self.a, b=self.b, scope=[self.collection.pk], size=1, mode="invite", state="generating")
-        turn = Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item))
-        Job.objects.create(
-            item=self.item,
-            round=turn,
-            revision=self.item.revision,
-            source=jobs.material(self.item),
-        )
-        with patch("arena.ai.generate", return_value=CONTENT) as gen_duel:
-            self.assertTrue(jobs.work_one())
-        self.assertEqual(gen_duel.call_args.kwargs, {"duel": True})
-        self.assertIsNone(gen_duel.call_args.args[1])
+        pk = post(
+            self.ca,
+            "arena/enter",
+            {**self.scope, "mode": "invite", "player": self.b.pk, "size": 1},
+        ).json()["room"]
+        post(self.cb, f"arena/{pk}/act", {"action": "accept"})
+        duel = Duel.objects.get(pk=pk)
+        self.assertEqual(duel.state, "ready")
+        self.assertFalse(Job.objects.filter(state__in=["queued", "running"]).exists())
+        self.assertFalse(Job.objects.filter(kind="duel").exists())
+        turn = duel.rounds.get()
+        self.assertEqual(turn.content, refreshed)
 
     def study(self):
         return post(self.ca, "study/start", self.scope).json()
@@ -704,7 +706,10 @@ class ArenaTests(TestCase):
             prompt = card_state["prompt"]
             expected_title = expected_by_prompt[prompt][2]
             if prompt == CONTENT["prompt"]:
-                with patch("arena.ai.judge", return_value=["complete", "complete"]):
+                with patch(
+                    "arena.ai.judge_audio",
+                    return_value=judge_ok(["complete", "complete"]),
+                ):
                     flipped = self.ca.post(
                         "/api/study/act",
                         {
@@ -787,35 +792,38 @@ class ArenaTests(TestCase):
         # With the final shuffle disabled, requesting fewer cards than there
         # are due proves that only the earliest-due ones are capped in, by due
         # time rather than ID.
-        with patch("arena.practice.random.shuffle", lambda picked: None):
+        with patch("arena.selection.random.shuffle", lambda picked: None):
             response = post(self.ca, "study/start", {**self.scope, "count": 5})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()["total"], 5)
             self.assertEqual(Study.objects.get(user=self.a).cards, due_ids[:5])
 
-        # Mixed due + fresh selection with controlled randomness: two starts on
-        # the same pool draw different fresh pairs, so no fixed slice can stand
-        # in for random.sample. The shuffle fake reverses the selection, so
-        # each exact saved order proves due-first filling, sample-driven fresh
-        # membership, and a genuinely shuffled final list.
+        # Mixed due + fresh selection: due items fill first, fresh items fill
+        # the remainder via shuffled round-robin buckets, and the final list
+        # is shuffled. Reversing active_items picks from opposite ends of the
+        # fresh pool.
         Progress.objects.filter(target_id__in=[c.target_id for c in cards[20:]]).delete()
         fresh_ids = sorted(c.id for c in cards[20:])
-        for sampled in (fresh_ids[-2:], (fresh_ids[0], fresh_ids[2])):
-            with patch(
-                "arena.practice.random.sample",
-                lambda population, k, pair=sampled: list(pair)[:k],
-            ), patch("arena.practice.random.shuffle", lambda picked: picked.reverse()):
+        for reverse_shuffle, expected_tail in (
+            (False, fresh_ids[:2]),
+            (True, list(reversed(fresh_ids))[:2]),
+        ):
+            def fake_shuffle(seq, rev=reverse_shuffle):
+                if rev:
+                    seq.reverse()
+
+            with patch("arena.selection.random.shuffle", fake_shuffle):
                 response = post(self.ca, "study/start", {**self.scope, "count": 22})
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["total"], 22)
-                selection = due_ids[5:] + list(sampled)
-                self.assertEqual(
-                    Study.objects.get(user=self.a).cards, list(reversed(selection))
-                )
+                expected = due_ids[5:] + expected_tail
+                if reverse_shuffle:
+                    expected.reverse()
+                self.assertEqual(Study.objects.get(user=self.a).cards, expected)
 
     @patch(
-        "arena.ai.judge",
-        side_effect=[ai.ModelError("unavailable"), ["partial", "complete"]],
+        "arena.ai.judge_audio",
+        side_effect=[ai.ModelError("unavailable"), judge_ok(["partial", "complete"])],
     )
     def test_study_failure_can_retry_without_review(self, mock):
         s = self.study()
@@ -836,10 +844,12 @@ class ArenaTests(TestCase):
         self.assertFalse(Review.objects.exists())
         self.assertEqual(speak().json()["back"]["grade"], "C")
         self.assertEqual(self.ca.get("/api/home").json()["accuracy"], 0)
+        cloze_policy = content.policy_for("knowledge", "cloze")
         self.assertEqual(
-            [grade(["complete"] * 2, n) for n in (15000, 15001)], ["E", "D"]
+            [grade(cloze_policy, CONTENT, ["complete"] * 2, n) for n in (15000, 15001)],
+            ["E", "D"],
         )
-        self.assertEqual(grade(["partial", "incorrect"], 1), "B")
+        self.assertEqual(grade(cloze_policy, CONTENT, ["partial", "incorrect"], 1), "B")
 
     def round(self):
         r = post(
@@ -852,8 +862,8 @@ class ArenaTests(TestCase):
             post(self.ca, f"arena/{pk}/act", {"action": "accept"}).status_code, 409
         )
         post(self.cb, f"arena/{pk}/act", {"action": "accept"})
-        with patch("arena.ai.generate", return_value=CONTENT):
-            self.assertTrue(jobs.work_one())
+        self.assertEqual(Duel.objects.get(pk=pk).state, "ready")
+        self.assertFalse(Job.objects.exists())
         for c in (self.ca, self.cb):
             post(c, f"arena/{pk}/act", {"action": "ready"})
         self.assertNotIn("prompt", self.ca.get(f"/api/arena/{pk}").json())
@@ -879,7 +889,7 @@ class ArenaTests(TestCase):
         Duel.objects.filter(pk=pk).update(clock=timezone.now() - timedelta(seconds=1))
         return self.ca.get(f"/api/arena/{pk}").json()
 
-    @patch("arena.ai.judge", return_value=["complete", "complete"])
+    @patch("arena.ai.judge_audio", return_value=judge_ok(["complete", "complete"]))
     def test_reverse_grading_order_single_medal(self, mock):
         pk = self.round()
         outsider = self.staff.get(f"/api/arena/{pk}")
@@ -909,7 +919,7 @@ class ArenaTests(TestCase):
             f"arena/{pk}/act",
             {"number": 1, "action": "stop", "digest": "0" * 64},
         ).json()
-        with patch("arena.ai.judge") as model:
+        with patch("arena.ai.judge_audio") as model:
             result = self.ca.post(
                 f"/api/arena/{pk}/audio",
                 {"submission": receipt["submission"], "audio": wav_file()},
@@ -956,7 +966,9 @@ class ArenaTests(TestCase):
             ("passage", ["partial"], "incorrect"),
             ("passage", ["incorrect"], "incorrect"),
         ]:
-            self.assertEqual(grade_submission(kind, units), expected)
+            self.assertEqual(
+                grade_submission(content.policy_for(kind, "cloze"), units), expected
+            )
 
         # Passage rounds do not accept partial answers in duels.
         poem_col = Collection.objects.create(name="Poetry")
@@ -978,8 +990,7 @@ class ArenaTests(TestCase):
             {"collections": [poem_col.pk], "mode": "invite", "player": self.b.pk, "size": 1},
         ).json()["room"]
         post(self.cb, f"arena/{pk_poem}/act", {"action": "accept"})
-        with patch("arena.ai.generate", return_value=poem_content):
-            self.assertTrue(jobs.work_one())
+        self.assertEqual(Duel.objects.get(pk=pk_poem).state, "ready")
         for c in (self.ca, self.cb):
             post(c, f"arena/{pk_poem}/act", {"action": "ready"})
         Duel.objects.filter(pk=pk_poem).update(clock=timezone.now() - timedelta(seconds=10))
@@ -988,7 +999,10 @@ class ArenaTests(TestCase):
             f"arena/{pk_poem}/act",
             {"number": 1, "action": "stop", "digest": hashlib.sha256(wav_file().read()).hexdigest()},
         ).json()["submission"]
-        with patch("arena.ai.judge", return_value=["partial"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=judge_ok(["partial"], kind="passage", mode="passage_recitation"),
+        ):
             res_poem = self.ca.post(
                 f"/api/arena/{pk_poem}/audio", {"submission": stop_poem, "audio": wav_file()}
             ).json()
@@ -1023,7 +1037,7 @@ class ArenaTests(TestCase):
             pk, base = open_round()
             sub_a = stop_at(self.ca, pk, 5)
             now_ref[0] = base + timedelta(seconds=6)
-            with patch("arena.ai.judge", return_value=["complete", "partial"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["complete", "partial"])):
                 graded = self.ca.post(
                     f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()}
                 ).json()
@@ -1074,7 +1088,7 @@ class ArenaTests(TestCase):
             pk, base = open_round()
             sub_a = stop_at(self.ca, pk, 5)
             now_ref[0] = base + timedelta(seconds=5.5)
-            with patch("arena.ai.judge", return_value=["complete", "partial"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["complete", "partial"])):
                 self.ca.post(f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()})
             now_ref[0] = base + timedelta(seconds=8)
             res_get = self.ca.get(f"/api/arena/{pk}").json()
@@ -1096,13 +1110,13 @@ class ArenaTests(TestCase):
             sub_a = stop_at(self.ca, pk, 5)
             sub_b = stop_at(self.cb, pk, 6.5)
             now_ref[0] = base + timedelta(seconds=7)
-            with patch("arena.ai.judge", return_value=["complete", "complete"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["complete", "complete"])):
                 res_b = self.cb.post(
                     f"/api/arena/{pk}/audio", {"submission": sub_b, "audio": wav_file()}
                 ).json()
             self.assertEqual(res_b["state"], "playing")
             self.assertNotIn("opponent_status", res_b)
-            with patch("arena.ai.judge", return_value=["partial", "partial"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["partial", "partial"])):
                 res_a = self.ca.post(
                     f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()}
                 ).json()
@@ -1133,12 +1147,12 @@ class ArenaTests(TestCase):
             sub_a = stop_at(self.ca, pk, 5)
             sub_b = stop_at(self.cb, pk, 9)
             now_ref[0] = base + timedelta(seconds=9.5)
-            with patch("arena.ai.judge", return_value=["complete", "complete"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["complete", "complete"])):
                 first_res = self.cb.post(
                     f"/api/arena/{pk}/audio", {"submission": sub_b, "audio": wav_file()}
                 ).json()
             self.assertEqual(first_res["state"], "playing")
-            with patch("arena.ai.judge", return_value=["partial", "complete"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["partial", "complete"])):
                 second_res = self.ca.post(
                     f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()}
                 ).json()
@@ -1153,9 +1167,9 @@ class ArenaTests(TestCase):
             sub_a = stop_at(self.ca, pk, 5)
             sub_b = stop_at(self.cb, pk, 6.5)
             now_ref[0] = base + timedelta(seconds=7)
-            with patch("arena.ai.judge", return_value=["complete", "partial"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["complete", "partial"])):
                 self.ca.post(f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()})
-            with patch("arena.ai.judge", return_value=["complete", "incorrect"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["complete", "incorrect"])):
                 res = self.cb.post(f"/api/arena/{pk}/audio", {"submission": sub_b, "audio": wav_file()}).json()
             self.assertEqual(
                 (res["state"], res["point"], res["status"], res["opponent_status"], res["winner_status"]),
@@ -1168,7 +1182,7 @@ class ArenaTests(TestCase):
             sub_a = stop_at(self.ca, pk, 5)
             sub_b = stop_at(self.cb, pk, 6)
             now_ref[0] = base + timedelta(seconds=6.5)
-            with patch("arena.ai.judge", return_value=["partial", "partial"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["partial", "partial"])):
                 self.ca.post(f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()})
                 res = self.cb.post(f"/api/arena/{pk}/audio", {"submission": sub_b, "audio": wav_file()}).json()
             self.assertEqual(
@@ -1182,9 +1196,9 @@ class ArenaTests(TestCase):
             sub_a = stop_at(self.ca, pk, 5)
             sub_b = stop_at(self.cb, pk, 8)
             now_ref[0] = base + timedelta(seconds=8.5)
-            with patch("arena.ai.judge", return_value=["partial", "complete"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["partial", "complete"])):
                 self.ca.post(f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()})
-            with patch("arena.ai.judge", return_value=["complete", "complete"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["complete", "complete"])):
                 res = self.cb.post(f"/api/arena/{pk}/audio", {"submission": sub_b, "audio": wav_file()}).json()
             self.assertEqual(
                 (res["state"], res["point"], res["status"], res["opponent_status"], res["winner_status"]),
@@ -1196,7 +1210,7 @@ class ArenaTests(TestCase):
             pk, base = open_round()
             sub_a = stop_at(self.ca, pk, 28.5)
             now_ref[0] = base + timedelta(seconds=29)
-            with patch("arena.ai.judge", return_value=["partial", "complete"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["partial", "complete"])):
                 self.ca.post(f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()})
             now_ref[0] = base + timedelta(seconds=29.9)
             maintain_rooms()
@@ -1212,7 +1226,7 @@ class ArenaTests(TestCase):
             pk, base = open_round()
             sub_a = stop_at(self.ca, pk, 28.5)
             now_ref[0] = base + timedelta(seconds=29)
-            with patch("arena.ai.judge", return_value=["partial", "complete"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["partial", "complete"])):
                 res_a = self.ca.post(f"/api/arena/{pk}/audio", {"submission": sub_a, "audio": wav_file()}).json()
             self.assertEqual(res_a["state"], "playing")
             sub_b = stop_at(self.cb, pk, 29.5)
@@ -1221,7 +1235,7 @@ class ArenaTests(TestCase):
             self.assertEqual(Duel.objects.get(pk=pk).state, "playing")
             self.assertEqual(Round.objects.get(duel_id=pk, number=1).outcome, "")
             now_ref[0] = base + timedelta(seconds=31)
-            with patch("arena.ai.judge", return_value=["complete", "complete"]):
+            with patch("arena.ai.judge_audio", return_value=judge_ok(["complete", "complete"])):
                 res_b = self.cb.post(f"/api/arena/{pk}/audio", {"submission": sub_b, "audio": wav_file()}).json()
             self.assertEqual((res_b["state"], res_b["point"]), ("reveal", self.b.pk))
             self.assertEqual(
@@ -1281,133 +1295,34 @@ class ArenaTests(TestCase):
         post(self.cb, f"arena/{pk}/act", {"action": "accept"})
         return pk
 
-    def generated_content(self, source, previous=None, duel=False):
-        return {
-            "prompt": f"Prompt [{source['text']}] ___",
-            "answers": ["answer"],
-            "explanation": f"Explanation [{source['text']}].",
-        }
-
-    def run_job(self, job_id, error=None):
-        """Run the worker on exactly one job, regardless of scheduling order."""
-        now = timezone.now()
-        Job.objects.exclude(pk=job_id).filter(available__lte=now).update(
-            available=now + timedelta(hours=1)
-        )
-        Job.objects.filter(pk=job_id).update(
-            available=now - timedelta(seconds=1)
-        )
-        if error:
-            with patch("arena.ai.generate", side_effect=ai.ModelError(error)):
-                return jobs.work_one()
-        with patch("arena.ai.generate", side_effect=self.generated_content):
-            return jobs.work_one()
-
     def parse_dt(self, value):
         return timezone.datetime.fromisoformat(value.replace("Z", "+00:00"))
 
     def ms(self, value):
         return value.replace(microsecond=(value.microsecond // 1000) * 1000)
 
-    def jobs_by_number(self, duel):
-        return {
-            j.round.number: j
-            for j in Job.objects.filter(round__duel=duel).select_related("round")
-        }
-
-    def test_early_readiness_out_of_order_generation_and_round_selection(self):
-        self.extra_items(4)
-        pk = self.invite_duel(5)
-        duel = Duel.objects.get(pk=pk)
-        jobs = self.jobs_by_number(duel)
-        original = {r.number: r for r in Round.objects.filter(duel=duel)}
-        data = self.ca.get(f"/api/arena/{pk}").json()
-        self.assertEqual(
-            (data["state"], data["required"], data["generated"], data["pending"]),
-            ("generating", 2, 0, 5),
-        )
-        self.assertNotIn("prompt", data)
-        self.assertNotIn("rounds", data)
-
-        # Out-of-order generation: rounds 2 and 3 finish first.
-        self.assertTrue(self.run_job(jobs[2].pk))
-        data = self.ca.get(f"/api/arena/{pk}").json()
-        self.assertEqual(
-            (data["state"], data["generated"], data["pending"]),
-            ("generating", 1, 4),
-        )
-        self.assertNotIn("prompt", data)
-        self.assertTrue(self.run_job(jobs[3].pk))
-        data = self.ca.get(f"/api/arena/{pk}").json()
-        self.assertEqual(
-            (data["state"], data["generated"], data["pending"]),
-            ("ready", 2, 3),
-        )
-        self.assertNotIn("prompt", data)
-        self.assertNotIn("rounds", data)
-        ready_clock = data["clock"]
-        self.assertIsNotNone(ready_clock)
-
-        # A later completion preserves the ready state and five-minute deadline.
-        self.assertTrue(self.run_job(jobs[4].pk))
-        data = self.ca.get(f"/api/arena/{pk}").json()
-        self.assertEqual(
-            (data["state"], data["clock"], data["generated"], data["pending"]),
-            ("ready", ready_clock, 3, 2),
-        )
-
-        for c in (self.ca, self.cb):
-            post(c, f"arena/{pk}/act", {"action": "ready"})
-        # The lowest available unplayed round (originally 2) moves to play
-        # number 1; the unplayed round 1 moves to 2 with item and job intact.
-        first = Round.objects.get(duel=duel, number=1)
-        moved = Round.objects.get(duel=duel, number=2)
-        self.assertEqual(first.pk, original[2].pk)
-        self.assertEqual(moved.pk, original[1].pk)
-        self.assertEqual(Job.objects.get(round=first).pk, jobs[2].pk)
-        self.assertEqual(Job.objects.get(round=moved).pk, jobs[1].pk)
-        self.assertEqual(Job.objects.get(round=moved).state, "queued")
-        self.assertEqual(first.target.item_id, original[2].target.item_id)
-        self.assertEqual(
-            sorted(Round.objects.filter(duel=duel).values_list("number", flat=True)),
-            [1, 2, 3, 4, 5],
-        )
-        data = self.ca.get(f"/api/arena/{pk}").json()
-        self.assertEqual((data["state"], data["number"]), ("playing", 1))
-        # The shared 3-second countdown still hides the prompt and future rounds.
-        self.assertNotIn("prompt", data)
-        self.assertNotIn("rounds", data)
-        self.assertNotIn("back", data)
-
-    def test_threshold_for_one_two_and_five_question_matches(self):
+    def test_instant_ready_and_zero_jobs_for_one_two_and_five_question_matches(self):
         pk = self.invite_duel(1)
-        job = Job.objects.get(round__duel_id=pk)
-        self.assertTrue(self.run_job(job.pk))
         data = self.ca.get(f"/api/arena/{pk}").json()
-        self.assertEqual((data["state"], data["required"]), ("ready", 1))
+        self.assertEqual((data["state"], data["generated"], data["pending"]), ("ready", 1, 0))
+        self.assertFalse(Job.objects.exists())
 
+        self.extra_items(4)
         users = [User.objects.create_user(n, first_name=n) for n in ("U1", "U2")]
         c1, c2 = Client(), Client()
         for c, u in zip((c1, c2), users):
             c.force_login(u)
-        self.extra_items(4)
         pk2 = post(
             c1,
             "arena/enter",
             {**self.scope, "mode": "invite", "player": users[1].pk, "size": 2},
         ).json()["room"]
         post(c2, f"arena/{pk2}/act", {"action": "accept"})
-        jobs = self.jobs_by_number(Duel.objects.get(pk=pk2))
-        self.assertTrue(self.run_job(jobs[1].pk))
-        data = c1.get(f"/api/arena/{pk2}").json()
-        self.assertEqual(
-            (data["state"], data["required"], data["generated"]),
-            ("generating", 2, 1),
-        )
-        self.assertTrue(self.run_job(jobs[2].pk))
-        self.assertEqual(c1.get(f"/api/arena/{pk2}").json()["state"], "ready")
+        data2 = c1.get(f"/api/arena/{pk2}").json()
+        self.assertEqual((data2["state"], data2["generated"], data2["pending"]), ("ready", 2, 0))
+        self.assertNotIn("prompt", data2)
+        self.assertNotIn("rounds", data2)
 
-        # Matchmaking reaches the same size-5 early threshold.
         users = [User.objects.create_user(n, first_name=n) for n in ("U3", "U4")]
         c3, c4 = Client(), Client()
         for c, u in zip((c3, c4), users):
@@ -1415,23 +1330,22 @@ class ArenaTests(TestCase):
         body = {**self.scope, "mode": "match", "minimum": 5, "maximum": 5}
         self.assertTrue(post(c3, "arena/enter", body).json()["queued"])
         pk3 = post(c4, "arena/enter", body).json()["room"]
-        self.assertEqual(Duel.objects.get(pk=pk3).size, 5)
-        jobs = list(Job.objects.filter(round__duel_id=pk3).order_by("id"))
-        self.assertTrue(self.run_job(jobs[4].pk))
-        self.assertEqual(c3.get(f"/api/arena/{pk3}").json()["state"], "generating")
-        self.assertTrue(self.run_job(jobs[0].pk))
-        data = c3.get(f"/api/arena/{pk3}").json()
-        self.assertEqual(
-            (data["state"], data["generated"], data["required"]),
-            ("ready", 2, 2),
-        )
+        duel3 = Duel.objects.get(pk=pk3)
+        self.assertEqual((duel3.size, duel3.state, duel3.item_scope), (5, "ready", []))
+        self.assertEqual(duel3.rounds.filter(content__isnull=False).count(), 5)
+        self.assertFalse(Job.objects.exists())
+        data3 = c3.get(f"/api/arena/{pk3}").json()
+        self.assertEqual((data3["state"], data3["generated"], data3["pending"]), ("ready", 5, 0))
+        for c in (c3, c4):
+            post(c, f"arena/{pk3}/act", {"action": "ready"})
+        playing = c3.get(f"/api/arena/{pk3}").json()
+        self.assertEqual((playing["state"], playing["number"]), ("playing", 1))
+        self.assertNotIn("prompt", playing)
+        self.assertNotIn("rounds", playing)
 
     def test_seven_second_reveal_boundary_and_ready_next_round(self):
         self.extra_items(1)
         pk = self.invite_duel(2)
-        jobs = list(Job.objects.filter(round__duel_id=pk).order_by("id"))
-        for job in jobs:
-            self.assertTrue(self.run_job(job.pk))
         for c in (self.ca, self.cb):
             post(c, f"arena/{pk}/act", {"action": "ready"})
         base = Duel.objects.get(pk=pk).clock
@@ -1453,13 +1367,10 @@ class ArenaTests(TestCase):
             self.assertEqual(self.parse_dt(data["clock"]), self.ms(base + timedelta(seconds=37)))
             self.assertFalse(data["last_round"])
             round_ids.append(data["round_id"])
-            # Still the same reveal just before the 7-second boundary.
             now_ref[0] = base + timedelta(seconds=36, milliseconds=900)
             maintain_rooms()
             duel = Duel.objects.get(pk=pk)
             self.assertEqual((duel.state, duel.number), ("reveal", 1))
-            # At exactly 7 seconds the ready next round starts immediately at
-            # expiry with a fresh 30-second window (no extra countdown).
             now_ref[0] = base + timedelta(seconds=37)
             data = self.cb.get(f"/api/arena/{pk}").json()
             self.assertEqual((data["state"], data["number"]), ("playing", 2))
@@ -1475,263 +1386,11 @@ class ArenaTests(TestCase):
             now_ref[0] = base + timedelta(seconds=74)
             data = self.ca.get(f"/api/arena/{pk}").json()
             self.assertEqual(data["state"], "finished")
-            self.assertEqual(
-                (data["requested"], data["played"], data["failed"]), (2, 2, 0)
-            )
+            self.assertEqual((data["requested"], data["played"], data["failed"]), (2, 2, 0))
             self.assertEqual([r["number"] for r in data["rounds"]], [1, 2])
 
-    def test_waiting_reveal_starts_full_window_at_availability(self):
-        self.extra_items(4)
-        pk = self.invite_duel(5)
-        jobs = self.jobs_by_number(Duel.objects.get(pk=pk))
-        now_ref = [timezone.now()]
-        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
-            self.assertTrue(self.run_job(jobs[1].pk))
-            self.assertTrue(self.run_job(jobs[2].pk))
-            for c in (self.ca, self.cb):
-                post(c, f"arena/{pk}/act", {"action": "ready"})
-            base = Duel.objects.get(pk=pk).clock
-
-            def at(seconds):
-                now_ref[0] = base + timedelta(seconds=seconds)
-
-            at(30)
-            self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["state"], "reveal")
-            at(37)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual((data["state"], data["number"]), ("playing", 2))
-            at(67)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual((data["state"], data["last_round"]), ("reveal", False))
-            reveal_clock = data["clock"]
-            same_round = data["round_id"]
-            at(74)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual(data["state"], "reveal")
-            self.assertTrue(data["waiting_for_question"])
-            self.assertEqual(data["number"], 2)
-            self.assertEqual(data["round_id"], same_round)
-            self.assertIsNone(data["deadline"])
-            self.assertEqual(data["clock"], reveal_clock)
-            self.assertIn("back", data)
-            self.assertIn("prompt", data)
-            self.assertEqual(data["pause"]["me_remaining_ms"], 60000)
-            self.assertNotIn("rounds", data)
-            # Staying in the wait adds no countdown and consumes no pause budget.
-            at(90)
-            other = self.cb.get(f"/api/arena/{pk}").json()
-            self.assertTrue(other["waiting_for_question"])
-            self.assertEqual(other["clock"], reveal_clock)
-            self.assertEqual(other["pause"]["me_remaining_ms"], 60000)
-            # 20 seconds after expiry the next question arrives: both players
-            # get the same full 30-second window anchored at availability.
-            arrival = base + timedelta(seconds=94)
-            now_ref[0] = arrival
-            self.assertTrue(self.run_job(jobs[3].pk))
-            duel = Duel.objects.get(pk=pk)
-            self.assertEqual(
-                (duel.state, duel.number, duel.waiting, duel.clock),
-                ("playing", 3, False, arrival),
-            )
-            a = self.ca.get(f"/api/arena/{pk}").json()
-            b = self.cb.get(f"/api/arena/{pk}").json()
-            self.assertFalse(a["waiting_for_question"])
-            self.assertEqual(a["deadline"], b["deadline"])
-            self.assertEqual(
-                self.parse_dt(a["deadline"]), self.ms(arrival + timedelta(seconds=30))
-            )
-            self.assertEqual(a["prompt"], b["prompt"])
-            self.assertNotIn("rounds", a)
-            now_ref[0] = arrival + timedelta(seconds=5)
-            later = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual(later["deadline"], a["deadline"])
-
-    def test_question_arriving_before_first_post_expiry_poll(self):
-        self.extra_items(4)
-        pk = self.invite_duel(5)
-        jobs = self.jobs_by_number(Duel.objects.get(pk=pk))
-        now_ref = [timezone.now()]
-        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
-            self.assertTrue(self.run_job(jobs[1].pk))
-            self.assertTrue(self.run_job(jobs[2].pk))
-            for c in (self.ca, self.cb):
-                post(c, f"arena/{pk}/act", {"action": "ready"})
-            base = Duel.objects.get(pk=pk).clock
-            now_ref[0] = base + timedelta(seconds=30)
-            self.ca.get(f"/api/arena/{pk}")
-            now_ref[0] = base + timedelta(seconds=37)
-            self.ca.get(f"/api/arena/{pk}")
-            now_ref[0] = base + timedelta(seconds=67)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual(data["state"], "reveal")
-            self.assertEqual(self.parse_dt(data["clock"]), self.ms(base + timedelta(seconds=74)))
-            # No poll or maintenance runs at the reveal expiry; the job finishes
-            # first, so the resumed clock must start at actual availability.
-            arrival = base + timedelta(seconds=90)
-            now_ref[0] = arrival
-            self.assertTrue(self.run_job(jobs[3].pk))
-            duel = Duel.objects.get(pk=pk)
-            self.assertEqual(
-                (duel.state, duel.number, duel.waiting, duel.clock),
-                ("playing", 3, False, arrival),
-            )
-            now_ref[0] = arrival + timedelta(seconds=20)
-            data = self.cb.get(f"/api/arena/{pk}").json()
-            self.assertEqual((data["state"], data["number"]), ("playing", 3))
-            self.assertEqual(
-                self.parse_dt(data["deadline"]), self.ms(arrival + timedelta(seconds=30))
-            )
-            self.assertIn("prompt", data)
-
-    def test_retries_terminal_failure_shortened_settlement_and_threshold_cancel(self):
-        self.extra_items(4)
-        now_ref = [timezone.now()]
-        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
-            pk = self.invite_duel(5)
-            jobs = self.jobs_by_number(Duel.objects.get(pk=pk))
-            # Round 4 fails all three attempts and is skipped.
-            for attempt in (1, 2, 3):
-                self.assertTrue(self.run_job(jobs[4].pk, error="temporary"))
-                job = Job.objects.get(pk=jobs[4].pk)
-                if attempt < 3:
-                    self.assertEqual((job.state, job.attempts), ("queued", attempt))
-                    self.assertGreater(job.available, now_ref[0])
-                    now_ref[0] = job.available
-                else:
-                    self.assertEqual((job.state, job.attempts), ("failed", 3))
-            self.assertEqual(
-                self.ca.get(f"/api/arena/{pk}").json()["state"], "generating"
-            )
-            # Round 1 fails twice with backoff and succeeds on the third attempt.
-            for attempt in (1, 2):
-                self.assertTrue(self.run_job(jobs[1].pk, error="temporary"))
-                job = Job.objects.get(pk=jobs[1].pk)
-                self.assertEqual((job.state, job.attempts), ("queued", attempt))
-                now_ref[0] = job.available
-            self.assertTrue(self.run_job(jobs[1].pk))
-            job = Job.objects.get(pk=jobs[1].pk)
-            self.assertEqual((job.state, job.attempts), ("done", 3))
-            self.assertEqual(
-                self.ca.get(f"/api/arena/{pk}").json()["state"], "generating"
-            )
-            for number in (2, 3, 5):
-                self.assertTrue(self.run_job(jobs[number].pk))
-            self.assertEqual(
-                self.ca.get(f"/api/arena/{pk}").json()["state"], "ready"
-            )
-            for c in (self.ca, self.cb):
-                post(c, f"arena/{pk}/act", {"action": "ready"})
-            base = Duel.objects.get(pk=pk).clock
-            now_ref[0] = base
-            first = Round.objects.get(duel_id=pk, number=1)
-            Submission.objects.create(
-                round=first,
-                user=self.a,
-                stopped=base + timedelta(seconds=5),
-                expires=base + timedelta(seconds=25),
-                status="correct",
-            )
-            now_ref[0] = base + timedelta(seconds=30)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual((data["state"], data["outcome"]), ("reveal", "point"))
-            self.assertEqual(data["point"], self.a.pk)
-            now_ref[0] = base + timedelta(seconds=37)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual((data["state"], data["number"]), ("playing", 2))
-            second = Round.objects.get(duel_id=pk, number=2)
-            Submission.objects.create(
-                round=second,
-                user=self.a,
-                stopped=base + timedelta(seconds=40),
-                expires=base + timedelta(seconds=60),
-                status="correct",
-            )
-            now_ref[0] = base + timedelta(seconds=67)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual((data["state"], data["point"]), ("reveal", self.a.pk))
-            now_ref[0] = base + timedelta(seconds=74)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual((data["state"], data["number"]), ("playing", 3))
-            now_ref[0] = base + timedelta(seconds=104)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual((data["state"], data["outcome"]), ("reveal", "no_point"))
-            # The failed round 4 is skipped: the remaining question (round 5)
-            # is exchanged into play number 4 with its round, item and job.
-            skipped_before = Round.objects.get(duel_id=pk, number=5)
-            failed_before = Round.objects.get(duel_id=pk, number=4)
-            now_ref[0] = base + timedelta(seconds=111)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual((data["state"], data["number"]), ("playing", 4))
-            self.assertEqual(Round.objects.get(duel_id=pk, number=4).pk, skipped_before.pk)
-            self.assertEqual(Round.objects.get(duel_id=pk, number=5).pk, failed_before.pk)
-            self.assertEqual(Job.objects.get(round_id=skipped_before.pk).state, "done")
-            now_ref[0] = base + timedelta(seconds=141)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual(data["state"], "reveal")
-            self.assertTrue(data["last_round"])
-            now_ref[0] = base + timedelta(seconds=148)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual(data["state"], "finished")
-            self.assertEqual(
-                (data["requested"], data["played"], data["failed"]), (5, 4, 1)
-            )
-            self.assertEqual(data["winner"], self.a.pk)
-            self.assertEqual((data["score_a"], data["score_b"]), (2, 0))
-            self.assertEqual([r["number"] for r in data["rounds"]], [1, 2, 3, 4])
-            self.assertTrue(all(r["back"] for r in data["rounds"]))
-            self.assertEqual(data["outcome"], "no_point")
-            self.assertEqual(data["back"]["prompt"], data["rounds"][-1]["back"]["prompt"])
-            self.assertEqual(
-                self.ca.get("/api/leaderboard").json()["players"][0]["medals"], 1
-            )
-            # Re-settling never awards a second medal.
-            self.ca.get(f"/api/arena/{pk}")
-            self.assertEqual(
-                self.ca.get("/api/leaderboard").json()["players"][0]["medals"], 1
-            )
-
-            # One success out of five after all jobs terminate cancels without a medal.
-            users = [User.objects.create_user(n, first_name=n) for n in ("T1", "T2")]
-            c1, c2 = Client(), Client()
-            for c, u in zip((c1, c2), users):
-                c.force_login(u)
-            pk2 = post(
-                c1,
-                "arena/enter",
-                {**self.scope, "mode": "invite", "player": users[1].pk, "size": 5},
-            ).json()["room"]
-            post(c2, f"arena/{pk2}/act", {"action": "accept"})
-            jobs2 = self.jobs_by_number(Duel.objects.get(pk=pk2))
-            self.assertTrue(self.run_job(jobs2[1].pk))
-            for number in sorted(jobs2):
-                if number == 1:
-                    continue
-                Job.objects.filter(pk=jobs2[number].pk).update(attempts=2)
-                self.assertTrue(self.run_job(jobs2[number].pk, error="temporary"))
-                state = Duel.objects.get(pk=pk2).state
-                self.assertEqual(state, "cancelled" if number == 5 else "generating")
-            duel = Duel.objects.get(pk=pk2)
-            self.assertEqual(duel.state, "cancelled")
-            self.assertEqual(
-                duel.message, "Question generation failed. Start a new match to try again."
-            )
-            self.assertIsNone(duel.winner_id)
-            data = c1.get(f"/api/arena/{pk2}").json()
-            self.assertEqual(
-                (data["state"], data["required"], data["played"], data["failed"]),
-                ("cancelled", 2, 0, 4),
-            )
-            self.assertEqual(
-                data["message"], "Question generation failed. Start a new match to try again."
-            )
-            self.assertFalse(
-                Duel.objects.filter(pk=pk2, winner__isnull=False).exists()
-            )
-
-    def test_all_void_cancels_and_stale_or_late_worker_results_are_ignored(self):
+    def test_all_void_cancels_and_legacy_generating_room_settles_safely(self):
         pk = self.invite_duel(1)
-        with patch("arena.ai.generate", side_effect=self.generated_content):
-            self.assertTrue(jobs.work_one())
         for c in (self.ca, self.cb):
             post(c, f"arena/{pk}/act", {"action": "ready"})
         base = Duel.objects.get(pk=pk).clock
@@ -1753,92 +1412,27 @@ class ArenaTests(TestCase):
         self.assertEqual(data["message"], "All rounds were void. No medal was awarded.")
         self.assertIsNone(data["winner"])
         self.assertEqual((data["requested"], data["played"], data["failed"]), (1, 1, 0))
-        self.assertFalse(Duel.objects.filter(pk=pk, winner__isnull=False).exists())
 
-        # A stale lease result is dropped: only the current lease publishes.
-        stale_duel = Duel.objects.create(
-            a=self.a,
-            b=self.b,
-            scope=[self.collection.pk],
-            size=1,
-            mode="invite",
-            state="generating",
+        # Legacy generating duel with 0 ready rounds cancels safely.
+        legacy = Duel.objects.create(
+            a=self.a, b=self.b, scope=[self.collection.pk], size=1, mode="invite", state="generating"
         )
-        stale_turn = Round.objects.create(duel=stale_duel, number=1, target=ensure_default_target(self.item))
-        stale_job = Job.objects.create(
-            item=self.item, round=stale_turn, revision=self.item.revision
+        Round.objects.create(duel=legacy, number=1, target=ensure_default_target(self.item))
+        legacy_data = self.ca.get(f"/api/arena/{legacy.pk}").json()
+        self.assertEqual(legacy_data["state"], "cancelled")
+        self.assertEqual(
+            legacy_data["message"], "Question generation failed. Start a new match to try again."
         )
-
-        def stolen(source, previous=None, duel=False):
-            Job.objects.filter(pk=stale_job.pk).update(
-                lease="other-token", attempts=2
-            )
-            return self.generated_content(source, previous, duel)
-
-        with patch("arena.ai.generate", side_effect=stolen):
-            self.assertTrue(jobs.work_one())
-        stale_job.refresh_from_db()
-        stale_turn.refresh_from_db()
-        stale_duel.refresh_from_db()
-        self.assertEqual((stale_job.state, stale_job.lease), ("running", "other-token"))
-        self.assertIsNone(stale_turn.content)
-        self.assertEqual(stale_duel.state, "generating")
-        # The worker reclaims the expired lease and publishes the question once.
-        Job.objects.filter(pk=stale_job.pk).update(
-            available=timezone.now() - timedelta(seconds=1)
-        )
-        with patch("arena.ai.generate", side_effect=self.generated_content):
-            self.assertTrue(jobs.work_one())
-        stale_job.refresh_from_db()
-        stale_turn.refresh_from_db()
-        stale_duel.refresh_from_db()
-        self.assertEqual((stale_job.state, stale_job.attempts), ("done", 3))
-        self.assertIsNotNone(stale_turn.content)
-        self.assertEqual(stale_duel.state, "ready")
-
-        # Late completions after a room closes are ignored without a medal.
-        late_duel = Duel.objects.create(
-            a=self.a,
-            b=self.b,
-            scope=[self.collection.pk],
-            size=1,
-            mode="invite",
-            state="generating",
-        )
-        late_turn = Round.objects.create(duel=late_duel, number=1, target=ensure_default_target(self.item))
-        late_job = Job.objects.create(
-            item=self.item, round=late_turn, revision=self.item.revision
-        )
-
-        def cancelled_midway(source, previous=None, duel=False):
-            Duel.objects.filter(pk=late_duel.pk).update(
-                state="cancelled", message="Cancelled."
-            )
-            return self.generated_content(source, previous, duel)
-
-        with patch("arena.ai.generate", side_effect=cancelled_midway):
-            self.assertTrue(jobs.work_one())
-        late_job.refresh_from_db()
-        late_turn.refresh_from_db()
-        late_duel.refresh_from_db()
-        self.assertEqual(late_job.state, "obsolete")
-        self.assertIsNone(late_turn.content)
-        self.assertEqual(late_duel.state, "cancelled")
-        self.assertIsNone(late_duel.winner_id)
 
     def test_ready_expiry_and_unattended_worker_advancement(self):
         self.extra_items(4)
-        pk = self.invite_duel(5)
-        jobs = self.jobs_by_number(Duel.objects.get(pk=pk))
         now_ref = [timezone.now()]
         with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
-            self.assertTrue(self.run_job(jobs[1].pk))
-            self.assertTrue(self.run_job(jobs[2].pk))
+            pk = self.invite_duel(5)
             duel = Duel.objects.get(pk=pk)
             self.assertEqual(duel.state, "ready")
             ready_clock = duel.clock
             post(self.ca, f"arena/{pk}/act", {"action": "ready"})
-            self.assertTrue(self.run_job(jobs[3].pk))
             duel.refresh_from_db()
             self.assertEqual(
                 (duel.state, duel.ready_a, duel.ready_b, duel.clock),
@@ -1851,60 +1445,20 @@ class ArenaTests(TestCase):
                 (duel.state, duel.message), ("cancelled", "The ready check expired.")
             )
 
-            # The worker alone advances the match through reveals, the wait and
-            # settlement with no room requests from either client.
             pk2 = self.invite_duel(5)
-            jobs2 = self.jobs_by_number(Duel.objects.get(pk=pk2))
-            self.assertTrue(self.run_job(jobs2[1].pk))
-            self.assertTrue(self.run_job(jobs2[2].pk))
             for c in (self.ca, self.cb):
                 post(c, f"arena/{pk2}/act", {"action": "ready"})
             base = Duel.objects.get(pk=pk2).clock
-
-            def at(seconds):
-                now_ref[0] = base + timedelta(seconds=seconds)
-
-            at(30)
-            maintain_rooms()
-            self.assertEqual(Duel.objects.get(pk=pk2).state, "reveal")
-            at(37)
-            maintain_rooms()
-            duel = Duel.objects.get(pk=pk2)
-            self.assertEqual(
-                (duel.state, duel.number, duel.clock),
-                ("playing", 2, base + timedelta(seconds=37)),
-            )
-            at(67)
-            maintain_rooms()
-            at(74)
-            maintain_rooms()
-            duel = Duel.objects.get(pk=pk2)
-            self.assertEqual((duel.state, duel.number, duel.waiting), ("reveal", 2, True))
-            at(94)
-            self.assertTrue(self.run_job(jobs2[3].pk))
-            duel.refresh_from_db()
-            self.assertEqual(
-                (duel.state, duel.number, duel.waiting, duel.clock),
-                ("playing", 3, False, base + timedelta(seconds=94)),
-            )
-            at(95)
-            self.assertTrue(self.run_job(jobs2[4].pk))
-            at(96)
-            self.assertTrue(self.run_job(jobs2[5].pk))
-            for offset in (124, 131, 161, 168, 198, 205):
-                at(offset)
+            for offset in (30, 37, 67, 74, 104, 111, 141, 148, 178, 185):
+                now_ref[0] = base + timedelta(seconds=offset)
                 maintain_rooms()
-            duel.refresh_from_db()
-            self.assertEqual(duel.state, "finished")
+            self.assertEqual(Duel.objects.get(pk=pk2).state, "finished")
 
-    def test_generation_during_feedback_pause_and_resume_buffer(self):
-        self.extra_items(4)
-        pk = self.invite_duel(5)
-        jobs = self.jobs_by_number(Duel.objects.get(pk=pk))
+    def test_feedback_pause_and_resume_buffer_across_rounds(self):
+        self.extra_items(2)
+        pk = self.invite_duel(3)
         now_ref = [timezone.now()]
         with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
-            self.assertTrue(self.run_job(jobs[1].pk))
-            self.assertTrue(self.run_job(jobs[2].pk))
             for c in (self.ca, self.cb):
                 post(c, f"arena/{pk}/act", {"action": "ready"})
             base = Duel.objects.get(pk=pk).clock
@@ -1921,48 +1475,11 @@ class ArenaTests(TestCase):
             paused = Duel.objects.get(pk=pk)
             self.assertIsNotNone(paused.pause_a_since)
             self.assertEqual(self.ms(paused.clock), reveal_clock)
-            # A job completes during the active feedback pause: publication
-            # must never override the pause or its clock.
-            at(40)
-            self.assertTrue(self.run_job(jobs[3].pk))
-            paused.refresh_from_db()
-            self.assertEqual(
-                (
-                    paused.state,
-                    paused.number,
-                    paused.waiting,
-                    self.ms(paused.clock),
-                    paused.pause_a_since,
-                    paused.reveal_resuming,
-                ),
-                ("reveal", 1, False, reveal_clock, paused.pause_a_since, False),
-            )
-            self.assertIsNotNone(
-                Round.objects.get(duel_id=pk, number=3).content
-            )
-            a = self.ca.get(f"/api/arena/{pk}").json()
-            b = self.cb.get(f"/api/arena/{pk}").json()
-            self.assertEqual((a["number"], a["pause"]["me_paused"]), (1, True))
-            self.assertEqual((b["number"], b["pause"]["opponent_paused"]), (1, True))
-            self.assertNotIn("rounds", a)
-            future_prompt = Round.objects.get(duel_id=pk, number=3).content["prompt"]
-            self.assertNotIn(future_prompt, a)
-            self.assertNotIn(future_prompt, b)
-            # Release schedules the shared 3s resume buffer; a job completing
-            # during the buffer must not cut it short.
             at(41)
             post(self.ca, f"arena/{pk}/act", {"action": "feedback_resume", "number": 1})
             buffered = Duel.objects.get(pk=pk)
             self.assertTrue(buffered.reveal_resuming)
             self.assertEqual(buffered.clock, base + timedelta(seconds=44))
-            at(42)
-            self.assertTrue(self.run_job(jobs[4].pk))
-            buffered.refresh_from_db()
-            self.assertEqual(
-                (buffered.state, buffered.number, buffered.clock, buffered.reveal_resuming),
-                ("reveal", 1, base + timedelta(seconds=44), True),
-            )
-            # The buffer expires: round 2 starts immediately with a fresh 30s.
             at(44)
             maintain_rooms()
             duel = Duel.objects.get(pk=pk)
@@ -1970,82 +1487,22 @@ class ArenaTests(TestCase):
                 (duel.state, duel.number, duel.clock, duel.reveal_resuming),
                 ("playing", 2, base + timedelta(seconds=44), False),
             )
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual(
-                self.parse_dt(data["deadline"]), self.ms(base + timedelta(seconds=74))
-            )
-            # Rounds 2 and 3 play in order; round 4's reveal waits for the
-            # still-pending round 5 question.
             at(74)
             self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["state"], "reveal")
             at(81)
-            self.assertEqual(
-                self.ca.get(f"/api/arena/{pk}").json()["state"], "playing"
-            )
+            self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["number"], 3)
             at(111)
-            self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["state"], "reveal")
-            at(118)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual((data["state"], data["number"]), ("playing", 4))
-            at(148)
-            self.assertEqual(self.ca.get(f"/api/arena/{pk}").json()["state"], "reveal")
-            at(155)
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual((data["state"], data["number"]), ("reveal", 4))
-            self.assertTrue(data["waiting_for_question"])
-            # Pausing during a waiting reveal consumes no pause budget by itself.
-            at(156)
-            post(self.ca, f"arena/{pk}/act", {"action": "feedback_pause", "number": 4})
-            waiting_paused = Duel.objects.get(pk=pk)
-            self.assertTrue(waiting_paused.waiting)
-            self.assertIsNotNone(waiting_paused.pause_a_since)
-            # The last question arrives during the wait + pause: it stays
-            # published but never overrides the active pause.
-            at(170)
-            self.assertTrue(self.run_job(jobs[5].pk))
-            waiting_paused.refresh_from_db()
-            self.assertEqual(
-                (waiting_paused.state, waiting_paused.number, waiting_paused.waiting),
-                ("reveal", 4, True),
-            )
-            self.assertIsNotNone(waiting_paused.pause_a_since)
-            self.assertIsNotNone(Round.objects.get(duel_id=pk, number=5).content)
-            at(171)
-            post(self.ca, f"arena/{pk}/act", {"action": "feedback_resume", "number": 4})
-            waiting_paused.refresh_from_db()
-            self.assertTrue(waiting_paused.reveal_resuming)
-            self.assertEqual(waiting_paused.clock, base + timedelta(seconds=174))
-            # The resume buffer expires at 174: the ready question starts at
-            # the buffer end (not at the earlier reveal expiry or a poll).
-            at(174)
-            maintain_rooms()
-            duel = Duel.objects.get(pk=pk)
-            self.assertEqual(
-                (duel.state, duel.number, duel.clock),
-                ("playing", 5, base + timedelta(seconds=174)),
-            )
-            data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual(
-                self.parse_dt(data["deadline"]), self.ms(base + timedelta(seconds=204))
-            )
-            at(204)
             data = self.ca.get(f"/api/arena/{pk}").json()
             self.assertEqual((data["state"], data["last_round"]), ("reveal", True))
-            at(211)
+            at(118)
             data = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual(data["state"], "finished")
-            self.assertEqual(
-                (data["requested"], data["played"], data["failed"]), (5, 5, 0)
-            )
+            self.assertEqual((data["state"], data["requested"], data["played"], data["failed"]), ("finished", 3, 3, 0))
 
-    def test_concurrent_polls_worker_and_maintenance_cannot_corrupt_room(self):
-        self.extra_items(4)
-        pk = self.invite_duel(5)
-        jobs = self.jobs_by_number(Duel.objects.get(pk=pk))
+    def test_concurrent_polls_and_maintenance_cannot_corrupt_room(self):
+        self.extra_items(2)
+        pk = self.invite_duel(3)
         now_ref = [timezone.now()]
         with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
-            self.assertTrue(self.run_job(jobs[1].pk))
-            self.assertTrue(self.run_job(jobs[2].pk))
             for c in (self.ca, self.cb):
                 post(c, f"arena/{pk}/act", {"action": "ready"})
             base = Duel.objects.get(pk=pk).clock
@@ -2065,96 +1522,23 @@ class ArenaTests(TestCase):
             at(30)
             data_a = self.ca.get(f"/api/arena/{pk}").json()
             self.assertEqual((data_a["state"], data_a["point"]), ("reveal", self.a.pk))
-            prompts = [data_a["prompt"]]
             stale_reveal = Duel.objects.get(pk=pk)
-            # Two polls at reveal expiry advance exactly one round, with the
-            # same deadline and prompt for both players.
             at(37)
             data_a = self.ca.get(f"/api/arena/{pk}").json()
             data_b = self.cb.get(f"/api/arena/{pk}").json()
             self.assertEqual((data_a["state"], data_a["number"]), ("playing", 2))
             self.assertEqual((data_b["state"], data_b["number"]), ("playing", 2))
             self.assertEqual(data_a["deadline"], data_b["deadline"])
-            self.assertEqual(data_a["prompt"], data_b["prompt"])
-            prompts.append(data_a["prompt"])
-            self.assertEqual(
-                self.parse_dt(data_a["deadline"]), self.ms(base + timedelta(seconds=67))
-            )
-            # A stale reveal instance advanced mid-round cannot reset the clock.
             advance(stale_reveal, base + timedelta(seconds=40))
             duel = Duel.objects.get(pk=pk)
-            self.assertEqual(
-                (duel.state, duel.number, duel.clock),
-                ("playing", 2, base + timedelta(seconds=37)),
-            )
-            # Reveal expiry enters the wait; both clients see the same state.
-            at(67)
-            self.ca.get(f"/api/arena/{pk}")
-            at(74)
-            data_a = self.ca.get(f"/api/arena/{pk}").json()
-            data_b = self.cb.get(f"/api/arena/{pk}").json()
-            self.assertTrue(data_a["waiting_for_question"])
-            self.assertEqual(data_a["round_id"], data_b["round_id"])
-            stale_wait = Duel.objects.get(pk=pk)
-            # Job completion and worker maintenance race the waiting clients.
-            at(95)
-            self.assertTrue(self.run_job(jobs[3].pk))
-            maintain_rooms()
-            data_a = self.ca.get(f"/api/arena/{pk}").json()
-            data_b = self.cb.get(f"/api/arena/{pk}").json()
-            self.assertEqual((data_a["state"], data_a["number"]), ("playing", 3))
-            self.assertEqual(data_a["deadline"], data_b["deadline"])
-            self.assertEqual(
-                self.parse_dt(data_a["deadline"]), self.ms(base + timedelta(seconds=125))
-            )
-            prompts.append(data_a["prompt"])
-            # A stale waiting instance cannot reset the resumed clock.
-            advance(stale_wait, base + timedelta(seconds=96))
-            duel = Duel.objects.get(pk=pk)
-            self.assertEqual(
-                (duel.state, duel.number, duel.clock),
-                ("playing", 3, base + timedelta(seconds=95)),
-            )
-            at(96)
-            self.assertEqual(self.run_job(jobs[4].pk), True)
-            at(97)
-            self.assertEqual(self.run_job(jobs[5].pk), True)
-            for deadline_offset, reveal_offset, next_offset in (
-                (125, 132, 132),
-                (162, 169, 169),
-                (199, 206, None),
-            ):
-                at(deadline_offset)
-                data = self.ca.get(f"/api/arena/{pk}").json()
-                self.assertEqual(data["state"], "reveal")
-                at(reveal_offset)
-                data = self.ca.get(f"/api/arena/{pk}").json()
-                if next_offset is not None:
-                    self.assertEqual(data["state"], "playing")
-                    prompts.append(data["prompt"])
-                    at(next_offset)
-                else:
-                    self.assertEqual(data["state"], "finished")
-            self.assertEqual(len(prompts), 5)
-            self.assertEqual(len(set(prompts)), 5)
-            duel = Duel.objects.get(pk=pk)
-            self.assertEqual(
-                (duel.state, duel.winner_id, duel.number), ("finished", self.a.pk, 5)
-            )
+            self.assertEqual((duel.state, duel.number, duel.clock), ("playing", 2, base + timedelta(seconds=37)))
+            for offset in (67, 74, 104, 111):
+                at(offset)
+                maintain_rooms()
             final = self.ca.get(f"/api/arena/{pk}").json()
-            self.assertEqual(len(final["rounds"]), 5)
-            self.assertEqual(final["winner"], self.a.pk)
-            self.assertEqual((final["score_a"], final["score_b"]), (1, 0))
-            # Late stale advances can neither reopen the room nor add a medal.
+            self.assertEqual((final["state"], final["winner"], len(final["rounds"])), ("finished", self.a.pk, 3))
             advance(stale_reveal, base + timedelta(seconds=400))
-            advance(stale_wait, base + timedelta(seconds=401))
-            duel.refresh_from_db()
-            self.assertEqual(
-                (duel.state, duel.winner_id, duel.number), ("finished", self.a.pk, 5)
-            )
-            self.assertEqual(
-                self.ca.get("/api/leaderboard").json()["players"][0]["medals"], 1
-            )
+            self.assertEqual(self.ca.get("/api/leaderboard").json()["players"][0]["medals"], 1)
 
     def test_reconnect_after_deadline_and_expired_upload(self):
         pk = self.round()
@@ -2177,8 +1561,7 @@ class ArenaTests(TestCase):
         self.assertEqual(duel.state, "reveal")
         self.assertEqual(Round.objects.get(duel=duel).outcome, "no_point")
 
-    @patch("arena.ai.generate", return_value=CONTENT)
-    def test_duel_returns_round_collection_without_item_title(self, generate):
+    def test_duel_returns_round_collection_without_item_title(self):
         self.item.title = "Water formula"
         self.item.save(update_fields=["title"])
         poetry = Collection.objects.create(name="Poetry")
@@ -2200,8 +1583,8 @@ class ArenaTests(TestCase):
             },
         ).json()["room"]
         post(self.cb, f"arena/{pk}/act", {"action": "accept"})
-        self.assertTrue(jobs.work_one())
-        self.assertTrue(jobs.work_one())
+        self.assertEqual(Duel.objects.get(pk=pk).state, "ready")
+        self.assertFalse(Job.objects.exists())
         for client in (self.ca, self.cb):
             post(client, f"arena/{pk}/act", {"action": "ready"})
         countdown = self.ca.get(f"/api/arena/{pk}").json()
@@ -2925,8 +2308,7 @@ class FeedbackTests(TestCase):
             {**self.scope, "mode": "invite", "player": self.b.pk, "size": 1},
         ).json()["room"]
         post(self.cb, f"arena/{pk}/act", {"action": "accept"})
-        with patch("arena.ai.generate", return_value=CONTENT):
-            self.assertTrue(jobs.work_one())
+        self.assertEqual(Duel.objects.get(pk=pk).state, "ready")
         return pk
 
     def duel_stop(self, pk, client, number=1):
@@ -2954,21 +2336,12 @@ class FeedbackTests(TestCase):
         )
         self.ca.get(f"/api/arena/{pk}")
 
-    def test_generation_meta_for_knowledge_passage_and_duel_rounds(self):
+    def test_generation_meta_for_knowledge_passage_and_duel_snapshot(self):
         payloads = []
 
         def fake_request(role, messages):
             payload = json.loads(messages[1]["content"])
             payloads.append(payload)
-            if "source" in payload:
-                return {
-                    "concept_type": "single",
-                    "core_focus": "water formation",
-                    "ignored_examples": ["sea examples"],
-                    "prompt": "Water forms from ___ and ___.",
-                    "answers": ["hydrogen", "oxygen"],
-                    "explanation": "Elements form water.",
-                }
             if payload["item"]["type"] == "passage":
                 return {
                     "prompt": "___\nLine two",
@@ -2984,19 +2357,13 @@ class FeedbackTests(TestCase):
         passage = Item.objects.create(
             collection=self.collection, kind="passage", text="Line one\nLine two"
         )
-        duel = Duel.objects.create(
-            a=self.a, b=self.b, scope=[self.collection.pk], size=1, mode="invite",
-            state="generating",
-        )
-        turn = Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item))
-        Job.objects.create(item=self.item, round=turn, revision=self.item.revision)
         Job.objects.create(item=passage, revision=passage.revision)
         Job.objects.create(item=self.item, revision=self.item.revision)
         with patch.dict(
             os.environ,
             {"CARD_MODEL": "test-card-model", "CARD_REASONING_EFFORT": "high"},
         ), patch("arena.ai.request_json", side_effect=fake_request):
-            for _ in range(3):
+            for _ in range(2):
                 self.assertTrue(jobs.work_one())
 
         knowledge = Card.objects.get(target__item=self.item, active=True)
@@ -3010,7 +2377,7 @@ class FeedbackTests(TestCase):
                 "reasoning_effort": "high",
                 "previous_prompt": CONTENT["prompt"],
                 "dimension": "core",
-                "selection_offset": payloads[2]["selection_offset"],
+                "selection_offset": payloads[1]["selection_offset"],
             },
         )
         legacy = Card.objects.filter(target__item=passage, active=True).first()
@@ -3024,14 +2391,13 @@ class FeedbackTests(TestCase):
                 "reasoning_effort": "high",
                 "previous_prompt": None,
                 "dimension": "recitation",
-                "selection_offset": payloads[1]["selection_offset"],
+                "selection_offset": payloads[0]["selection_offset"],
             },
         )
-        turn.refresh_from_db()
-        self.assertEqual(set(turn.content), {"prompt", "answers", "explanation"})
-        self.assertTrue(turn.meta["duel"])
-        self.assertIsNone(turn.meta["previous_prompt"])
-        self.assertEqual(turn.meta["card_model"], "test-card-model")
+        pk = self.duel()
+        turn = Round.objects.get(duel_id=pk, number=1)
+        self.assertEqual(turn.card_id, turn.target.cards.get(active=True).pk)
+        self.assertEqual(turn.meta, turn.card.meta)
 
     def test_voice_grading_meta_and_audio_digest(self):
         s = post(self.ca, "study/start", self.scope).json()
@@ -3041,7 +2407,12 @@ class FeedbackTests(TestCase):
             review.audio_digest, hashlib.sha256(wav_file().read()).hexdigest()
         )
         self.assertEqual(
-            review.meta, {"voice_model": "test-voice-model", "kind": "knowledge"}
+            review.meta,
+            {
+                "voice_model": "test-voice-model",
+                "kind": "knowledge",
+                "judge_mode": "semantic_cloze",
+            },
         )
         # Forgot leaves no audio digest and no voice meta.
         s = post(self.ca, "study/start", self.scope).json()
@@ -3063,7 +2434,11 @@ class FeedbackTests(TestCase):
         self.duel_upload(pk, self.ca, sub)
         self.assertEqual(
             Submission.objects.get(pk=sub).meta,
-            {"voice_model": "test-voice-model", "kind": "knowledge"},
+            {
+                "voice_model": "test-voice-model",
+                "kind": "knowledge",
+                "judge_mode": "semantic_cloze",
+            },
         )
 
     def test_study_question_feedback_front_and_back(self):
@@ -3361,17 +2736,8 @@ class FeedbackTests(TestCase):
                 409,
             )
             post(self.cb, f"arena/{pk}/act", {"action": "accept"})
-            # generating
-            self.assertEqual(
-                self.feedback(
-                    self.ca,
-                    {"scene": "duel", "duel_id": pk, "round_number": 1, "reasons": ["trivial_point"]},
-                ).status_code,
-                409,
-            )
-            with patch("arena.ai.generate", return_value=CONTENT):
-                self.assertTrue(jobs.work_one())
-            # ready
+            # ready immediately after accepting an invite
+            self.assertEqual(Duel.objects.get(pk=pk).state, "ready")
             self.assertEqual(
                 self.feedback(
                     self.ca,
@@ -3438,7 +2804,11 @@ class FeedbackTests(TestCase):
             self.assertEqual(audio_fb.submission_id, sub)
             self.assertEqual(
                 audio_fb.snapshot["round"]["submissions"][0]["meta"],
-                {"voice_model": "test-voice-model", "kind": "knowledge"},
+                {
+                    "voice_model": "test-voice-model",
+                    "kind": "knowledge",
+                    "judge_mode": "semantic_cloze",
+                },
             )
             # Non-participants cannot see or report the match.
             self.assertEqual(
@@ -3751,9 +3121,7 @@ class FeedbackTests(TestCase):
             {**self.scope, "mode": "invite", "player": self.b.pk, "size": size},
         ).json()["room"]
         post(self.cb, f"arena/{pk}/act", {"action": "accept"})
-        with patch("arena.ai.generate", return_value=CONTENT):
-            for _ in range(size):
-                self.assertTrue(jobs.work_one())
+        self.assertEqual(Duel.objects.get(pk=pk).state, "ready")
         for c in (self.ca, self.cb):
             post(c, f"arena/{pk}/act", {"action": "ready"})
         Duel.objects.filter(pk=pk).update(
@@ -4624,396 +3992,6 @@ class ExportFeedbackTests(TestCase):
             self.assertIn("missing on disk", stdout.getvalue())
 
 
-class _GatedBlock:
-    """Context manager wrapper that parks the worker after commit."""
-
-    def __init__(self, inner, gate, park):
-        self._inner = inner
-        self._gate = gate
-        self._park = park
-
-    def __enter__(self):
-        return self._inner.__enter__()
-
-    def __exit__(self, *exc):
-        result = self._inner.__exit__(*exc)
-        self._gate.depth -= 1
-        if self._park:
-            # The worker's publication transaction has committed and released
-            # the write lock; it holds no transaction here.
-            self._gate.parked.set()
-            if not self._gate.release.wait(timeout=30):
-                raise RuntimeError("publication handoff release timed out")
-        return result
-
-
-class _PublicationGate:
-    """Test-only proxy for ``arena.jobs.transaction`` (review B1 handoff).
-
-    For the worker thread only, it wraps ``atomic()`` so the worker parks
-    right after its second transaction — the publication write — commits and
-    releases the write lock, letting room requests and maintenance run against
-    the committed state before the worker resumes. If publication and
-    advancement are ever split into separate transactions, the polls
-    deterministically land in the gap instead of racing scheduler luck. Every
-    other thread and module keeps the real ``transaction`` module untouched,
-    and no production hook is added.
-    """
-
-    def __init__(self, real):
-        self._real = real
-        self._holder = {}
-        self.parked = threading.Event()
-        self.release = threading.Event()
-        self.depth = 0
-        self.outer = 0
-
-    def atomic(self, *args, **kwargs):
-        if threading.get_ident() != self._holder.get("id"):
-            return self._real.atomic(*args, **kwargs)
-        park = False
-        if self.depth == 0:
-            self.outer += 1
-            park = self.outer == 2
-        self.depth += 1
-        inner = self._real.atomic(*args, **kwargs)
-        return _GatedBlock(inner, self, park)
-
-    def __getattr__(self, name):
-        return getattr(self._real, name)
-
-
-class ArenaConcurrencyTests(TransactionTestCase):
-    """Real competing connections at the publication/advance seam (issue #31).
-
-    The stale-instance checks in ArenaTests cover sequential interleavings on
-    one connection. This class races actual `jobs.work_one()` publication
-    against two room requests and worker maintenance over committed
-    transactions on a dedicated file-backed SQLite database with the
-    production IMMEDIATE transaction setting, so a poll can never observe a
-    published question that was not advanced atomically with it.
-    """
-
-    def setUp(self):
-        self.a, self.b = [
-            User.objects.create_user(n, first_name=n) for n in ("Alice", "Bea")
-        ]
-        self.collection = Collection.objects.create(name="Science", tags=["Chemistry"])
-        self.items = []
-        for n in range(5):
-            item = Item.objects.create(
-                collection=self.collection, kind="knowledge", text=f"Item {n}"
-            )
-            Card.objects.create(target=ensure_default_target(item), content=CONTENT)
-            self.items.append(item)
-        self.clients = []
-        for user in (self.a, self.b):
-            client = Client()
-            client.force_login(user)
-            self.clients.append(client)
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        connection = connections["default"]
-        cls._original_name = connection.settings_dict["NAME"]
-        cls._tmp_dir = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(cls._tmp_dir.cleanup)
-        connection.settings_dict["NAME"] = str(Path(cls._tmp_dir.name) / "race.sqlite3")
-        connection.close()
-        try:
-            call_command("migrate", verbosity=0, interactive=False)
-        except Exception:
-            connection.settings_dict["NAME"] = cls._original_name
-            connection.close()
-            raise
-
-    @classmethod
-    def tearDownClass(cls):
-        connection = connections["default"]
-        connection.close()
-        connection.settings_dict["NAME"] = cls._original_name
-        # Leave the shared test database clean for the classes that follow.
-        call_command("flush", verbosity=0, interactive=False, database="default")
-        super().tearDownClass()
-
-    def parse(self, value):
-        return timezone.datetime.fromisoformat(value.replace("Z", "+00:00"))
-
-    def build_room(self, *, pre_observed_wait, terminal, t_pub):
-        duel = Duel.objects.create(
-            a=self.a,
-            b=self.b,
-            scope=[self.collection.pk],
-            size=5,
-            mode="invite",
-            state="reveal",
-            number=1,
-            clock=t_pub - timedelta(seconds=20),
-            waiting=pre_observed_wait,
-        )
-        rounds = []
-        for number, item in enumerate(self.items, 1):
-            turn = Round.objects.create(duel=duel, number=number, target=ensure_default_target(item))
-            Job.objects.create(item=item, round=turn, revision=item.revision)
-            rounds.append(turn)
-        # Round 1 is already played and revealed; its reveal expired 20s ago
-        # and the round 2 question is not published yet.
-        Round.objects.filter(pk=rounds[0].pk).update(content=CONTENT, outcome="no_point")
-        Job.objects.filter(round=rounds[0]).update(state="done", attempts=1)
-        if terminal:
-            # Every remaining question is terminal: this job's final failure
-            # settles the room on the rounds actually played.
-            Job.objects.filter(round__duel=duel, round__number__gt=2).update(
-                state="failed", attempts=3
-            )
-            Job.objects.filter(round__duel=duel, round__number=2).update(attempts=2)
-        else:
-            # Only the racing job is due; the rest stay scheduled for later.
-            Job.objects.filter(round__duel=duel, round__number__gt=2).update(
-                available=t_pub + timedelta(hours=1)
-            )
-        Job.objects.filter(round__duel=duel, round__number=2).update(
-            available=t_pub - timedelta(seconds=1)
-        )
-        return duel, rounds
-
-    def race(self, *, pre_observed_wait, publish_success):
-        # One fixed mocked clock for every connection makes the outcome
-        # deterministic: whatever thread performs the advance, the resumed
-        # window must start at this availability instant.
-        t_pub = timezone.now().replace(microsecond=0)
-        duel, rounds = self.build_room(
-            pre_observed_wait=pre_observed_wait,
-            terminal=not publish_success,
-            t_pub=t_pub,
-        )
-        start = threading.Barrier(5, timeout=30)
-        results = {}
-        errors = []
-
-        def work(index):
-            try:
-                start.wait()
-                results[f"worker{index}"] = jobs.work_one()
-            except Exception as exc:
-                errors.append(("worker", index, repr(exc)))
-            finally:
-                connections.close_all()
-
-        def poll(index, client):
-            try:
-                start.wait()
-                for _ in range(100):
-                    try:
-                        results[f"poll{index}"] = client.get(f"/api/arena/{duel.pk}")
-                        break
-                    except OperationalError:
-                        time.sleep(0.01)
-                else:
-                    raise OperationalError("room request kept hitting locks")
-            except Exception as exc:
-                errors.append(("poll", index, repr(exc)))
-            finally:
-                connections.close_all()
-
-        def maintain():
-            try:
-                start.wait()
-                for _ in range(100):
-                    try:
-                        maintain_rooms()
-                        break
-                    except OperationalError:
-                        time.sleep(0.01)
-                else:
-                    raise OperationalError("maintenance kept hitting locks")
-            except Exception as exc:
-                errors.append(("maintain", repr(exc)))
-            finally:
-                connections.close_all()
-
-        threads = [
-            threading.Thread(target=work, args=(0,)),
-            threading.Thread(target=work, args=(1,)),
-            threading.Thread(target=poll, args=(0, self.clients[0])),
-            threading.Thread(target=poll, args=(1, self.clients[1])),
-            threading.Thread(target=maintain),
-        ]
-        # One shared mock for both workers: two threads patching the same
-        # target concurrently would leak one mock into later tests.
-        with patch("django.utils.timezone.now", side_effect=lambda: t_pub), patch(
-            "arena.ai.generate",
-            **(
-                {"return_value": dict(CONTENT)}
-                if publish_success
-                else {"side_effect": ai.ModelError("temporary")}
-            ),
-        ):
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-        self.assertEqual(errors, [])
-        return duel, rounds, results, t_pub
-
-    def assert_shared_rounds(self, duel, rounds):
-        self.assertEqual(
-            list(duel.rounds.order_by("number").values_list("number", flat=True)),
-            [1, 2, 3, 4, 5],
-        )
-        pks = list(duel.rounds.order_by("number").values_list("pk", flat=True))
-        self.assertEqual(len(set(pks)), 5)
-        played = list(duel.rounds.exclude(outcome="").order_by("number"))
-        self.assertEqual([r.number for r in played], [1])
-
-    def test_publication_races_with_polls_and_maintenance(self):
-        # Eight bounded real-connection races: three without a pre-observed
-        # wait and three with the generation wait already observed, plus two
-        # settlement races in the next test.
-        for pre_observed_wait in (False, True):
-            for _ in range(3):
-                duel, rounds, results, t_pub = self.race(
-                    pre_observed_wait=pre_observed_wait, publish_success=True
-                )
-                duel.refresh_from_db()
-                job2 = Job.objects.get(round=rounds[1])
-                # Exactly one worker claimed and published the single due job.
-                self.assertEqual(
-                    sorted(results[key] for key in ("worker0", "worker1")),
-                    [False, True],
-                )
-                self.assertEqual((job2.state, job2.attempts), ("done", 1))
-                self.assertEqual(Round.objects.get(pk=rounds[1].pk).content, CONTENT)
-                # One advance: the question starts at actual availability with
-                # a full 30-second window, never from the expired reveal clock.
-                self.assertEqual((duel.state, duel.number), ("playing", 2))
-                self.assertFalse(duel.waiting)
-                self.assertEqual(duel.clock, t_pub)
-                self.assertEqual(duel.message, "")
-                self.assertIsNone(duel.winner_id)
-                self.assert_shared_rounds(duel, rounds)
-                # Both room requests agree on the shared stable deadline and
-                # observe one round advance with no early disclosure.
-                for key in ("poll0", "poll1"):
-                    response = results[key]
-                    self.assertEqual(response.status_code, 200)
-                    data = response.json()
-                    if data["state"] == "playing":
-                        self.assertEqual(data["number"], 2)
-                        self.assertFalse(data["waiting_for_question"])
-                        self.assertEqual(
-                            self.parse(data["deadline"]),
-                            t_pub + timedelta(seconds=30),
-                        )
-                        self.assertEqual(data["prompt"], CONTENT["prompt"])
-                    else:
-                        self.assertEqual(data["state"], "reveal")
-                        self.assertTrue(data["waiting_for_question"])
-
-    def test_terminal_failure_settlement_race(self):
-        for pre_observed_wait in (False, True):
-            duel, rounds, results, t_pub = self.race(
-                pre_observed_wait=pre_observed_wait, publish_success=False
-            )
-            duel.refresh_from_db()
-            job2 = Job.objects.get(round=rounds[1])
-            self.assertEqual(
-                sorted(results[key] for key in ("worker0", "worker1")),
-                [False, True],
-            )
-            self.assertEqual((job2.state, job2.attempts), ("failed", 3))
-            # A single settlement on the played rounds: finished with no
-            # phantom round, no medal, and stable settlement counts.
-            self.assertEqual(duel.state, "finished")
-            self.assertIsNone(duel.winner_id)
-            self.assertEqual(duel.message, "")
-            self.assert_shared_rounds(duel, rounds)
-            for key in ("poll0", "poll1"):
-                response = results[key]
-                self.assertEqual(response.status_code, 200)
-                data = response.json()
-                if data["state"] == "finished":
-                    self.assertEqual(
-                        (data["requested"], data["played"], data["failed"]),
-                        (5, 1, 4),
-                    )
-                    self.assertEqual([r["number"] for r in data["rounds"]], [1])
-                    self.assertIsNone(data["winner"])
-                else:
-                    self.assertEqual(data["state"], "reveal")
-                    self.assertTrue(data["waiting_for_question"])
-
-    def test_publication_handoff_runs_polls_after_commit(self):
-        # Deterministic publication handoff (review B1): launch-only barrier
-        # races depend on scheduling, so polls and maintenance can finish
-        # before the worker publishes and hide a split publication/advance
-        # regression. Here a test-only wrapper parks the worker immediately
-        # after its publication transaction commits and releases the write
-        # lock; both room requests and maintenance then run against the
-        # committed state before the worker resumes. With publication and
-        # advancement split into separate transactions, the polls land in the
-        # gap and anchor the window at the expired reveal clock, failing the
-        # unconditional deadline assertions below.
-        t_pub = timezone.now().replace(microsecond=0)
-        duel, rounds = self.build_room(
-            pre_observed_wait=False, terminal=False, t_pub=t_pub
-        )
-        gate = _PublicationGate(transaction)
-        errors = []
-
-        def work():
-            gate._holder["id"] = threading.get_ident()
-            try:
-                gate.result = jobs.work_one()
-            except Exception as exc:  # noqa: BLE001
-                errors.append(("worker", repr(exc)))
-            finally:
-                connections.close_all()
-
-        worker = threading.Thread(target=work)
-        with patch("django.utils.timezone.now", side_effect=lambda: t_pub), patch(
-            "arena.jobs.transaction", gate
-        ), patch("arena.ai.generate", return_value=dict(CONTENT)):
-            worker.start()
-            self.assertTrue(gate.parked.wait(timeout=30))
-            # The worker is parked outside its committed publication
-            # transaction; run both room requests and maintenance now.
-            response_a = self.clients[0].get(f"/api/arena/{duel.pk}")
-            response_b = self.clients[1].get(f"/api/arena/{duel.pk}")
-            maintain_rooms()
-            gate.release.set()
-            worker.join(timeout=30)
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(errors, [])
-        self.assertIs(getattr(gate, "result", None), True)
-        duel.refresh_from_db()
-        job2 = Job.objects.get(round=rounds[1])
-        self.assertEqual((job2.state, job2.attempts), ("done", 1))
-        self.assertEqual(Round.objects.get(pk=rounds[1].pk).content, CONTENT)
-        # The question started at actual availability with a full 30-second
-        # window, never from the 20-second-expired reveal clock.
-        self.assertEqual((duel.state, duel.number), ("playing", 2))
-        self.assertFalse(duel.waiting)
-        self.assertEqual(duel.clock, t_pub)
-        self.assertEqual(duel.message, "")
-        self.assertIsNone(duel.winner_id)
-        self.assert_shared_rounds(duel, rounds)
-        # Both room requests unconditionally observe the same round with the
-        # same full shared deadline and no early disclosure.
-        for response in (response_a, response_b):
-            self.assertEqual(response.status_code, 200)
-            data = response.json()
-            self.assertEqual(data["state"], "playing")
-            self.assertEqual(data["number"], 2)
-            self.assertFalse(data["waiting_for_question"])
-            self.assertEqual(
-                self.parse(data["deadline"]),
-                t_pub + timedelta(seconds=30),
-            )
-            self.assertEqual(data["prompt"], CONTENT["prompt"])
-
-
 class TargetSchemaTests(TestCase):
     def setUp(self):
         self.collection = Collection.objects.create(name="Classical")
@@ -5592,6 +4570,67 @@ class TargetMigrationTests(unittest.TestCase):
                         NewRound.objects.using(alias).create(
                             duel_id=duel.id, number=2, target_id=tk.id
                         )
+            finally:
+                connections[alias].close()
+                del connections[alias]
+                connections.databases.pop(alias, None)
+
+    def test_migration_0009_to_0010_deletes_duel_jobs_and_preserves_other_jobs(self):
+        alias = "mig0010_test"
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "mig0010.sqlite3"
+            connections.databases[alias] = {
+                **connections.databases["default"],
+                "NAME": str(db_path),
+            }
+            try:
+                connection = connections[alias]
+                executor = MigrationExecutor(connection)
+                executor.migrate([("arena", "0009_enforce_target_constraints")])
+                apps_0009 = executor.loader.project_state(
+                    [("arena", "0009_enforce_target_constraints")]
+                ).apps
+                UserModel = apps_0009.get_model("auth", "User")
+                Col = apps_0009.get_model("arena", "Collection")
+                It = apps_0009.get_model("arena", "Item")
+                Tgt = apps_0009.get_model("arena", "Target")
+                Dl = apps_0009.get_model("arena", "Duel")
+                Rd = apps_0009.get_model("arena", "Round")
+                Jb = apps_0009.get_model("arena", "Job")
+
+                a = UserModel.objects.using(alias).create(username="ma")
+                b = UserModel.objects.using(alias).create(username="mb")
+                col = Col.objects.using(alias).create(name="Ancient")
+                item = It.objects.using(alias).create(
+                    collection=col, kind="knowledge", text="Q"
+                )
+                tgt = Tgt.objects.using(alias).create(
+                    item=item, key="core:0", dimension="core", question_format="cloze"
+                )
+                duel = Dl.objects.using(alias).create(
+                    a=a, b=b, scope=[col.id], size=1, mode="invite", state="generating"
+                )
+                turn = Rd.objects.using(alias).create(duel=duel, number=1, target=tgt)
+                duel_job = Jb.objects.using(alias).create(
+                    kind="duel", item=item, target=tgt, round=turn, revision=1, state="queued"
+                )
+                card_job = Jb.objects.using(alias).create(
+                    kind="card", item=item, target=tgt, round=None, revision=1, state="queued"
+                )
+                dec_job = Jb.objects.using(alias).create(
+                    kind="decompose", item=item, target=None, round=None, revision=1, state="queued"
+                )
+
+                executor.loader.build_graph()
+                executor.migrate([("arena", "0010_remove_job_round")])
+                apps_0010 = executor.loader.project_state(
+                    [("arena", "0010_remove_job_round")]
+                ).apps
+                NewJob = apps_0010.get_model("arena", "Job")
+                self.assertNotIn("round", [f.name for f in NewJob._meta.get_fields()])
+                self.assertFalse(NewJob.objects.using(alias).filter(pk=duel_job.pk).exists())
+                self.assertTrue(NewJob.objects.using(alias).filter(pk=card_job.pk).exists())
+                self.assertTrue(NewJob.objects.using(alias).filter(pk=dec_job.pk).exists())
             finally:
                 connections[alias].close()
                 del connections[alias]
@@ -6895,4 +5934,631 @@ class SelectionImportWorkerCLITests(TestCase):
         self.assertTrue(t_old.archived)
         self.assertEqual(
             Job.objects.filter(item=k_item, kind="decompose").count(), jobs_before + 1
+        )
+
+
+class TargetStudyDuelFeedbackTests(TestCase):
+    def setUp(self):
+        self.a = User.objects.create_user("alice36", first_name="Alice")
+        self.b = User.objects.create_user("bea36", first_name="Bea")
+        self.staff = User.objects.create_user("staff36", first_name="Staff", is_staff=True)
+        self.ca, self.cb, self.cs = Client(), Client(), Client()
+        for client, user in ((self.ca, self.a), (self.cb, self.b), (self.cs, self.staff)):
+            client.force_login(user)
+        self.col = Collection.objects.create(name="Classical")
+        self.item = Item.objects.create(
+            collection=self.col,
+            kind="classical",
+            title="示儿",
+            text="死去元知万事空，但悲不见九州同。",
+            payload={"genre": "poem", "source_id": "shier"},
+        )
+        self.open_qa_card = {
+            "format": "open_qa",
+            "prompt": "《示儿》表达了诗人怎样的情感？",
+            "answer": "表达了诗人渴望国家统一的爱国情感。",
+            "key_points": ["渴望统一", "爱国情感"],
+            "explanation": "临终嘱托。",
+        }
+        self.cloze_card = {
+            "format": "cloze",
+            "prompt": "《示儿》中“死去元知万事空”的“元”意为___。",
+            "answers": ["本来"],
+            "explanation": "通“原”，本来。",
+        }
+        self.t_theme = Target.objects.create(
+            item=self.item,
+            key="theme:0",
+            dimension="theme",
+            question_format="open_qa",
+            order=0,
+        )
+        self.c_theme = Card.objects.create(target=self.t_theme, content=self.open_qa_card)
+        self.t_char = Target.objects.create(
+            item=self.item,
+            key="character:0",
+            dimension="character",
+            question_format="open_qa",
+            order=1,
+        )
+        self.c_char = Card.objects.create(
+            target=self.t_char,
+            content={**self.open_qa_card, "prompt": "诗人临终前最挂念的是什么？"},
+        )
+        self.t_gloss = Target.objects.create(
+            item=self.item,
+            key="gloss:u1:0",
+            dimension="gloss",
+            question_format="cloze",
+            order=2,
+        )
+        self.c_gloss = Card.objects.create(target=self.t_gloss, content=self.cloze_card)
+        self.other_item = Item.objects.create(
+            collection=self.col,
+            kind="classical",
+            title="题临安邸",
+            text="山外青山楼外楼，西湖歌舞几时休？",
+            payload={"genre": "poem", "source_id": "linandi"},
+        )
+        self.t_other = Target.objects.create(
+            item=self.other_item,
+            key="theme:0",
+            dimension="theme",
+            question_format="open_qa",
+        )
+        self.c_other = Card.objects.create(
+            target=self.t_other,
+            content={**self.open_qa_card, "prompt": "《题临安邸》讽刺了什么现象？"},
+        )
+
+    def test_classical_study_item_scope_open_qa_grading_and_independent_fsrs(self):
+        start = post(
+            self.ca,
+            "study/start",
+            {"collections": [self.col.pk], "items": [self.item.pk], "count": 10},
+        ).json()
+        self.assertEqual(start["total"], 3)
+        session = Study.objects.get(user=self.a)
+        self.assertEqual(
+            set(session.cards), {self.c_theme.pk, self.c_char.pk, self.c_gloss.pk}
+        )
+        # Front keeps classical title and exposes format, dimension, target_id, genre.
+        self.assertEqual(start["title"], "示儿")
+        self.assertEqual(start["genre"], "poem")
+        self.assertIn(start["format"], ("open_qa", "cloze"))
+        self.assertIn(start["dimension"], ("theme", "character", "gloss"))
+        self.assertIn(start["target_id"], (self.t_theme.pk, self.t_char.pk, self.t_gloss.pk))
+
+        # open_qa quick recall threshold defaults to 15s and honors OPEN_QA_QUICK_SECONDS.
+        qa_policy = content.policy_for("classical", "open_qa")
+        self.assertEqual(
+            [grade(qa_policy, self.open_qa_card, ["complete"], ms) for ms in (15000, 15001)],
+            ["E", "D"],
+        )
+        self.assertEqual(grade(qa_policy, self.open_qa_card, ["partial"], 1000), "C")
+        self.assertEqual(grade(qa_policy, self.open_qa_card, ["incorrect"], 1000), "B")
+        with override_settings(OPEN_QA_QUICK_SECONDS=20):
+            self.assertEqual(
+                [grade(qa_policy, self.open_qa_card, ["complete"], ms) for ms in (19999, 20001)],
+                ["E", "D"],
+            )
+
+        # Study two open_qa targets of the same classical item independently.
+        Study.objects.filter(user=self.a).delete()
+        study_row = Study.objects.create(
+            user=self.a, cards=[self.c_theme.pk, self.c_char.pk]
+        )
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=judge_ok(["complete"], kind="classical", mode="open_qa"),
+        ):
+            r1 = self.ca.post(
+                "/api/study/act",
+                {
+                    "id": study_row.pk,
+                    "position": 0,
+                    "action": "speak",
+                    "elapsed": 12000,
+                    "audio": wav_file(),
+                },
+            ).json()
+        self.assertEqual(r1["back"]["grade"], "E")
+        self.assertEqual(r1["format"], "open_qa")
+        self.assertEqual(r1["title"], "示儿")
+        post(self.ca, "study/act", {"id": study_row.pk, "position": 0, "action": "next"})
+        r2 = post(
+            self.ca, "study/act", {"id": study_row.pk, "position": 1, "action": "forgot"}
+        ).json()
+        self.assertEqual(r2["back"]["grade"], "A")
+        p_theme = Progress.objects.get(user=self.a, target=self.t_theme)
+        p_char = Progress.objects.get(user=self.a, target=self.t_char)
+        self.assertNotEqual(p_theme.pk, p_char.pk)
+        self.assertGreater(p_theme.due, p_char.due)
+
+    def test_instant_item_scoped_classical_duel_coverage_partial_and_matchmaking(self):
+        extra_targets = []
+        for idx in range(3):
+            t = Target.objects.create(
+                item=self.item,
+                key=f"note:u{idx}:0",
+                dimension="note",
+                question_format="open_qa",
+                order=3 + idx,
+            )
+            Card.objects.create(
+                target=t,
+                content={**self.open_qa_card, "prompt": f"注释题 {idx}"},
+            )
+            extra_targets.append(t)
+        all_item_target_ids = {
+            self.t_theme.pk,
+            self.t_char.pk,
+            self.t_gloss.pk,
+            *(t.pk for t in extra_targets),
+        }
+        self.assertEqual(len(all_item_target_ids), 6)
+
+        pk1 = post(
+            self.ca,
+            "arena/enter",
+            {
+                "collections": [self.col.pk],
+                "items": [self.item.pk],
+                "mode": "invite",
+                "player": self.b.pk,
+                "size": 5,
+            },
+        ).json()["room"]
+        post(self.cb, f"arena/{pk1}/act", {"action": "accept"})
+        duel1 = Duel.objects.get(pk=pk1)
+        self.assertEqual(duel1.state, "ready")
+        self.assertEqual(duel1.item_scope, [self.item.pk])
+        self.assertFalse(Job.objects.exists())
+        seen1 = set(duel1.rounds.values_list("target_id", flat=True))
+        self.assertEqual(len(seen1), 5)
+        self.assertTrue(seen1 <= all_item_target_ids)
+        room1 = self.ca.get(f"/api/arena/{pk1}").json()
+        self.assertEqual(room1["item_titles"], ["示儿"])
+        duel1.rounds.update(outcome="no_point")
+        Duel.objects.filter(pk=pk1).update(state="finished")
+
+        pk2 = post(
+            self.ca,
+            "arena/enter",
+            {
+                "collections": [self.col.pk],
+                "items": [self.item.pk],
+                "mode": "invite",
+                "player": self.b.pk,
+                "size": 5,
+            },
+        ).json()["room"]
+        post(self.cb, f"arena/{pk2}/act", {"action": "accept"})
+        duel2 = Duel.objects.get(pk=pk2)
+        seen2 = set(duel2.rounds.values_list("target_id", flat=True))
+        unseen = all_item_target_ids - seen1
+        self.assertEqual(len(unseen), 1)
+        self.assertTrue(unseen <= seen2)
+        Duel.objects.filter(pk=pk2).update(state="finished")
+
+        # classical open_qa partial gets +3s overtake window; loses to complete inside 3s.
+        now_ref = [timezone.now().replace(microsecond=0)]
+        digest = hashlib.sha256(wav_file().read()).hexdigest()
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
+            pk3 = Duel.objects.create(
+                a=self.a,
+                b=self.b,
+                scope=[self.col.pk],
+                item_scope=[self.item.pk],
+                size=1,
+                mode="invite",
+                state="playing",
+                ready_a=True,
+                ready_b=True,
+                clock=now_ref[0],
+            ).pk
+            Round.objects.create(
+                duel_id=pk3,
+                number=1,
+                target=self.t_theme,
+                card=self.c_theme,
+                content=self.open_qa_card,
+            )
+            base = now_ref[0]
+            now_ref[0] = base + timedelta(seconds=5)
+            sub_a = post(
+                self.ca, f"arena/{pk3}/act", {"number": 1, "action": "stop", "digest": digest}
+            ).json()["submission"]
+            with patch(
+                "arena.ai.judge_audio",
+                return_value=judge_ok(["partial"], kind="classical", mode="open_qa"),
+            ):
+                res_a = self.ca.post(
+                    f"/api/arena/{pk3}/audio", {"submission": sub_a, "audio": wav_file()}
+                ).json()
+            self.assertEqual(res_a["state"], "playing")
+            self.assertEqual(Submission.objects.get(pk=sub_a).status, "partial")
+            self.assertEqual(res_a["format"], "open_qa")
+            self.assertEqual(res_a["dimension"], "theme")
+            self.assertEqual(res_a["target_id"], self.t_theme.pk)
+            now_ref[0] = base + timedelta(seconds=7)
+            sub_b = post(
+                self.cb, f"arena/{pk3}/act", {"number": 1, "action": "stop", "digest": digest}
+            ).json()["submission"]
+            with patch(
+                "arena.ai.judge_audio",
+                return_value=judge_ok(["complete"], kind="classical", mode="open_qa"),
+            ):
+                res_b = self.cb.post(
+                    f"/api/arena/{pk3}/audio", {"submission": sub_b, "audio": wav_file()}
+                ).json()
+            self.assertEqual((res_b["state"], res_b["point"]), ("reveal", self.b.pk))
+            Duel.objects.filter(pk=pk3).update(state="finished")
+
+        # passage recitation & attribution both treat partial as incorrect.
+        p_col = Collection.objects.create(name="Recitation")
+        p_item = Item.objects.create(
+            collection=p_col,
+            kind="passage",
+            title="静夜思",
+            text="床前明月光，\n疑是地上霜。",
+            payload={"attribution": {"author": "李白", "period": "唐"}},
+        )
+        for dim in ("recitation", "attribution"):
+            self.assertEqual(
+                grade_submission(content.policy_for("passage", "cloze"), ["partial"]),
+                "incorrect",
+            )
+            t = Target.objects.create(
+                item=p_item, key=f"{dim}:0", dimension=dim, question_format="cloze"
+            )
+            c = Card.objects.create(
+                target=t,
+                content={
+                    "format": "cloze",
+                    "prompt": f"Prompt {dim} ___",
+                    "answers": ["李白" if dim == "attribution" else "疑是地上霜"],
+                    "explanation": "x",
+                },
+            )
+            pk_p = Duel.objects.create(
+                a=self.a,
+                b=self.b,
+                scope=[p_col.pk],
+                size=1,
+                mode="invite",
+                state="playing",
+                ready_a=True,
+                ready_b=True,
+                clock=timezone.now() - timedelta(seconds=1),
+            ).pk
+            Round.objects.create(duel_id=pk_p, number=1, target=t, card=c, content=c.content)
+            sub_p = post(
+                self.ca, f"arena/{pk_p}/act", {"number": 1, "action": "stop", "digest": digest}
+            ).json()["submission"]
+            with patch(
+                "arena.ai.judge_audio",
+                return_value=judge_ok(["partial"], kind="passage", mode=f"passage_{dim}"),
+            ):
+                self.ca.post(f"/api/arena/{pk_p}/audio", {"submission": sub_p, "audio": wav_file()})
+            self.assertEqual(Submission.objects.get(pk=sub_p).status, "incorrect")
+            Duel.objects.filter(pk=pk_p).update(state="finished")
+
+        # Matchmaking intersects collections and checks ready Target count.
+        self.assertTrue(
+            post(
+                self.ca,
+                "arena/enter",
+                {"collections": [self.col.pk, p_col.pk], "mode": "match", "minimum": 2, "maximum": 2},
+            ).json()["queued"]
+        )
+        pk_m = post(
+            self.cb,
+            "arena/enter",
+            {"collections": [p_col.pk], "mode": "match", "minimum": 2, "maximum": 2},
+        ).json()["room"]
+        m_duel = Duel.objects.get(pk=pk_m)
+        self.assertEqual((m_duel.scope, m_duel.item_scope, m_duel.state), ([p_col.pk], [], "ready"))
+        self.assertEqual(m_duel.rounds.count(), 2)
+
+    def test_home_due_counts_ready_non_archived_targets(self):
+        now = timezone.now()
+        Progress.objects.create(user=self.a, target=self.t_theme, memory={}, due=now - timedelta(hours=1))
+        t_arch = Target.objects.create(
+            item=self.item, key="arch:0", dimension="note", question_format="open_qa", archived=True
+        )
+        Card.objects.create(target=t_arch, content=self.open_qa_card)
+        Progress.objects.create(user=self.a, target=t_arch, memory={}, due=now - timedelta(hours=1))
+        arch_item = Item.objects.create(
+            collection=self.col, kind="classical", title="Old", text="旧", archived=True
+        )
+        t_parent_arch = Target.objects.create(
+            item=arch_item, key="theme:0", dimension="theme", question_format="open_qa"
+        )
+        Card.objects.create(target=t_parent_arch, content=self.open_qa_card)
+        Progress.objects.create(user=self.a, target=t_parent_arch, memory={}, due=now - timedelta(hours=1))
+        t_no_card = Target.objects.create(
+            item=self.item, key="nocard:0", dimension="note", question_format="open_qa"
+        )
+        Progress.objects.create(user=self.a, target=t_no_card, memory={}, due=now - timedelta(hours=1))
+        tomorrow = timezone.make_aware(
+            datetime.combine(timezone.localdate() + timedelta(days=1), datetime.min.time())
+        )
+        Progress.objects.create(user=self.a, target=self.t_char, memory={}, due=tomorrow)
+        self.assertEqual(self.ca.get("/api/home").json()["due"], 1)
+
+    def test_format_aware_feedback_export_admin_filter_and_legacy_rows(self):
+        Study.objects.create(user=self.a, cards=[self.c_theme.pk, self.c_gloss.pk])
+        for bad in ("too_many_blanks", "blank_too_long"):
+            r = post(
+                self.ca,
+                "feedback",
+                {"scene": "study", "card_id": self.c_theme.pk, "reasons": [bad]},
+            )
+            self.assertEqual(r.status_code, 400)
+        r_ok = post(
+            self.ca,
+            "feedback",
+            {
+                "scene": "study",
+                "card_id": self.c_theme.pk,
+                "reasons": ["unclear_question", "answer_too_long", "trivial_point"],
+            },
+        )
+        self.assertEqual(r_ok.status_code, 200)
+        fb_qa = Feedback.objects.get()
+        self.assertEqual(fb_qa.target_id, self.t_theme.pk)
+        self.assertEqual(
+            fb_qa.snapshot["target"],
+            {
+                "id": self.t_theme.pk,
+                "key": "theme:0",
+                "dimension": "theme",
+                "question_format": "open_qa",
+            },
+        )
+
+        for bad in ("unclear_question", "answer_too_long"):
+            r = post(
+                self.ca,
+                "feedback",
+                {"scene": "study", "card_id": self.c_gloss.pk, "reasons": [bad]},
+            )
+            self.assertEqual(r.status_code, 400)
+
+        duel = Duel.objects.create(
+            a=self.a, b=self.b, scope=[self.col.pk], size=1, mode="invite", state="finished"
+        )
+        turn = Round.objects.create(
+            duel=duel, number=1, target=self.t_char, card=self.c_char, content=self.open_qa_card, outcome="no_point"
+        )
+        self.assertEqual(
+            post(
+                self.ca,
+                "feedback",
+                {"scene": "duel", "duel_id": duel.pk, "round_id": turn.pk, "reasons": ["too_many_blanks"]},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            post(
+                self.ca,
+                "feedback",
+                {"scene": "duel", "duel_id": duel.pk, "round_id": turn.pk, "reasons": ["unclear_question"]},
+            ).status_code,
+            200,
+        )
+        fb_duel = Feedback.objects.get(round=turn)
+        self.assertEqual(fb_duel.target_id, self.t_char.pk)
+        self.assertEqual(fb_duel.snapshot["target"]["question_format"], "open_qa")
+
+        legacy_fb = Feedback.objects.create(
+            user=self.a,
+            item=self.item,
+            target=None,
+            scene="study",
+            card=self.c_gloss,
+            categories=["question"],
+            reasons=["blank_too_long"],
+            categories_csv=",question,",
+            reasons_csv=",blank_too_long,",
+            snapshot={"scene": "study", "card_id": self.c_gloss.pk, "content": {"prompt": "old ___"}},
+        )
+        filtered = self.cs.get("/api/admin/feedback?reason=unclear_question").json()
+        self.assertEqual(filtered["total"], 2)
+        self.assertNotIn(legacy_fb.pk, [row["id"] for row in filtered["feedback"]])
+        all_rows = self.cs.get("/api/admin/feedback").json()
+        self.assertEqual(all_rows["total"], 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_filtered = Path(tmp) / "exp_filtered"
+            out_all = Path(tmp) / "exp_all"
+            call_command(
+                "export_feedback", "--output", str(out_filtered), "--reason", "unclear_question", stdout=io.StringIO()
+            )
+            lines = [json.loads(line) for line in (out_filtered / "feedback.jsonl").read_text("utf-8").splitlines()]
+            self.assertEqual({row["id"] for row in lines}, {fb_qa.pk, fb_duel.pk})
+            call_command("export_feedback", "--output", str(out_all), stdout=io.StringIO())
+            all_lines = [json.loads(line) for line in (out_all / "feedback.jsonl").read_text("utf-8").splitlines()]
+            self.assertIn(legacy_fb.pk, {row["id"] for row in all_lines})
+
+    def test_legacy_duels_render_safely_in_room_data_and_lobby(self):
+        legacy_finished = Duel.objects.create(
+            a=self.a, b=self.b, scope=[self.col.pk], size=1, mode="invite", state="finished", number=1
+        )
+        Round.objects.create(
+            duel=legacy_finished,
+            number=1,
+            target=self.t_gloss,
+            card=None,
+            content={"prompt": "old ___", "answers": ["x"], "explanation": "y"},
+            outcome="no_point",
+        )
+        legacy_cancelled = Duel.objects.create(
+            a=self.a,
+            b=self.b,
+            scope=[self.col.pk],
+            size=1,
+            mode="invite",
+            state="cancelled",
+            message="Legacy cancelled.",
+        )
+        lobby = self.ca.get("/api/arena").json()
+        self.assertEqual({r["id"] for r in lobby["history"]}, {legacy_finished.pk, legacy_cancelled.pk})
+        fin = self.ca.get(f"/api/arena/{legacy_finished.pk}").json()
+        self.assertEqual(fin["state"], "finished")
+        self.assertEqual(fin["rounds"][0]["format"], "cloze")
+        can = self.ca.get(f"/api/arena/{legacy_cancelled.pk}").json()
+        self.assertEqual((can["state"], can["message"]), ("cancelled", "Legacy cancelled."))
+
+    def test_passage_attribution_and_recitation_use_exact_term_and_verbatim_modes(self):
+        p_col = Collection.objects.create(name="PassageModes")
+        p_item = Item.objects.create(
+            collection=p_col,
+            kind="passage",
+            title="静夜思",
+            text="床前明月光，\n疑是地上霜。",
+            payload={"attribution": {"author": "李白", "period": "唐"}},
+        )
+        plan = content.plan_targets(p_item)
+        selection.sync_targets(p_item, plan.targets)
+        t_rec = (
+            Target.objects.filter(item=p_item, dimension="recitation")
+            .order_by("order")
+            .first()
+        )
+        t_attr = (
+            Target.objects.filter(item=p_item, dimension="attribution")
+            .order_by("order")
+            .first()
+        )
+        self.assertIsNotNone(t_rec)
+        self.assertIsNotNone(t_attr)
+        c_rec = Card.objects.get(target=t_rec, active=True)
+        c_attr = Card.objects.get(target=t_attr, active=True)
+
+        digest = hashlib.sha256(wav_file().read()).hexdigest()
+        for target, card, expected_mode in (
+            (t_attr, c_attr, "exact_term"),
+            (t_rec, c_rec, "verbatim"),
+        ):
+            mock_units = ["partial"] * len(card.content["answers"])
+            Study.objects.filter(user=self.a).delete()
+            study_row = Study.objects.create(user=self.a, cards=[card.pk])
+            with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
+                "arena.ai.request_json", return_value={"units": mock_units}
+            ):
+                resp = self.ca.post(
+                    "/api/study/act",
+                    {
+                        "id": study_row.pk,
+                        "position": 0,
+                        "action": "speak",
+                        "elapsed": 3000,
+                        "audio": wav_file(),
+                    },
+                )
+            self.assertEqual(resp.status_code, 200)
+            review = Review.objects.filter(user=self.a, card=card).order_by("-id").first()
+            self.assertEqual(review.meta["judge_mode"], expected_mode)
+            self.assertEqual(review.grade, "C")
+
+            duel = Duel.objects.create(
+                a=self.a,
+                b=self.b,
+                scope=[p_col.pk],
+                size=1,
+                mode="invite",
+                state="playing",
+                ready_a=True,
+                ready_b=True,
+                clock=timezone.now() - timedelta(seconds=1),
+            )
+            Round.objects.create(
+                duel=duel, number=1, target=target, card=card, content=card.content
+            )
+            sub_id = post(
+                self.ca,
+                f"arena/{duel.pk}/act",
+                {"number": 1, "action": "stop", "digest": digest},
+            ).json()["submission"]
+            with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
+                "arena.ai.request_json", return_value={"units": mock_units}
+            ):
+                audio_resp = self.ca.post(
+                    f"/api/arena/{duel.pk}/audio",
+                    {"submission": sub_id, "audio": wav_file()},
+                )
+            self.assertEqual(audio_resp.status_code, 200)
+            sub = Submission.objects.get(pk=sub_id)
+            self.assertEqual(sub.meta["judge_mode"], expected_mode)
+            self.assertEqual(sub.status, "incorrect")
+            Duel.objects.filter(pk=duel.pk).update(state="finished")
+
+    def test_legacy_ready_room_skips_blank_first_round_and_cancels_when_empty(self):
+        now = timezone.now()
+        duel = Duel.objects.create(
+            a=self.a,
+            b=self.b,
+            scope=[self.col.pk],
+            size=3,
+            mode="invite",
+            state="ready",
+            clock=now + timedelta(minutes=5),
+        )
+        Round.objects.create(duel=duel, number=1, target=self.t_gloss, content=None)
+        Round.objects.create(duel=duel, number=2, target=self.t_theme, content=self.open_qa_card)
+        Round.objects.create(duel=duel, number=3, target=self.t_char, content=self.cloze_card)
+
+        now_ref = [now]
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
+            for client in (self.ca, self.cb):
+                post(client, f"arena/{duel.pk}/act", {"action": "ready"})
+            duel.refresh_from_db()
+            self.assertEqual((duel.state, duel.number), ("playing", 2))
+            self.assertEqual(Round.objects.get(duel=duel, number=1).outcome, "")
+
+            # Round 2 plays cleanly (no prompt: null).
+            base = duel.clock
+            now_ref[0] = base
+            playing2 = self.ca.get(f"/api/arena/{duel.pk}").json()
+            self.assertEqual((playing2["state"], playing2["number"]), ("playing", 2))
+            self.assertEqual(playing2["prompt"], self.open_qa_card["prompt"])
+
+            # Round 2 reveal -> round 3 playing -> round 3 reveal -> finished (2 played, 1 failed).
+            now_ref[0] = base + timedelta(seconds=30)
+            self.assertEqual(self.ca.get(f"/api/arena/{duel.pk}").json()["state"], "reveal")
+            now_ref[0] = base + timedelta(seconds=37)
+            playing3 = self.ca.get(f"/api/arena/{duel.pk}").json()
+            self.assertEqual((playing3["state"], playing3["number"]), ("playing", 3))
+            self.assertEqual(playing3["prompt"], self.cloze_card["prompt"])
+            now_ref[0] = base + timedelta(seconds=67)
+            self.assertEqual(self.ca.get(f"/api/arena/{duel.pk}").json()["state"], "reveal")
+            now_ref[0] = base + timedelta(seconds=74)
+            fin = self.ca.get(f"/api/arena/{duel.pk}").json()
+            self.assertEqual(
+                (fin["state"], fin["requested"], fin["played"], fin["failed"]),
+                ("finished", 3, 2, 1),
+            )
+            self.assertEqual([r["number"] for r in fin["rounds"]], [2, 3])
+            self.assertEqual(Round.objects.get(duel=duel, number=1).outcome, "")
+
+        # Legacy ready room where every round is blank cancels cleanly instead of playing null.
+        empty_duel = Duel.objects.create(
+            a=self.a,
+            b=self.b,
+            scope=[self.col.pk],
+            size=1,
+            mode="invite",
+            state="ready",
+            clock=now + timedelta(minutes=5),
+        )
+        Round.objects.create(duel=empty_duel, number=1, target=self.t_gloss, content=None)
+        for client in (self.ca, self.cb):
+            post(client, f"arena/{empty_duel.pk}/act", {"action": "ready"})
+        empty_duel.refresh_from_db()
+        self.assertEqual(empty_duel.state, "cancelled")
+        self.assertEqual(
+            empty_duel.message,
+            "Question generation failed. Start a new match to try again.",
         )

@@ -15,7 +15,7 @@ from django.db import OperationalError, transaction
 from django.test import Client, TestCase, override_settings
 from django.utils import timezone
 
-from . import ai, duels
+from . import ai
 from .models import (
     Card,
     Collection,
@@ -300,7 +300,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(page.locator("#cancel-recording")).to_have_text("Cancel recording")
         self.expect(page.locator("#forgot")).to_be_hidden()
         self.expect(page.locator("#skip")).to_be_hidden()
-        with patch("arena.ai.judge", return_value=["complete"]) as judge:
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ) as judge:
             study_requests = []
             page.on(
                 "request",
@@ -495,7 +498,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         page.locator("#setup button.accent").click()
         page.locator("#speak").click()
         self.expect(page.locator("#cancel-recording")).to_be_visible()
-        with patch("arena.ai.judge", side_effect=ai.ModelError("unavailable")):
+        with patch("arena.ai.judge_audio", side_effect=ai.ModelError("unavailable")):
             page.locator("#speak").click()
             self.expect(page.locator("#speak")).to_have_text("重新判题")
         self.expect(page.locator("#cancel-recording")).to_be_hidden()
@@ -505,14 +508,9 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(page.locator("#skip")).to_be_enabled()
 
     def test_duel_generation_progress_updates_and_survives_reload(self):
-        duel = Duel.objects.create(
-            a=self.admin,
-            b=self.student,
-            scope=[self.collection.pk],
-            size=5,
-            mode="invite",
-            state="generating",
-        )
+        # Issue #36: newly accepted duels enter ready immediately with zero
+        # generation jobs; a legacy pre-#36 generating room with no ready
+        # questions settles cleanly as cancelled in both languages.
         items = [self.item]
         for i in range(4):
             item = Item.objects.create(
@@ -520,93 +518,48 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             )
             Card.objects.create(target=ensure_default_target(item), content=self.content)
             items.append(item)
-        rounds = []
+        legacy_duel = Duel.objects.create(
+            a=self.admin,
+            b=self.student,
+            scope=[self.collection.pk],
+            size=5,
+            mode="invite",
+            state="generating",
+        )
         for number, item in enumerate(items, 1):
-            turn = Round.objects.create(duel=duel, number=number, target=ensure_default_target(item))
-            Job.objects.create(item=item, round=turn, revision=item.revision)
-            rounds.append(turn)
-        # Playwright runs an event loop in this thread; ORM writes need another thread.
-        writer = ThreadPoolExecutor(max_workers=1)
-        self.addCleanup(writer.shutdown)
+            Round.objects.create(
+                duel=legacy_duel, number=number, target=ensure_default_target(item)
+            )
         self.open_browser()
         page = self.page(self.live_server_url, 320)
         self.login(page, self.student)
-        page.evaluate("id => location.hash = 'room/' + id", duel.pk)
-        progress = page.get_by_role("progressbar")
-        percentage = page.locator(".study-card strong")
-        self.expect(progress).to_have_accessible_name("已生成 0 / 5 道题")
-        self.expect(progress).to_have_attribute("aria-valuenow", "0")
-        self.expect(progress).to_have_attribute("aria-valuemax", "5")
-        self.expect(percentage).to_have_text("0%")
-        self.expect(page.locator(".study-card .muted")).to_have_text(
-            "生成 2 道题后即可准备，其余题目会在对战中继续生成。"
-        )
-        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
-        writer.submit(
-            Round.objects.filter(pk=rounds[1].pk).update, content=self.content
-        ).result()
-        self.expect(progress).to_have_accessible_name("已生成 1 / 5 道题")
-        self.expect(progress).to_have_attribute("aria-valuenow", "1")
-        self.expect(percentage).to_have_text("20%")
-        page.reload()
-        self.expect(progress).to_have_attribute("aria-valuenow", "1")
+        page.evaluate("id => location.hash = 'room/' + id", legacy_duel.pk)
+        self.expect(page.locator("h2")).to_have_text("对战已关闭")
+        self.expect(page.get_by_role("progressbar")).to_have_count(0)
         self.switch(page, "en")
-        self.expect(progress).to_have_accessible_name("1 of 5 fresh questions ready.")
-        self.expect(page.locator(".study-card .muted")).to_have_text(
-            "Ready after 2 questions; the rest generate during play."
-        )
+        self.expect(page.locator("h2")).to_have_text("Match closed")
         self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
-        # Reaching the threshold replaces the bar with ready controls and a
-        # muted progress line while more questions are still generating.
-        writer.submit(
-            Round.objects.filter(pk=rounds[2].pk).update, content=self.content
+
+        # Instant invite acceptance lands straight in ready with #ready visible.
+        writer = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(writer.shutdown)
+        duel_pk = writer.submit(
+            lambda: Duel.objects.create(
+                a=self.admin,
+                b=self.student,
+                scope=[self.collection.pk],
+                size=5,
+                mode="invite",
+                state="invited",
+            ).pk
         ).result()
+        page.evaluate("id => location.hash = 'room/' + id", duel_pk)
+        self.expect(page.locator("#accept")).to_be_visible()
+        page.locator("#accept").click()
         self.expect(page.locator("#ready")).to_be_visible()
-        self.expect(progress).to_have_count(0)
-        self.expect(page.locator(".study-card .muted")).to_contain_text(
-            "2 of 5 fresh questions ready."
-        )
-        self.assertEqual(
-            writer.submit(lambda: duel.rounds.exclude(content=None).count()).result(),
-            2,
-        )
-        self.switch(page, "zh-CN")
-        self.expect(page.locator(".study-card .muted")).to_contain_text(
-            "已生成 2 / 5 道题"
-        )
-        self.expect(page.locator("#ready")).to_be_visible()
+        self.expect(page.get_by_role("progressbar")).to_have_count(0)
+        self.assertEqual(writer.submit(lambda: Job.objects.count()).result(), 0)
         self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
-        # One- and two-question matches adapt the early-readiness hint.
-        for size, text in (
-            (1, "生成 1 道题后即可准备。"),
-            (2, "生成 2 道题后即可准备。"),
-        ):
-
-            def make_short(size=size):
-                shorter = Duel.objects.create(
-                    a=self.admin,
-                    b=self.student,
-                    scope=[self.collection.pk],
-                    size=size,
-                    mode="invite",
-                    state="generating",
-                )
-                for number in range(1, size + 1):
-                    item = items[number - 1]
-                    turn = Round.objects.create(
-                        duel=shorter, number=number, target=ensure_default_target(item)
-                    )
-                    Job.objects.create(
-                        item=item, round=turn, revision=item.revision
-                    )
-                return shorter.pk
-
-            short_pk = writer.submit(make_short).result()
-            page.evaluate("id => location.hash = 'room/' + id", short_pk)
-            self.expect(page.locator(".study-card .muted")).to_have_text(text)
-            self.assertLessEqual(
-                page.evaluate("document.documentElement.scrollWidth"), 320
-            )
 
     def test_each_player_can_switch_during_a_duel(self):
         duel = Duel.objects.create(
@@ -670,7 +623,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         )
         writer = ThreadPoolExecutor(max_workers=1)
         self.addCleanup(writer.shutdown)
-        with patch("arena.ai.judge", return_value=["complete"]) as judge:
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ) as judge:
             duel_posts = []
             for p in (first, second):
                 p.on(
@@ -761,7 +717,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             page.evaluate("() => window.__micTracks.at(-1).readyState"), "live"
         )
 
-        with patch("arena.ai.judge", return_value=["complete"]) as judge:
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ) as judge:
             page.locator("#speak").click()
             self.expect(page.locator(".answers")).to_be_visible()
             judge.assert_called_once()
@@ -848,7 +807,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             first.evaluate("() => window.__micTracks.at(-1).readyState"), "live"
         )
 
-        with patch("arena.ai.judge", return_value=["complete"]) as judge:
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ) as judge:
             first.locator("#finish").click()
             self.expect(first.locator(".answers")).to_be_visible()
             judge.assert_called_once()
@@ -939,7 +901,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
 
         page.locator("#speak").click()
         self.expect(page.locator("#speak")).to_have_text("结束并提交")
-        with patch("arena.ai.judge", return_value=["complete"]) as judge:
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ) as judge:
             page.locator("#speak").click()
             self.expect(page.locator(".answers")).to_be_visible()
             judge.assert_called_once()
@@ -1101,7 +1066,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(first.locator("#speak")).to_have_text("语音作答")
         self.expect(first.locator("#cancel-recording")).to_have_count(0)
 
-        with patch("arena.ai.judge", return_value=["complete"]) as judge:
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ) as judge:
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_have_text("结束并提交")
             first.locator("#finish").click()
@@ -1301,7 +1269,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             p.evaluate("id => location.hash = 'room/' + id", duel.pk)
             self.expect(p.locator("#speak")).to_be_visible()
 
-        with patch("arena.ai.judge", return_value=["complete", "partial"]) as judge_a:
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete", "partial"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ) as judge_a:
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
             first.locator("#finish").click()
@@ -1310,7 +1281,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
 
         # Opponent can still answer within the +3s window and overtake with a complete answer.
         self.expect(second.locator("#speak")).to_be_enabled()
-        with patch("arena.ai.judge", return_value=["complete", "complete"]) as judge_b:
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete", "complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ) as judge_b:
             second.locator("#speak").click()
             self.expect(second.locator("#finish")).to_be_visible()
             second.locator("#finish").click()
@@ -1376,7 +1350,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             p.evaluate("id => location.hash = 'room/' + id", duel2.pk)
             self.expect(p.locator("#speak")).to_be_visible()
 
-        with patch("arena.ai.judge", return_value=["partial", "complete"]) as judge_a:
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["partial", "complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ) as judge_a:
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
             first.locator("#finish").click()
@@ -1384,7 +1361,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
                 "Answer received · waiting for the result"
             )
             judge_a.assert_called_once()
-        with patch("arena.ai.judge", return_value=["complete", "incorrect"]) as judge_b:
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete", "incorrect"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ) as judge_b:
             second.locator("#speak").click()
             self.expect(second.locator("#finish")).to_be_visible()
             second.locator("#finish").click()
@@ -1439,13 +1419,16 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             p.evaluate("id => location.hash = 'room/' + id", duel3.pk)
             self.expect(p.locator("#speak")).to_be_visible()
 
-        with patch("arena.ai.judge", return_value=["complete", "partial"]) as judge_a:
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete", "partial"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ) as judge_a:
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
             first.locator("#finish").click()
             self.expect(first.locator(".badge")).to_have_text("答案已收到，正在等待结果")
             judge_a.assert_called_once()
-        with patch("arena.ai.judge", side_effect=ai.ModelError("unavailable")) as judge_b:
+        with patch("arena.ai.judge_audio", side_effect=ai.ModelError("unavailable")) as judge_b:
             second.locator("#speak").click()
             self.expect(second.locator("#finish")).to_be_visible()
             second.locator("#finish").click()
@@ -1528,7 +1511,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         # Speak back: grading chips and the audio-attached notice appear.
         page.locator("#speak").click()
         self.expect(page.locator("#cancel-recording")).to_be_visible()
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             page.locator("#speak").click()
             self.expect(page.locator("#next")).to_be_visible()
         self.expect(trigger).to_have_text("⚑ 已反馈 (2)")
@@ -1686,7 +1672,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(page.locator("#cancel-recording")).to_be_visible()
         # The grading mock must stay active until the response arrives, so the
         # test never touches a real provider even without credentials.
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             with page.expect_response("**/api/study/act") as graded:
                 page.locator("#speak").click()
             real_back = graded.value.json()
@@ -2031,7 +2020,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(panel).to_have_count(0)
         page.locator("#speak").click()
         self.expect(page.locator("#cancel-recording")).to_be_visible()
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             page.locator("#speak").click()
             self.expect(page.locator("#next")).to_be_visible()
         page.locator(".ghost-feedback").click()
@@ -2612,7 +2604,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             page.locator("#ready").click()
         # Home wins the point with a correct spoken answer; the reveal timer
         # bar replaces the plain countdown text.
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
             # The fake mic needs a beat to buffer frames; stopping instantly
@@ -2737,7 +2732,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         # the point and the room settles into the reveal. The reveal must
         # settle inside the judge-mock window (grading happens server-side
         # during the upload).
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             self.expect(first.locator("#speak")).to_be_visible()
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
@@ -2811,7 +2809,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             self.expect(page.locator(".eyebrow")).to_have_text(
                 "Round 2 / 2", timeout=15000
             )
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             self.expect(first.locator("#speak")).to_be_visible()
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
@@ -2888,6 +2889,9 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(rounds.nth(1).locator(".tag.reported")).to_have_count(0)
 
     def test_duel_waiting_resumption_shortened_review_and_mobile_layout(self):
+        # Issue #36: duels start immediately with all cards snapshotted; if a
+        # legacy match has a missing round, reveal expiry settles cleanly on
+        # the played rounds without hanging in waiting.
         items = [self.item]
         for i in range(3):
             item = Item.objects.create(
@@ -2901,13 +2905,16 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             scope=[self.collection.pk],
             size=4,
             mode="invite",
-            state="generating",
+            state="ready",
+            clock=timezone.now() + timedelta(minutes=5),
         )
-        rounds = []
         for number, item in enumerate(items, 1):
-            turn = Round.objects.create(duel=duel, number=number, target=ensure_default_target(item))
-            Job.objects.create(item=item, round=turn, revision=item.revision)
-            rounds.append(turn)
+            Round.objects.create(
+                duel=duel,
+                number=number,
+                target=ensure_default_target(item),
+                content=self.content if number <= 3 else None,
+            )
         writer = ThreadPoolExecutor(max_workers=1)
         self.addCleanup(writer.shutdown)
 
@@ -2930,17 +2937,6 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
                 )
             )
 
-        # Only the first two questions are generated: enough to ready up.
-        write(
-            lambda: Round.objects.filter(pk=rounds[0].pk).update(
-                content=self.content
-            )
-        )
-        write(
-            lambda: Round.objects.filter(pk=rounds[1].pk).update(
-                content=self.content
-            )
-        )
         self.open_browser()
         first = self.page(self.live_server_url, 320)
         self.login(first, self.admin)
@@ -2956,120 +2952,38 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(first.locator(".study-card h2")).to_have_text("即将开始")
         self.expect(second.locator(".study-card h2")).to_have_text("Get ready")
 
-        # Round 1 answer window opens, then lapses into its reveal.
+        # Round 1 answer window opens, then lapses into reveal.
         expire(1)
         self.expect(first.locator("#speak")).to_be_visible()
         self.expect(second.locator(".question")).to_be_visible()
         expire(31)
         self.expect(first.locator(".timer-bar")).to_be_visible()
         self.expect(first.locator(".eyebrow")).to_have_text("第 1 题，共 4 题")
-        # Round 2 is ready, so it starts immediately at round 1's reveal expiry.
-        expire(1)
-        self.expect(second.locator(".eyebrow")).to_have_text("Round 2 / 4")
-        self.expect(second.locator("#speak")).to_be_visible()
-        # Round 2's reveal then waits for the remaining questions.
-        expire(31)
-        self.expect(first.locator(".eyebrow")).to_have_text("第 2 题，共 4 题")
-        self.expect(first.locator("#clock")).to_have_text(
-            re.compile(r"距离继续还有 [67] 秒")
-        )
-        expire(1)
-        self.expect(first.locator(".timer-bar.waiting")).to_be_visible()
-        self.expect(first.locator("#timer-status")).to_have_text("正在生成下一题…")
-        self.expect(first.locator("#timer-note")).to_have_text(
-            "题目生成后自动继续，答题时间仍为 30 秒。"
-        )
-        self.expect(first.locator("#clock")).to_have_text("")
-        self.expect(first.locator(".answers")).to_be_visible()
-        self.expect(first.locator(".feedback-panel")).to_have_count(0)
-        self.expect(first.locator(".ghost-feedback")).to_be_visible()
-        self.assertEqual(first.locator("#speak").count(), 0)
-        self.assertEqual(first.locator("#finish").count(), 0)
-        self.assertEqual(first.locator("#cancel-recording").count(), 0)
-        self.assertLessEqual(first.evaluate("document.documentElement.scrollWidth"), 320)
-        # Both languages render the waiting badge without a timer, and the
-        # feedback drawer still opens during a generation wait.
-        self.switch(first, "en")
-        self.expect(first.locator("#timer-status")).to_have_text(
-            "Generating the next question…"
-        )
-        self.expect(first.locator("#timer-note")).to_have_text(
-            "Continues automatically when the question is ready; the answer window is still 30 seconds."
-        )
-        self.expect(second.locator(".timer-bar.waiting")).to_be_visible()
-        self.expect(second.locator("#timer-status")).to_have_text(
-            "Generating the next question…"
-        )
-        # The localized waiting badge wraps inside the timer-bar border at
-        # 320px instead of overflowing it.
-        overflow = first.locator(".timer-bar").evaluate(
-            """el => {
-              const b = el.getBoundingClientRect();
-              const s = el.querySelector('#timer-status').getBoundingClientRect();
-              return s.right - b.right;
-            }"""
-        )
-        self.assertLessEqual(overflow, 0.5)
-        self.assertLessEqual(first.evaluate("document.documentElement.scrollWidth"), 320)
+        # Feedback drawer pause and resume buffer still work during reveal.
         first.locator(".ghost-feedback").click()
         self.expect(first.locator(".feedback-panel")).to_be_visible()
         first.locator("[data-feedback-cancel]").click()
         self.expect(first.locator(".feedback-panel")).to_have_count(0)
         self.expect(first.locator(".timer-bar.resuming")).to_be_visible()
-        # After the 3s resume buffer the room returns to the waiting badge.
-        self.expect(first.locator(".timer-bar.waiting")).to_be_visible(timeout=6000)
-        self.expect(first.locator("#timer-status")).to_have_text(
-            "Generating the next question…"
-        )
-        # A reload restores the waiting state and its answers.
-        first.reload()
-        self.expect(first.locator(".timer-bar.waiting")).to_be_visible()
-        self.expect(first.locator("#timer-status")).to_have_text(
-            "Generating the next question…"
-        )
-        self.expect(first.locator(".answers")).to_be_visible()
-        self.assertLessEqual(first.evaluate("document.documentElement.scrollWidth"), 320)
-
-        def publish_round3():
-            Round.objects.filter(pk=rounds[2].pk).update(content=self.content)
-            Job.objects.filter(round_id=rounds[2].pk).update(state="done")
-
-        write(publish_round3)
-        # The ready question resumes the room directly with a full 30 seconds
-        # and no extra countdown or new question prompt.
-        for page in (first, second):
-            self.expect(page.locator(".question")).to_be_visible()
-            self.expect(page.locator("#speak")).to_be_visible()
-            self.expect(page.locator(".eyebrow")).to_have_text("Round 3 / 4")
-            match = re.search(
-                r"(\d+)s$", page.locator("#clock").inner_text().strip()
-            )
-            self.assertIsNotNone(match)
-            self.assertGreaterEqual(int(match.group(1)), 27)
-        self.assertLessEqual(first.evaluate("document.documentElement.scrollWidth"), 320)
-        second.reload()
-        self.expect(second.locator(".question")).to_be_visible()
-        self.expect(second.locator(".eyebrow")).to_have_text("Round 3 / 4")
+        # Round 2 and round 3 play immediately at each reveal expiry.
+        expire(1)
+        self.expect(second.locator(".eyebrow")).to_have_text("Round 2 / 4")
         self.expect(second.locator("#speak")).to_be_visible()
-
-        # Round 3 lapses into its reveal, then waits for the final question,
-        # which fails all three attempts and settles the shortened match.
         expire(31)
-        self.expect(first.locator(".eyebrow")).to_have_text("Round 3 / 4")
+        self.expect(first.locator(".timer-bar")).to_be_visible()
+        self.expect(first.locator(".eyebrow")).to_have_text("第 2 题，共 4 题")
+        expire(1)
+        self.expect(first.locator(".eyebrow")).to_have_text("第 3 题，共 4 题")
+        self.expect(second.locator(".eyebrow")).to_have_text("Round 3 / 4")
+        self.assertLessEqual(first.evaluate("document.documentElement.scrollWidth"), 320)
+        # Round 3 lapses into its reveal, then settles cleanly on 3 played rounds.
+        expire(31)
         self.expect(first.locator(".timer-bar")).to_be_visible()
         expire(1)
-        self.expect(first.locator(".timer-bar.waiting")).to_be_visible()
-        self.expect(first.locator(".eyebrow")).to_have_text("Round 3 / 4")
-
-        def fail_last():
-            Job.objects.filter(round_id=rounds[3].pk).update(
-                state="failed", attempts=3
-            )
-            duels.advance(Duel.objects.get(pk=duel.pk), timezone.now())
-
-        write(fail_last)
         self.expect(first.locator(".round-item")).to_have_count(3)
         self.expect(second.locator(".round-item")).to_have_count(3)
+        self.expect(first.locator("h2")).to_have_text("本场平局")
+        self.switch(first, "en")
         self.expect(first.locator("h2")).to_have_text("Match tied")
         self.expect(first.locator(".study-card .muted")).to_contain_text(
             "Planned 4 questions; 1 failed to generate, so the match settled on the 3 played."
@@ -3105,7 +3019,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         for page in (first, second):
             page.evaluate("id => location.hash = 'room/' + id", duel.pk)
             page.locator("#ready").click()
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             self.expect(first.locator("#speak")).to_be_visible()
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
@@ -3156,7 +3073,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         for page in (first, second):
             page.evaluate("id => location.hash = 'room/' + id", duel.pk)
             page.locator("#ready").click()
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             self.expect(first.locator("#speak")).to_be_visible()
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
@@ -3231,7 +3151,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         for page in (first, second):
             page.evaluate("id => location.hash = 'room/' + id", duel.pk)
             page.locator("#ready").click()
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             self.expect(first.locator("#speak")).to_be_visible()
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
@@ -3301,7 +3224,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         for page in (first, second):
             page.evaluate("id => location.hash = 'room/' + id", duel.pk)
             page.locator("#ready").click()
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             self.expect(first.locator("#speak")).to_be_visible()
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
@@ -3374,7 +3300,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         for page in (first, second):
             page.evaluate("id => location.hash = 'room/' + id", duel.pk)
             page.locator("#ready").click()
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             self.expect(first.locator("#speak")).to_be_visible()
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
@@ -3384,7 +3313,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(second.locator(".timer-bar")).to_be_visible()
         # No reveal feedback: the reveal expires into round 2.
         self.expect(second.locator(".eyebrow")).to_have_text("Round 2 / 2", timeout=30000)
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             self.expect(first.locator("#speak")).to_be_visible()
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
@@ -3920,7 +3852,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         for page in (first, second):
             page.evaluate("id => location.hash = 'room/' + id", duel.pk)
             page.locator("#ready").click()
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             self.expect(first.locator("#speak")).to_be_visible()
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
@@ -4006,7 +3941,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         for page in (first, second):
             page.evaluate("id => location.hash = 'room/' + id", duel.pk)
             page.locator("#ready").click()
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             self.expect(first.locator("#speak")).to_be_visible()
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
@@ -4083,7 +4021,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         for page in (first, second):
             page.evaluate("id => location.hash = 'room/' + id", duel.pk)
             page.locator("#ready").click()
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             self.expect(first.locator("#speak")).to_be_visible()
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()
@@ -4285,7 +4226,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         for page in (first, second):
             page.evaluate("id => location.hash = 'room/' + id", duel.pk)
             page.locator("#ready").click()
-        with patch("arena.ai.judge", return_value=["complete"]):
+        with patch(
+            "arena.ai.judge_audio",
+            return_value=(["complete"], {"voice_model": "test", "kind": "knowledge", "judge_mode": "semantic_cloze"}),
+        ):
             self.expect(first.locator("#speak")).to_be_visible()
             first.locator("#speak").click()
             self.expect(first.locator("#finish")).to_be_visible()

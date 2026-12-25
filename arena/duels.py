@@ -8,11 +8,10 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from . import ai
-from .common import Problem, audio_file, endpoint, integer, nickname, scope
+from . import ai, content, selection
+from .common import Problem, audio_file, endpoint, integer, nickname
 from .feedback import GRADED_STATUSES, REASON_ORDER
-from .jobs import material
-from .models import Duel, Feedback, Job, Round, Submission, Target, Ticket
+from .models import Card, Duel, Feedback, Item, Round, Submission, Ticket
 
 LIVE = ("generating", "ready", "playing", "reveal")
 ROUND_SECONDS = 30
@@ -29,70 +28,19 @@ def ready_threshold(size):
     return min(READY_THRESHOLD, size)
 
 
-def _pending_jobs(duel):
-    """Queued, running or retryable work that can still produce a question."""
-    return Job.objects.filter(
-        round__duel=duel,
-        round__content__isnull=True,
-        state__in=["queued", "running"],
-    )
-
-
-def _select_round(duel, target):
-    """Make the lowest generated unplayed round occupy play number `target`.
-
-    Only two unplayed round numbers are exchanged through a free temporary
-    number so `number_in_duel` holds; round IDs, items, jobs and generated
-    content stay together. Rounds already presented (below `target`) are
-    never renumbered.
-    """
-    turn = (
-        duel.rounds.filter(content__isnull=False, number__gte=target)
-        .order_by("number")
-        .first()
-    )
-    if turn is None or turn.number == target:
-        return turn
-    other = duel.rounds.filter(number=target).first()
-    temp = max(duel.rounds.values_list("number", flat=True)) + 1
-    Round.objects.filter(pk=turn.pk).update(number=temp)
-    if other is not None:
-        Round.objects.filter(pk=other.pk).update(number=turn.number)
-    Round.objects.filter(pk=turn.pk).update(number=target)
-    turn.number = target
-    return turn
-
-
 def _last_round(duel):
-    """True when the current reveal is known to be the match's last round."""
-    return (
-        not duel.rounds.filter(content__isnull=False, number__gt=duel.number).exists()
-        and not _pending_jobs(duel).exists()
-    )
+    """True when no populated round follows the current round."""
+    return not duel.rounds.filter(content__isnull=False, number__gt=duel.number).exists()
 
 
 def _settlement_counts(duel):
     played = duel.rounds.exclude(outcome="").count()
-    failed = (
-        Job.objects.filter(round__duel=duel, state="failed")
-        .values("round_id")
-        .distinct()
-        .count()
-    )
+    failed = duel.rounds.filter(content__isnull=True).count()
     return {"requested": duel.size, "played": played, "failed": failed}
 
 
 def involving(user):
     return Duel.objects.filter(Q(a=user) | Q(b=user))
-
-
-def pool(ids):
-    return Target.objects.filter(
-        archived=False,
-        item__collection_id__in=ids,
-        item__archived=False,
-        cards__active=True,
-    )
 
 
 def expire_invites(now):
@@ -102,22 +50,26 @@ def expire_invites(now):
 
 
 def prepare(duel):
-    ids = list(pool(duel.scope).values_list("id", flat=True))
-    if len(ids) < duel.size:
-        raise Problem("There are too few ready items in the selected collections.")
-    selected = random.sample(ids, duel.size)
-    targets = Target.objects.select_related("item").in_bulk(selected)
-    for i, pk in enumerate(selected, 1):
-        target = targets[pk]
-        item = target.item
-        turn = Round.objects.create(duel=duel, number=i, target=target)
-        Job.objects.create(
-            kind="duel",
-            item=item,
+    sc = selection.Scope(
+        collections=list(duel.scope), items=list(duel.item_scope or [])
+    )
+    selected = selection.select_duel_targets([duel.a_id, duel.b_id], sc, duel.size)
+    target_ids = [t.pk for t in selected]
+    active_cards = {
+        c.target_id: c
+        for c in Card.objects.filter(target_id__in=target_ids, active=True)
+    }
+    if len(active_cards) != len(selected):
+        raise Problem("There are too few ready items in the selected scope.")
+    for i, target in enumerate(selected, 1):
+        card = active_cards[target.pk]
+        Round.objects.create(
+            duel=duel,
+            number=i,
             target=target,
-            round=turn,
-            revision=item.revision,
-            source=material(item),
+            card=card,
+            content=card.content,
+            meta=card.meta or {},
         )
     Ticket.objects.filter(user_id__in=[duel.a_id, duel.b_id]).delete()
     Duel.objects.filter(
@@ -126,17 +78,19 @@ def prepare(duel):
     ).exclude(pk=duel.pk).update(
         state="cancelled", message="A player joined another match."
     )
-    duel.state = "generating"
-    duel.save(update_fields=["state"])
+    duel.state = "ready"
+    duel.clock = timezone.now() + timedelta(minutes=5)
+    duel.waiting = False
+    duel.save(update_fields=["state", "clock", "waiting"])
 
 
-def grade_submission(kind, units):
+def grade_submission(policy, units):
     if not units:
         return "error"
     if "incorrect" in units:
         return "incorrect"
     if "partial" in units:
-        return "partial" if kind == "knowledge" else "incorrect"
+        return "partial" if policy.allow_partial_in_duel else "incorrect"
     return "correct"
 
 
@@ -238,7 +192,7 @@ def release_pause(duel, user, round_number=None):
     duel.refresh_from_db()
 
 
-def advance(duel, now, published_round=None):
+def advance(duel, now):
     # Re-read the room so a stale request instance can never advance from an
     # old snapshot, skip a round, reset a live clock or reopen a closed room.
     duel.refresh_from_db()
@@ -246,11 +200,12 @@ def advance(duel, now, published_round=None):
         duel.state, duel.message = "cancelled", "The ready check expired."
         duel.save(update_fields=["state", "message"])
     if duel.state == "generating":
+        # Legacy pre-#36 duels only: new duels transition directly to ready.
         if duel.rounds.exclude(content=None).count() >= ready_threshold(duel.size):
             duel.state = "ready"
             duel.clock = now + timedelta(minutes=5)
             duel.save(update_fields=["state", "clock"])
-        elif not _pending_jobs(duel).exists():
+        else:
             duel.state, duel.message = (
                 "cancelled",
                 "Question generation failed. Start a new match to try again.",
@@ -298,35 +253,16 @@ def advance(duel, now, published_round=None):
         elif duel.clock > now:
             return
         else:
-            turn = _select_round(duel, duel.number + 1)
+            turn = (
+                duel.rounds.filter(content__isnull=False, number__gt=duel.number)
+                .order_by("number")
+                .first()
+            )
             if turn is not None:
-                duel.number += 1
+                duel.number = turn.number
                 duel.state = "playing"
-                if duel.waiting and not duel.reveal_resuming:
-                    # The next question arrived during a generation wait: the
-                    # resumed 30-second window starts at actual availability.
-                    duel.clock = now
-                elif (
-                    published_round is not None
-                    and turn.pk == published_round
-                    and duel.clock <= now
-                ):
-                    # The question arrived after reveal expiry before the room
-                    # was observed waiting: start at actual availability too.
-                    duel.clock = now
                 duel.waiting = False
-            elif _pending_jobs(duel).exists():
-                if not duel.waiting:
-                    duel.waiting = True
-                    duel.reveal_resuming = False
-                    duel.save(update_fields=["waiting", "reveal_resuming"])
-                elif duel.reveal_resuming:
-                    # The feedback resume buffer ended while still waiting.
-                    duel.reveal_resuming = False
-                    duel.save(update_fields=["reveal_resuming"])
-                return
             else:
-                # Work is exhausted: settle on the rounds actually played.
                 duel.waiting = False
                 played = duel.rounds.exclude(outcome="")
                 sa = played.filter(winner_id=duel.a_id).count()
@@ -443,8 +379,8 @@ def enter(request):
         return {"ok": True}
     if not available(request.user):
         raise Problem("Finish your active match first.", 409)
-    ids = scope(d)
     if mode == "invite":
+        sc = selection.resolve_scope(d)
         other = (
             User.objects.filter(pk=integer(d.get("player")), is_active=True)
             .exclude(pk=request.user.pk)
@@ -453,21 +389,28 @@ def enter(request):
         size = integer(d.get("size"), "question count", 1, 100)
         if not other or not available(other):
             raise Problem("This player is unavailable.")
-        if pool(ids).count() < size:
-            raise Problem("The selected collections have too few ready items.")
+        if selection.ready_targets(sc).count() < size:
+            raise Problem("The selected scope has too few ready items.")
         expire_invites(timezone.now())
         existing = Duel.objects.filter(a=request.user, b=other, state="invited").first()
         if existing:
             raise Problem("You already have a pending invitation for this player.", 409)
         duel = Duel.objects.create(
-            a=request.user, b=other, size=size, scope=ids, mode="invite"
+            a=request.user,
+            b=other,
+            size=size,
+            scope=sc.collections,
+            item_scope=sc.items,
+            mode="invite",
         )
         return {"room": duel.pk}
     if mode != "match":
         raise Problem("Choose an invitation or matchmaking.")
+    sc = selection.resolve_scope({"collections": d.get("collections")})
+    ids = sc.collections
     low = integer(d.get("minimum"), "minimum questions", 1, 100)
     high = integer(d.get("maximum"), "maximum questions", low, 100)
-    if pool(ids).count() < low:
+    if selection.ready_targets(sc).count() < low:
         raise Problem("The selected collections have too few ready items.")
     others = (
         Ticket.objects.filter(
@@ -480,13 +423,19 @@ def enter(request):
     )
     for other in others:
         shared = sorted(set(ids).intersection(other.collections))
-        maximum = min(high, other.maximum, pool(shared).count())
+        shared_count = (
+            selection.ready_targets(selection.Scope(shared, [])).count()
+            if shared
+            else 0
+        )
+        maximum = min(high, other.maximum, shared_count)
         minimum = max(low, other.minimum)
         if maximum >= minimum and available(other.user):
             duel = Duel.objects.create(
                 a=other.user,
                 b=request.user,
                 scope=shared,
+                item_scope=[],
                 size=random.randint(minimum, maximum),
                 mode="match",
             )
@@ -546,26 +495,39 @@ def room_data(duel, user):
         "required": ready_threshold(duel.size),
         "waiting_for_question": duel.waiting,
     }
+    if duel.item_scope:
+        titles_by_id = dict(
+            Item.objects.filter(id__in=duel.item_scope).values_list("id", "title")
+        )
+        data["item_titles"] = [
+            titles_by_id[iid] for iid in duel.item_scope if iid in titles_by_id
+        ]
     if duel.state in ("generating", "ready"):
         data["generated"] = duel.rounds.exclude(content=None).count()
-        data["pending"] = _pending_jobs(duel).count()
+        data["pending"] = duel.rounds.filter(content__isnull=True).count()
     if duel.state in ("finished", "cancelled"):
         data.update(_settlement_counts(duel))
     if duel.state in ("playing", "reveal", "finished"):
-        turn = duel.rounds.select_related("target__item__collection").get(
-            number=duel.number
+        turn = (
+            duel.rounds.select_related("target__item__collection")
+            .filter(number=duel.number)
+            .first()
         )
         data["deadline"] = (
             duel.clock + timedelta(seconds=ROUND_SECONDS)
             if duel.state == "playing"
             else None
         )
-        if duel.state != "playing" or now >= duel.clock:
-            data["prompt"] = turn.content["prompt"]
+        sub = None
+        if turn is not None and (duel.state != "playing" or now >= duel.clock):
+            data["prompt"] = turn.content["prompt"] if turn.content else None
             data["collection"] = turn.target.item.collection.name
+            data["format"] = (turn.content or {}).get("format", "cloze")
+            data["dimension"] = turn.target.dimension
+            data["target_id"] = turn.target_id
             sub = turn.submissions.filter(user=user).first()
             data["submission"] = sub.status if sub else None
-        if duel.state in ("reveal", "finished"):
+        if turn is not None and duel.state in ("reveal", "finished"):
             data["back"] = turn.content
             data["outcome"], data["point"] = turn.outcome, turn.winner_id
             data["units"] = sub.units if sub else []
@@ -578,7 +540,7 @@ def room_data(duel, user):
                 else None
             )
             data["winner_status"] = winner_sub.status if winner_sub else None
-        if duel.state == "reveal":
+        if turn is not None and duel.state == "reveal":
             data["last_round"] = _last_round(duel)
             side = _pause_side(duel, user)
             other = "b" if side == "a" else "a"
@@ -623,7 +585,11 @@ def room_data(duel, user):
             # per-round ordering and participant scoping are preserved.
             reported = _reported_map(user, duel)
             rounds = []
-            for r in duel.rounds.exclude(outcome="").order_by("number"):
+            for r in (
+                duel.rounds.select_related("target")
+                .exclude(outcome="")
+                .order_by("number")
+            ):
                 win = None
                 if r.winner_id:
                     win = mine.get(r.pk) if r.winner_id == user.id else theirs.get(r.pk)
@@ -631,6 +597,9 @@ def room_data(duel, user):
                     {
                         "round_id": r.pk,
                         "number": r.number,
+                        "format": (r.content or {}).get("format", "cloze"),
+                        "dimension": r.target.dimension,
+                        "target_id": r.target_id,
                         "prompt": r.content["prompt"] if r.content else None,
                         "back": r.content,
                         "outcome": r.outcome,
@@ -685,9 +654,22 @@ def command(request, pk):
         else:
             duel.ready_b = True
         if duel.ready_a and duel.ready_b:
-            _select_round(duel, duel.number)
-            duel.state, duel.clock = "playing", timezone.now() + timedelta(seconds=3)
-            duel.waiting = False
+            first_ready = (
+                duel.rounds.filter(content__isnull=False, number__gte=duel.number)
+                .order_by("number")
+                .first()
+            )
+            if first_ready is None:
+                duel.state, duel.message = (
+                    "cancelled",
+                    "Question generation failed. Start a new match to try again.",
+                )
+            else:
+                duel.number = first_ready.number
+                duel.state, duel.clock = "playing", timezone.now() + timedelta(
+                    seconds=3
+                )
+                duel.waiting = False
         duel.save()
     elif action == "stop":
         n = integer(request.payload.get("number"))
@@ -759,15 +741,19 @@ def submit_audio(request, pk):
         sub.save(update_fields=["status", "expires"])
     units, meta = [], {}
     kind = sub.round.target.item.kind
+    card_format = (sub.round.content or {}).get("format", "cloze")
+    policy = content.policy_for(
+        kind, card_format, dimension=sub.round.target.dimension
+    )
     for attempt in range(2):
         try:
-            units, meta = ai.judge_with_meta(kind, sub.round.content, audio)
+            units, meta = ai.judge_audio(policy, sub.round.content, audio)
             break
         except ai.ModelError:
             if attempt == 1:
                 break
     with transaction.atomic():
-        status = grade_submission(kind, units)
+        status = grade_submission(policy, units)
         Submission.objects.filter(pk=sub.pk, status="grading").update(
             status=status, units=units, meta=meta
         )

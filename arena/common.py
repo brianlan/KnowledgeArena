@@ -91,18 +91,6 @@ def integer(value, name="number", lower=1, upper=2147483647):
     raise Problem(f"Invalid {name}.")
 
 
-def scope(data):
-    from .models import Collection
-
-    ids = data.get("collections")
-    if not isinstance(ids, list) or not ids:
-        raise Problem("Select at least one collection.")
-    ids = sorted({integer(v, "collection") for v in ids})
-    if Collection.objects.filter(id__in=ids).count() != len(ids):
-        raise Problem("A selected collection is unavailable.")
-    return ids
-
-
 def audio_file(request):
     file = request.FILES.get("audio")
     if file is None or file.size > 8 * 1024 * 1024:
