@@ -73,7 +73,11 @@ def _study_target(user, d, has_grading):
         ).first()
         if not review:
             raise Problem("Review not found.", 404)
-    card = Card.objects.select_related("item__collection").filter(pk=card_id).first()
+    card = (
+        Card.objects.select_related("target__item__collection")
+        .filter(pk=card_id)
+        .first()
+    )
     study = Study.objects.filter(user=user).first()
     own_review = Review.objects.filter(user=user, card_id=card_id).exists()
     if not card or not (review or own_review or (study and card_id in study.cards)):
@@ -96,9 +100,17 @@ def _duel_target(user, d):
         raise Problem("This round is not open for feedback yet.", 409)
     turn = None
     if d.get("round_id") not in (None, ""):
-        turn = Round.objects.filter(duel=duel, pk=integer(d.get("round_id"), "round")).first()
+        turn = (
+            Round.objects.select_related("target__item__collection")
+            .filter(duel=duel, pk=integer(d.get("round_id"), "round"))
+            .first()
+        )
     elif d.get("round_number") not in (None, ""):
-        turn = Round.objects.filter(duel=duel, number=integer(d.get("round_number"), "round")).first()
+        turn = (
+            Round.objects.select_related("target__item__collection")
+            .filter(duel=duel, number=integer(d.get("round_number"), "round"))
+            .first()
+        )
     if not turn or not turn.outcome:
         raise Problem("Round not found.", 404)
     return duel, turn
@@ -118,7 +130,7 @@ def _item_snapshot(item):
 def _study_snapshot(card, review):
     return {
         "scene": "study",
-        "item": _item_snapshot(card.item),
+        "item": _item_snapshot(card.target.item),
         "card_id": card.pk,
         "content": card.content,
         "meta": card.meta,
@@ -141,7 +153,7 @@ def _study_snapshot(card, review):
 def _duel_snapshot(duel, turn):
     return {
         "scene": "duel",
-        "item": _item_snapshot(turn.item),
+        "item": _item_snapshot(turn.target.item),
         "duel_id": duel.pk,
         "round_id": turn.pk,
         "duel_state": duel.state,
@@ -239,9 +251,11 @@ def submit(request):
             categories = _categories(fresh)
             if keep_audio:
                 audio_name, wrote = _store_audio(request.user, target, digest, audio)
+            target_obj = card.target if scene == "study" else turn.target
             feedback = Feedback.objects.create(
                 user=request.user,
-                item=card.item if scene == "study" else turn.item,
+                item=target_obj.item,
+                target=target_obj,
                 scene=scene,
                 card=target.get("card"),
                 review=review if scene == "study" else None,

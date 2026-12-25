@@ -1,7 +1,7 @@
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
-from arena.models import Collection, Item, Job
+from arena.models import Collection, Item, Job, ensure_default_target
 
 
 def _resolve_collections(specs):
@@ -108,9 +108,24 @@ class Command(BaseCommand):
 
         with transaction.atomic():
             items = list(qs)
+            jobs_queued = 0
             for item in items:
                 item.revision += 1
                 item.save(update_fields=["revision"])
-                Job.objects.create(item=item, revision=item.revision)
+                targets = list(
+                    item.targets.filter(archived=False).order_by("order", "id")
+                )
+                if not targets:
+                    targets = [ensure_default_target(item)]
+                for target in targets:
+                    target.revision = item.revision
+                    target.save(update_fields=["revision"])
+                    Job.objects.create(
+                        kind="card",
+                        item=item,
+                        target=target,
+                        revision=item.revision,
+                    )
+                    jobs_queued += 1
 
-        self.stdout.write(f"Queued {len(items)} refresh job(s).")
+        self.stdout.write(f"Queued {jobs_queued} refresh job(s).")

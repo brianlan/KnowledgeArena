@@ -26,9 +26,12 @@ LABELS = {
 
 
 def eligible(user, collections, count=20):
-    memory = Progress.objects.filter(user=user, item_id=OuterRef("item_id"))
+    memory = Progress.objects.filter(user=user, target_id=OuterRef("target_id"))
     cards = Card.objects.filter(
-        active=True, item__archived=False, item__collection_id__in=collections
+        active=True,
+        target__archived=False,
+        target__item__archived=False,
+        target__item__collection_id__in=collections,
     )
     picked = list(
         cards.filter(Exists(memory.filter(due__lte=timezone.now())))
@@ -71,24 +74,25 @@ def result_review(study, card):
 
 def snapshot(study):
     while study.position < len(study.cards):
-        card = Card.objects.select_related("item__collection").get(
+        card = Card.objects.select_related("target__item__collection").get(
             pk=study.cards[study.position]
         )
-        if not card.item.archived or study.result:
+        item = card.target.item
+        if (not item.archived and not card.target.archived) or study.result:
             data = {
                 "id": study.pk,
                 "position": study.position,
                 "total": len(study.cards),
                 "skips": study.skips,
                 "prompt": card.content["prompt"],
-                "type": card.item.kind,
-                "collection": card.item.collection.name,
+                "type": item.kind,
+                "collection": item.collection.name,
                 "back": study.result,
                 "card_id": card.pk,
                 "reported_reasons": reported_reasons(study.user, card),
             }
             if study.result:
-                data["title"] = card.item.title
+                data["title"] = item.title
                 review = result_review(study, card)
                 if review:
                     data["review_id"] = review.pk
@@ -136,12 +140,12 @@ def grade(units, elapsed):
 def record(study, card, letter, units, elapsed, digest="", meta=None):
     now = timezone.now()
     progress, _ = Progress.objects.get_or_create(
-        user=study.user, item=card.item, defaults={"memory": {}, "due": now}
+        user=study.user, target=card.target, defaults={"memory": {}, "due": now}
     )
     memory = (
         Memory.from_dict(progress.memory)
         if progress.memory
-        else Memory(card_id=card.item_id)
+        else Memory(card_id=card.target_id)
     )
     rating = {"D": Rating.Good, "E": Rating.Easy}.get(letter, Rating.Again)
     memory, _ = scheduler.review_card(memory, rating, review_datetime=now)
@@ -185,8 +189,11 @@ def act(request):
             raise Problem("This study session has moved on. Reload the card.", 409)
         if study.position >= len(study.cards):
             return snapshot(study)
-        card = Card.objects.select_related("item").get(pk=study.cards[study.position])
-        if card.item.archived and not study.result:
+        card = Card.objects.select_related("target__item").get(
+            pk=study.cards[study.position]
+        )
+        item = card.target.item
+        if (item.archived or card.target.archived) and not study.result:
             return snapshot(study)
         if action == "next" and study.result or action == "skip" and not study.result:
             if study.claim and study.claimed_at > timezone.now() - timedelta(minutes=2):
@@ -213,7 +220,7 @@ def act(request):
         study.claimed_at = timezone.now()
         study.save(update_fields=["claim", "claimed_at"])
     try:
-        units, meta = ai.judge_with_meta(card.item.kind, card.content, audio)
+        units, meta = ai.judge_with_meta(item.kind, card.content, audio)
     except ai.ModelError:
         Study.objects.filter(pk=study.pk, claim=token).update(claim="")
         raise

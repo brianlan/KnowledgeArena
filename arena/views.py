@@ -101,8 +101,9 @@ def home(request):
     }
     due = Progress.objects.filter(
         user=user,
-        item__archived=False,
-        item__cards__active=True,
+        target__archived=False,
+        target__item__archived=False,
+        target__cards__active=True,
         due__lt=day_start + timedelta(days=1),
     ).count()
     return {
