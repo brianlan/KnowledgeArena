@@ -25,21 +25,68 @@ class Item(models.Model):
         Collection, on_delete=models.PROTECT, related_name="items"
     )
     kind = models.CharField(max_length=12)
+    source_id = models.CharField(
+        max_length=120, blank=True, default="", db_index=True
+    )
     title = models.CharField(max_length=240, blank=True)
     text = models.TextField()
+    payload = models.JSONField(default=dict)
     archived = models.BooleanField(default=False)
     revision = models.PositiveIntegerField(default=1)
 
     class Meta:
         constraints = [
             models.UniqueConstraint(
-                fields=["collection", "text"], name="unique_collection_text"
+                fields=["collection", "kind", "text"],
+                name="unique_collection_kind_text",
+            ),
+            models.UniqueConstraint(
+                fields=["collection", "kind", "source_id"],
+                condition=~Q(source_id=""),
+                name="unique_collection_kind_source_id",
+            ),
+        ]
+
+
+class Target(models.Model):
+    item = models.ForeignKey(Item, on_delete=models.PROTECT, related_name="targets")
+    key = models.CharField(max_length=120)
+    dimension = models.CharField(max_length=32, default="core")
+    question_format = models.CharField(max_length=16, default="cloze")
+    spec = models.JSONField(default=dict)
+    order = models.PositiveIntegerField(default=0)
+    archived = models.BooleanField(default=False)
+    revision = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["item", "key"], name="unique_item_target_key"
             )
         ]
 
 
+def ensure_default_target(item):
+    target = item.targets.order_by("order", "id").first()
+    if target is not None:
+        return target
+    target, _ = Target.objects.get_or_create(
+        item=item,
+        key="legacy:default",
+        defaults={
+            "dimension": "recitation" if item.kind == "passage" else "core",
+            "question_format": "cloze",
+            "archived": item.archived,
+            "revision": item.revision,
+        },
+    )
+    return target
+
+
 class Card(models.Model):
-    item = models.ForeignKey(Item, on_delete=models.PROTECT, related_name="cards")
+    target = models.ForeignKey(
+        Target, on_delete=models.PROTECT, related_name="cards"
+    )
     content = models.JSONField()
     meta = models.JSONField(default=dict)
     active = models.BooleanField(default=True)
@@ -48,20 +95,26 @@ class Card(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(
-                fields=["item"], condition=Q(active=True), name="one_active_card"
+                fields=["target"],
+                condition=Q(active=True),
+                name="one_active_card_per_target",
             )
         ]
 
 
 class Progress(models.Model):
     user = models.ForeignKey(USER, on_delete=models.CASCADE)
-    item = models.ForeignKey(Item, on_delete=models.PROTECT, related_name="progress")
+    target = models.ForeignKey(
+        Target, on_delete=models.PROTECT, related_name="progress"
+    )
     memory = models.JSONField()
     due = models.DateTimeField(db_index=True)
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=["user", "item"], name="one_memory")
+            models.UniqueConstraint(
+                fields=["user", "target"], name="one_target_memory"
+            )
         ]
 
 
@@ -99,6 +152,7 @@ class Duel(models.Model):
     a = models.ForeignKey(USER, on_delete=models.PROTECT, related_name="duels_a")
     b = models.ForeignKey(USER, on_delete=models.PROTECT, related_name="duels_b")
     scope = models.JSONField()
+    item_scope = models.JSONField(default=list)
     size = models.PositiveIntegerField()
     mode = models.CharField(max_length=10)
     state = models.CharField(max_length=16, default="invited", db_index=True)
@@ -122,7 +176,10 @@ class Duel(models.Model):
 class Round(models.Model):
     duel = models.ForeignKey(Duel, on_delete=models.CASCADE, related_name="rounds")
     number = models.PositiveIntegerField()
-    item = models.ForeignKey(Item, on_delete=models.PROTECT)
+    target = models.ForeignKey(
+        Target, on_delete=models.PROTECT, related_name="rounds"
+    )
+    card = models.ForeignKey(Card, null=True, on_delete=models.PROTECT)
     content = models.JSONField(null=True)
     meta = models.JSONField(default=dict)
     winner = models.ForeignKey(USER, null=True, on_delete=models.PROTECT)
@@ -131,7 +188,7 @@ class Round(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["duel", "number"], name="number_in_duel"),
-            models.UniqueConstraint(fields=["duel", "item"], name="item_in_duel"),
+            models.UniqueConstraint(fields=["duel", "target"], name="target_in_duel"),
         ]
 
 
@@ -156,6 +213,7 @@ class Submission(models.Model):
 class Feedback(models.Model):
     user = models.ForeignKey(USER, on_delete=models.CASCADE)
     item = models.ForeignKey(Item, on_delete=models.PROTECT, related_name="feedback")
+    target = models.ForeignKey(Target, null=True, on_delete=models.PROTECT)
     scene = models.CharField(max_length=5, db_index=True)
     card = models.ForeignKey(Card, null=True, on_delete=models.PROTECT)
     review = models.ForeignKey(Review, null=True, on_delete=models.PROTECT)
@@ -179,7 +237,9 @@ class Feedback(models.Model):
 
 
 class Job(models.Model):
+    kind = models.CharField(max_length=16, default="card")
     item = models.ForeignKey(Item, on_delete=models.CASCADE)
+    target = models.ForeignKey(Target, null=True, on_delete=models.CASCADE)
     round = models.OneToOneField(Round, null=True, on_delete=models.CASCADE)
     revision = models.PositiveIntegerField()
     state = models.CharField(max_length=12, default="queued", db_index=True)

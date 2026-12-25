@@ -26,6 +26,7 @@ from .models import (
     LanguagePreference,
     Round,
     Submission,
+    ensure_default_target,
 )
 from .tests import post
 
@@ -139,7 +140,8 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             "answers": ["Ready"],
             "explanation": "Sign in",
         }
-        Card.objects.create(item=self.item, content=self.content)
+        self.target = ensure_default_target(self.item)
+        Card.objects.create(target=self.target, content=self.content)
 
     def open_browser(self):
         from playwright.sync_api import sync_playwright, expect
@@ -354,7 +356,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             text="两岸猿声啼不住，\n轻舟已过万重山。",
         )
         Card.objects.create(
-            item=poem,
+            target=ensure_default_target(poem),
             content={
                 "prompt": "两岸猿声啼不住，\n___。",
                 "answers": ["轻舟已过万重山"],
@@ -368,7 +370,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             text="No title source",
         )
         Card.objects.create(
-            item=untitled,
+            target=ensure_default_target(untitled),
             content={
                 "prompt": "Untitled ___ prompt.",
                 "answers": ["answer"],
@@ -455,7 +457,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
                 text=f"Ready {i}",
             )
             Card.objects.create(
-                item=item, content={**self.content, "prompt": f"Say {i} ___ aloud."}
+                target=ensure_default_target(item), content={**self.content, "prompt": f"Say {i} ___ aloud."}
             )
         self.open_browser()
         page = self.page(self.live_server_url, 390)
@@ -516,11 +518,11 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             item = Item.objects.create(
                 collection=self.collection, kind="knowledge", text=f"Extra {i}"
             )
-            Card.objects.create(item=item, content=self.content)
+            Card.objects.create(target=ensure_default_target(item), content=self.content)
             items.append(item)
         rounds = []
         for number, item in enumerate(items, 1):
-            turn = Round.objects.create(duel=duel, number=number, item=item)
+            turn = Round.objects.create(duel=duel, number=number, target=ensure_default_target(item))
             Job.objects.create(item=item, round=turn, revision=item.revision)
             rounds.append(turn)
         # Playwright runs an event loop in this thread; ORM writes need another thread.
@@ -592,7 +594,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
                 for number in range(1, size + 1):
                     item = items[number - 1]
                     turn = Round.objects.create(
-                        duel=shorter, number=number, item=item
+                        duel=shorter, number=number, target=ensure_default_target(item)
                     )
                     Job.objects.create(
                         item=item, round=turn, revision=item.revision
@@ -615,7 +617,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             mode="invite",
             state="ready",
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item), content=self.content)
         self.open_browser()
         first = self.page(self.live_server_url, 1280)
         self.login(first, self.admin)
@@ -724,7 +726,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             collection=self.collection, kind="knowledge", title="Second", text="Two"
         )
         Card.objects.create(
-            item=second_item,
+            target=ensure_default_target(second_item),
             content={"prompt": "Next ___ card.", "answers": ["Two"], "explanation": "Two"},
         )
         self.open_browser()
@@ -785,10 +787,10 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             clock=timezone.now() - timedelta(seconds=1),
         )
         r1 = Round.objects.create(
-            duel=duel, number=1, item=self.item, content=self.content
+            duel=duel, number=1, target=ensure_default_target(self.item), content=self.content
         )
         Round.objects.create(
-            duel=duel, number=2, item=second_item, content=second_content
+            duel=duel, number=2, target=ensure_default_target(second_item), content=second_content
         )
         writer = ThreadPoolExecutor(max_workers=1)
         self.addCleanup(writer.shutdown)
@@ -864,7 +866,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             collection=self.collection, kind="knowledge", title="Second", text="Two"
         )
         Card.objects.create(
-            item=second_item,
+            target=ensure_default_target(second_item),
             content={"prompt": "Next ___ card.", "answers": ["Two"], "explanation": "Two"},
         )
         self.open_browser()
@@ -955,7 +957,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             clock=timezone.now() - timedelta(seconds=5),
         )
         r1 = Round.objects.create(
-            duel=duel, number=1, item=self.item, content=self.content
+            duel=duel, number=1, target=ensure_default_target(self.item), content=self.content
         )
         Submission.objects.create(
             round=r1,
@@ -1048,7 +1050,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             clock=timezone.now() - timedelta(seconds=1),
         )
         Round.objects.create(
-            duel=duel, number=1, item=self.item, content=self.content
+            duel=duel, number=1, target=ensure_default_target(self.item), content=self.content
         )
         writer = ThreadPoolExecutor(max_workers=1)
         self.addCleanup(writer.shutdown)
@@ -1127,7 +1129,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             clock=timezone.now() - timedelta(seconds=10),
         )
         r1 = Round.objects.create(
-            duel=duel, number=1, item=self.item, content=self.content
+            duel=duel, number=1, target=ensure_default_target(self.item), content=self.content
         )
         Submission.objects.create(
             round=r1,
@@ -1225,7 +1227,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             ready_b=True,
             clock=timezone.now() - timedelta(seconds=1),
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item), content=self.content)
         self.open_browser()
         page = self.page(self.live_server_url, 320)
         self.login(page, self.student)
@@ -1250,7 +1252,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             "answers": ["Ready", "Go"],
             "explanation": "Core meaning with minor details.",
         }
-        Card.objects.filter(item=self.item).update(content=two_blank_content)
+        Card.objects.filter(target__item=self.item).update(content=two_blank_content)
         self.open_browser()
         first = self.page(self.live_server_url, 1280)
         self.login(first, self.admin)
@@ -1291,7 +1293,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             Round.objects.create,
             duel=duel,
             number=1,
-            item=self.item,
+            target=self.target,
             content=two_blank_content,
         ).result()
         for p in (first, second):
@@ -1367,7 +1369,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             Round.objects.create,
             duel=duel2,
             number=1,
-            item=self.item,
+            target=self.target,
             content=two_blank_content,
         ).result()
         for p in (first, second):
@@ -1430,7 +1432,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             Round.objects.create,
             duel=duel3,
             number=1,
-            item=self.item,
+            target=self.target,
             content=two_blank_content,
         ).result()
         for p in (first, second):
@@ -1475,7 +1477,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             collection=self.collection, kind="knowledge", text="Second ready item"
         )
         Card.objects.create(
-            item=second,
+            target=ensure_default_target(second),
             content={
                 "prompt": "Say the ___ aloud.",
                 "answers": ["Second"],
@@ -1581,7 +1583,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             collection=self.collection, kind="knowledge", text="Second ready item"
         )
         Card.objects.create(
-            item=second,
+            target=ensure_default_target(second),
             content={
                 "prompt": "Say the ___ aloud.",
                 "answers": ["Second"],
@@ -1667,7 +1669,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             collection=self.collection, kind="knowledge", text="Second ready item"
         )
         Card.objects.create(
-            item=second,
+            target=ensure_default_target(second),
             content={
                 "prompt": "Say the ___ aloud.",
                 "answers": ["Second"],
@@ -1897,7 +1899,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
                 user=self.student,
                 item=self.item,
                 scene="study",
-                card=Card.objects.get(item=self.item),
+                card=Card.objects.get(target__item=self.item),
                 reasons=["too_many_blanks"],
                 snapshot={"scene": "study"},
             )
@@ -1974,7 +1976,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             text="Long",
         )
         Card.objects.create(
-            item=long_item,
+            target=ensure_default_target(long_item),
             content={
                 "prompt": "Say the ___ aloud.",
                 "answers": ["Long"],
@@ -2156,11 +2158,11 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
                 title="Extra",
                 text="Ready extras",
             )
-            card = Card.objects.create(item=item, content=self.content)
+            card = Card.objects.create(target=ensure_default_target(item), content=self.content)
             duel = Duel.objects.create(
                 a=self.admin, b=self.student, scope=[1], size=1, mode="invite"
             )
-            turn = Round.objects.create(duel=duel, number=1, item=item)
+            turn = Round.objects.create(duel=duel, number=1, target=ensure_default_target(item))
             for _ in range(26):
                 Feedback.objects.create(
                     user=self.student,
@@ -2261,7 +2263,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
                 title="Overlap",
                 text="Ready overlap",
             )
-            card = Card.objects.create(item=item, content=self.content)
+            card = Card.objects.create(target=ensure_default_target(item), content=self.content)
             Feedback.objects.create(
                 user=self.student,
                 item=item,
@@ -2345,7 +2347,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
                 title="Overlap",
                 text="Ready overlap",
             )
-            card = Card.objects.create(item=item, content=self.content)
+            card = Card.objects.create(target=ensure_default_target(item), content=self.content)
             Feedback.objects.create(
                 user=self.student,
                 item=item,
@@ -2431,7 +2433,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(admin_page.locator("#notice")).to_be_visible()
 
     def test_admin_failed_user_read_keeps_saved_status(self):
-        card = self.item.cards.first()
+        card = Card.objects.filter(target__item=self.item).first()
         Feedback.objects.create(
             user=self.student,
             item=self.item,
@@ -2510,7 +2512,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         self.expect(admin_page.locator("#notice")).to_be_visible()
 
     def test_admin_failed_apply_keeps_successful_refresh(self):
-        card = self.item.cards.first()
+        card = Card.objects.filter(target__item=self.item).first()
         Feedback.objects.create(
             user=self.student,
             item=self.item,
@@ -2597,7 +2599,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             mode="invite",
             state="ready",
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item), content=self.content)
         self.open_browser()
         first = self.page(self.live_server_url, 1280)
         self.login(first, self.admin)
@@ -2689,14 +2691,14 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             mode="invite",
             state="ready",
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item), content=self.content)
         item2 = Item.objects.create(
             collection=self.collection,
             kind="knowledge",
             title="Second",
             text="Ready two",
         )
-        Round.objects.create(duel=duel, number=2, item=item2, content=self.content)
+        Round.objects.create(duel=duel, number=2, target=ensure_default_target(item2), content=self.content)
         self.open_browser()
         first = self.page(self.live_server_url, 1280)
         self.login(first, self.admin)
@@ -2891,7 +2893,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             item = Item.objects.create(
                 collection=self.collection, kind="knowledge", text=f"Extra {i}"
             )
-            Card.objects.create(item=item, content=self.content)
+            Card.objects.create(target=ensure_default_target(item), content=self.content)
             items.append(item)
         duel = Duel.objects.create(
             a=self.admin,
@@ -2903,7 +2905,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         )
         rounds = []
         for number, item in enumerate(items, 1):
-            turn = Round.objects.create(duel=duel, number=number, item=item)
+            turn = Round.objects.create(duel=duel, number=number, target=ensure_default_target(item))
             Job.objects.create(item=item, round=turn, revision=item.revision)
             rounds.append(turn)
         writer = ThreadPoolExecutor(max_workers=1)
@@ -3092,7 +3094,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             mode="invite",
             state="ready",
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item), content=self.content)
         self.open_browser()
         first = self.page(self.live_server_url, 1280)
         self.login(first, self.admin)
@@ -3143,7 +3145,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             mode="invite",
             state="ready",
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item), content=self.content)
         self.open_browser()
         first = self.page(self.live_server_url, 1280)
         self.login(first, self.admin)
@@ -3211,14 +3213,14 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             mode="invite",
             state="ready",
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item), content=self.content)
         item2 = Item.objects.create(
             collection=self.collection,
             kind="knowledge",
             title="Second",
             text="Ready two",
         )
-        Round.objects.create(duel=duel, number=2, item=item2, content=self.content)
+        Round.objects.create(duel=duel, number=2, target=ensure_default_target(item2), content=self.content)
         self.open_browser()
         first = self.page(self.live_server_url, 1280)
         self.login(first, self.admin)
@@ -3288,7 +3290,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             mode="invite",
             state="ready",
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item), content=self.content)
         self.open_browser()
         first = self.page(self.live_server_url, 1280)
         self.login(first, self.admin)
@@ -3354,14 +3356,14 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             mode="invite",
             state="ready",
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item), content=self.content)
         item2 = Item.objects.create(
             collection=self.collection,
             kind="knowledge",
             title="Second",
             text="Ready two",
         )
-        Round.objects.create(duel=duel, number=2, item=item2, content=self.content)
+        Round.objects.create(duel=duel, number=2, target=ensure_default_target(item2), content=self.content)
         self.open_browser()
         first = self.page(self.live_server_url, 1280)
         self.login(first, self.admin)
@@ -3445,7 +3447,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         Round.objects.create(
             duel=duel,
             number=1,
-            item=self.item,
+            target=ensure_default_target(self.item),
             content=self.content,
             outcome="no_point",
         )
@@ -3524,7 +3526,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         Round.objects.create(
             duel=duel,
             number=1,
-            item=self.item,
+            target=ensure_default_target(self.item),
             content=self.content,
             outcome="no_point",
         )
@@ -3536,7 +3538,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             "answers": ["Hi"],
             "explanation": "Greeting",
         }
-        Round.objects.create(duel=duel, number=2, item=next_item, content=next_content)
+        Round.objects.create(duel=duel, number=2, target=ensure_default_target(next_item), content=next_content)
         self.open_browser()
         second = self.page(self.live_server_url, 1280)
         self.login(second, self.student)
@@ -3792,7 +3794,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         Round.objects.create(
             duel=duel,
             number=1,
-            item=self.item,
+            target=ensure_default_target(self.item),
             content=self.content,
             outcome="no_point",
         )
@@ -3805,7 +3807,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             "explanation": "Greeting",
         }
         Round.objects.create(
-            duel=duel, number=2, item=next_item, content=next_content
+            duel=duel, number=2, target=ensure_default_target(next_item), content=next_content
         )
         self.open_browser()
         second = self.page(self.live_server_url, 1280)
@@ -3907,7 +3909,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             mode="invite",
             state="ready",
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item), content=self.content)
         self.open_browser()
         first = self.page(self.live_server_url, 1280)
         self.login(first, self.admin)
@@ -3986,14 +3988,14 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             mode="invite",
             state="ready",
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item), content=self.content)
         item2 = Item.objects.create(
             collection=self.collection,
             kind="knowledge",
             title="Second",
             text="Ready two",
         )
-        Round.objects.create(duel=duel, number=2, item=item2, content=self.content)
+        Round.objects.create(duel=duel, number=2, target=ensure_default_target(item2), content=self.content)
         self.open_browser()
         first = self.page(self.live_server_url, 1280)
         self.login(first, self.admin)
@@ -4063,14 +4065,14 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             mode="invite",
             state="ready",
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item), content=self.content)
         item2 = Item.objects.create(
             collection=self.collection,
             kind="knowledge",
             title="Second",
             text="Ready two",
         )
-        Round.objects.create(duel=duel, number=2, item=item2, content=self.content)
+        Round.objects.create(duel=duel, number=2, target=ensure_default_target(item2), content=self.content)
         self.open_browser()
         first = self.page(self.live_server_url, 1280)
         self.login(first, self.admin)
@@ -4188,7 +4190,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             clock=timezone.now() + timedelta(seconds=30),
         )
         Round.objects.create(
-            duel=duel, number=1, item=self.item, content=self.content,
+            duel=duel, number=1, target=ensure_default_target(self.item), content=self.content,
             outcome="no_point",
         )
         self.open_browser()
@@ -4272,7 +4274,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
             mode="invite",
             state="ready",
         )
-        Round.objects.create(duel=duel, number=1, item=self.item, content=self.content)
+        Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item), content=self.content)
         self.open_browser()
         first = self.page(self.live_server_url, 1280)
         self.login(first, self.admin)
@@ -4372,7 +4374,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         Round.objects.create(
             duel=duel,
             number=1,
-            item=self.item,
+            target=ensure_default_target(self.item),
             content=self.content,
             outcome="no_point",
         )
@@ -4508,7 +4510,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         Round.objects.create(
             duel=duel,
             number=1,
-            item=self.item,
+            target=ensure_default_target(self.item),
             content=self.content,
             outcome="no_point",
         )
@@ -4606,7 +4608,7 @@ class LanguageBrowserTests(StaticLiveServerTestCase):
         Round.objects.create(
             duel=duel,
             number=1,
-            item=self.item,
+            target=ensure_default_target(self.item),
             content=self.content,
             outcome="no_point",
         )

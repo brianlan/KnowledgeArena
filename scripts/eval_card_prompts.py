@@ -593,8 +593,21 @@ def export_sqlite_items(db_path):
     resolved = Path(db_path).resolve()
     conn = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True)
     try:
-        rows = conn.execute(
+        card_columns = {
+            r[1] for r in conn.execute("PRAGMA table_info(arena_card)").fetchall()
+        }
+        if "target_id" in card_columns:
+            sql = """
+            SELECT i.id, c.name, i.title, i.text, card.content
+            FROM arena_item i
+            JOIN arena_collection c ON c.id = i.collection_id
+            LEFT JOIN arena_target t ON t.item_id = i.id AND t.archived = 0
+            LEFT JOIN arena_card card ON card.target_id = t.id AND card.active = 1
+            WHERE i.archived = 0 AND i.kind = 'knowledge'
+            ORDER BY i.id, t."order", t.id
             """
+        else:
+            sql = """
             SELECT i.id, c.name, i.title, i.text, card.content
             FROM arena_item i
             JOIN arena_collection c ON c.id = i.collection_id
@@ -602,7 +615,7 @@ def export_sqlite_items(db_path):
             WHERE i.archived = 0 AND i.kind = 'knowledge'
             ORDER BY i.id
             """
-        ).fetchall()
+        rows = conn.execute(sql).fetchall()
     finally:
         conn.close()
     return [

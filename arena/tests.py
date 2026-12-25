@@ -2,6 +2,8 @@ import hashlib
 import io
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -11,13 +13,16 @@ from datetime import datetime, timedelta
 import os
 import re
 from pathlib import Path
+import unittest
 from unittest.mock import patch
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import OperationalError, connections, transaction
+from django.db import IntegrityError, OperationalError, connections, transaction
+from django.db.migrations.executor import MigrationExecutor
 from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
@@ -36,6 +41,8 @@ from .models import (
     Round,
     Study,
     Submission,
+    Target,
+    ensure_default_target,
     Ticket,
 )
 from .practice import grade
@@ -74,7 +81,7 @@ class ArenaTests(TestCase):
             kind="knowledge",
             text="Hydrogen and oxygen form water.",
         )
-        self.card = Card.objects.create(item=self.item, content=CONTENT)
+        self.card = Card.objects.create(target=ensure_default_target(self.item), content=CONTENT)
         self.scope = {"collections": [self.collection.pk]}
 
     def test_import_authority_csv_atomicity_and_duplicate(self):
@@ -159,7 +166,7 @@ class ArenaTests(TestCase):
             jobs.work_one()
         self.assertEqual(Job.objects.filter(state="obsolete").count(), 1)
         self.assertEqual(Card.objects.filter(active=True).count(), 1)
-        self.assertEqual(Card.objects.filter(item=self.item).count(), 2)
+        self.assertEqual(Card.objects.filter(target__item=self.item).count(), 2)
         self.assertEqual(self.ca.get("/api/home").json()["collections"][0]["total"], 1)
 
     def test_refresh_cards_command_guardrails_dry_run_and_filtering(self):
@@ -170,7 +177,7 @@ class ArenaTests(TestCase):
             title="澳大利亚的首都",
             text="澳大利亚的首都是堪培拉。",
         )
-        geo_card = Card.objects.create(item=geo_item, content=CONTENT)
+        geo_card = Card.objects.create(target=ensure_default_target(geo_item), content=CONTENT)
         archived_item = Item.objects.create(
             collection=other,
             kind="knowledge",
@@ -183,7 +190,7 @@ class ArenaTests(TestCase):
             title="早发白帝城",
             text="两岸猿声啼不住，\n轻舟已过万重山。",
         )
-        Card.objects.create(item=passage_item, content=CONTENT)
+        Card.objects.create(target=ensure_default_target(passage_item), content=CONTENT)
 
         with self.assertRaises(CommandError):
             call_command("refresh_cards")
@@ -221,7 +228,7 @@ class ArenaTests(TestCase):
 
         # A subsequent --all run supersedes the earlier queued job for geo_item and keeps old cards active until generated.
         Progress.objects.create(
-            user=self.a, item=geo_item, memory={"s": 1}, due=timezone.now()
+            user=self.a, target=ensure_default_target(geo_item), memory={"s": 1}, due=timezone.now()
         )
         out_all = io.StringIO()
         call_command("refresh_cards", "--all", stdout=out_all)
@@ -245,9 +252,9 @@ class ArenaTests(TestCase):
         geo_card.refresh_from_db()
         self.assertFalse(geo_card.active)
         self.assertEqual(
-            Card.objects.get(item=geo_item, active=True).content, new_content
+            Card.objects.get(target__item=geo_item, active=True).content, new_content
         )
-        self.assertEqual(Progress.objects.filter(user=self.a, item=geo_item).count(), 1)
+        self.assertEqual(Progress.objects.filter(user=self.a, target__item=geo_item).count(), 1)
 
         # --kind all includes passage items while still skipping archived items, and --collection ID + --item work.
         out_mixed = io.StringIO()
@@ -506,7 +513,7 @@ class ArenaTests(TestCase):
         self.assertEqual(gen_study.call_args.args[1], self.card.content["prompt"])
 
         duel = Duel.objects.create(a=self.a, b=self.b, scope=[self.collection.pk], size=1, mode="invite", state="generating")
-        turn = Round.objects.create(duel=duel, number=1, item=self.item)
+        turn = Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item))
         Job.objects.create(
             item=self.item,
             round=turn,
@@ -546,12 +553,12 @@ class ArenaTests(TestCase):
         self.card.active = False
         self.card.save()
         replacement = Card.objects.create(
-            item=self.item, content={**CONTENT, "prompt": "Fresh ___ and ___."}
+            target=ensure_default_target(self.item), content={**CONTENT, "prompt": "Fresh ___ and ___."}
         )
         newer = Item.objects.create(
             collection=self.collection, text="New", kind="knowledge"
         )
-        Card.objects.create(item=newer, content=CONTENT)
+        Card.objects.create(target=ensure_default_target(newer), content=CONTENT)
         self.assertEqual(
             post(self.ca, "study/start", {**self.scope, "count": 1}).json()["prompt"],
             replacement.content["prompt"],
@@ -574,7 +581,7 @@ class ArenaTests(TestCase):
             "answers": ["轻舟已过万重山"],
             "explanation": "出自李白《早发白帝城》。",
         }
-        Card.objects.create(item=poem, content=poem_content)
+        Card.objects.create(target=ensure_default_target(poem), content=poem_content)
         untitled = Item.objects.create(
             collection=self.collection,
             kind="knowledge",
@@ -586,7 +593,7 @@ class ArenaTests(TestCase):
             "answers": ["clue"],
             "explanation": "Untitled card.",
         }
-        Card.objects.create(item=untitled, content=untitled_content)
+        Card.objects.create(target=ensure_default_target(untitled), content=untitled_content)
 
         expected_by_prompt = {
             CONTENT["prompt"]: ("Science", "knowledge", "Water formula"),
@@ -671,7 +678,7 @@ class ArenaTests(TestCase):
             for i in range(24)
         ]
         cards = [self.card] + [
-            Card.objects.create(item=i, content=CONTENT) for i in items
+            Card.objects.create(target=ensure_default_target(i), content=CONTENT) for i in items
         ]
         all_ids = {c.id for c in cards}
 
@@ -698,7 +705,7 @@ class ArenaTests(TestCase):
 
         # Reviewed cards that are not yet due again are never picked.
         Progress.objects.create(
-            user=self.a, item=self.item, memory={}, due=timezone.now() + timedelta(days=1)
+            user=self.a, target=ensure_default_target(self.item), memory={}, due=timezone.now() + timedelta(days=1)
         )
         self.assertEqual(
             post(self.ca, "study/start", {**self.scope, "count": 100}).json()["total"],
@@ -712,7 +719,7 @@ class ArenaTests(TestCase):
         for i, card in enumerate(cards):
             Progress.objects.create(
                 user=self.a,
-                item=card.item,
+                target=card.target,
                 memory={},
                 due=timezone.now() - timedelta(minutes=i + 1),
             )
@@ -732,7 +739,7 @@ class ArenaTests(TestCase):
         # in for random.sample. The shuffle fake reverses the selection, so
         # each exact saved order proves due-first filling, sample-driven fresh
         # membership, and a genuinely shuffled final list.
-        Progress.objects.filter(item__in=[c.item for c in cards[20:]]).delete()
+        Progress.objects.filter(target_id__in=[c.target_id for c in cards[20:]]).delete()
         fresh_ids = sorted(c.id for c in cards[20:])
         for sampled in (fresh_ids[-2:], (fresh_ids[0], fresh_ids[2])):
             with patch(
@@ -905,7 +912,7 @@ class ArenaTests(TestCase):
             "answers": ["轻舟已过万重山"],
             "explanation": "诗句节选。",
         }
-        Card.objects.create(item=poem, content=poem_content)
+        Card.objects.create(target=ensure_default_target(poem), content=poem_content)
         pk_poem = post(
             self.ca,
             "arena/enter",
@@ -1204,7 +1211,7 @@ class ArenaTests(TestCase):
             item = Item.objects.create(
                 collection=self.collection, kind="knowledge", text=f"Extra item {n}"
             )
-            Card.objects.create(item=item, content=CONTENT)
+            Card.objects.create(target=ensure_default_target(item), content=CONTENT)
 
     def invite_duel(self, size):
         pk = post(
@@ -1301,7 +1308,7 @@ class ArenaTests(TestCase):
         self.assertEqual(Job.objects.get(round=first).pk, jobs[2].pk)
         self.assertEqual(Job.objects.get(round=moved).pk, jobs[1].pk)
         self.assertEqual(Job.objects.get(round=moved).state, "queued")
-        self.assertEqual(first.item_id, original[2].item_id)
+        self.assertEqual(first.target.item_id, original[2].target.item_id)
         self.assertEqual(
             sorted(Round.objects.filter(duel=duel).values_list("number", flat=True)),
             [1, 2, 3, 4, 5],
@@ -1698,7 +1705,7 @@ class ArenaTests(TestCase):
             mode="invite",
             state="generating",
         )
-        stale_turn = Round.objects.create(duel=stale_duel, number=1, item=self.item)
+        stale_turn = Round.objects.create(duel=stale_duel, number=1, target=ensure_default_target(self.item))
         stale_job = Job.objects.create(
             item=self.item, round=stale_turn, revision=self.item.revision
         )
@@ -1739,7 +1746,7 @@ class ArenaTests(TestCase):
             mode="invite",
             state="generating",
         )
-        late_turn = Round.objects.create(duel=late_duel, number=1, item=self.item)
+        late_turn = Round.objects.create(duel=late_duel, number=1, target=ensure_default_target(self.item))
         late_job = Job.objects.create(
             item=self.item, round=late_turn, revision=self.item.revision
         )
@@ -2122,7 +2129,7 @@ class ArenaTests(TestCase):
             title="早发白帝城",
             text="两岸猿声啼不住，\n轻舟已过万重山。",
         )
-        Card.objects.create(item=poem, content=CONTENT)
+        Card.objects.create(target=ensure_default_target(poem), content=CONTENT)
         pk = post(
             self.ca,
             "arena/enter",
@@ -2146,22 +2153,22 @@ class ArenaTests(TestCase):
         seen = set()
         for number in (1, 2):
             Duel.objects.filter(pk=pk).update(clock=timezone.now() - timedelta(seconds=1))
-            turn = Round.objects.select_related("item__collection").get(
+            turn = Round.objects.select_related("target__item__collection").get(
                 duel_id=pk, number=number
             )
             playing = self.ca.get(f"/api/arena/{pk}").json()
             self.assertEqual(playing["state"], "playing")
-            self.assertEqual(playing["collection"], turn.item.collection.name)
+            self.assertEqual(playing["collection"], turn.target.item.collection.name)
             self.assertNotIn("title", playing)
-            seen.add((turn.item.kind, playing["collection"]))
+            seen.add((turn.target.item.kind, playing["collection"]))
             Duel.objects.filter(pk=pk).update(clock=timezone.now() - timedelta(seconds=31))
             reveal = self.ca.get(f"/api/arena/{pk}").json()
             self.assertEqual(reveal["state"], "reveal")
-            self.assertEqual(reveal["collection"], turn.item.collection.name)
+            self.assertEqual(reveal["collection"], turn.target.item.collection.name)
             self.assertNotIn("title", reveal)
             final = self.settle(pk)
         self.assertEqual(final["state"], "finished")
-        self.assertEqual(final["collection"], turn.item.collection.name)
+        self.assertEqual(final["collection"], turn.target.item.collection.name)
         self.assertNotIn("title", final)
         self.assertEqual(seen, {("knowledge", "Science"), ("passage", "Poetry")})
 
@@ -2823,13 +2830,13 @@ class FeedbackTests(TestCase):
             kind="knowledge",
             text="Hydrogen and oxygen form water.",
         )
-        self.card = Card.objects.create(item=self.item, content=CONTENT)
+        self.card = Card.objects.create(target=ensure_default_target(self.item), content=CONTENT)
         self.item2 = Item.objects.create(
             collection=self.collection,
             kind="knowledge",
             text="Photosynthesis converts light into chemical energy.",
         )
-        self.card2 = Card.objects.create(item=self.item2, content=CONTENT)
+        self.card2 = Card.objects.create(target=ensure_default_target(self.item2), content=CONTENT)
         self.scope = {"collections": [self.collection.pk]}
 
     def feedback(self, client, body):
@@ -2916,7 +2923,7 @@ class FeedbackTests(TestCase):
             a=self.a, b=self.b, scope=[self.collection.pk], size=1, mode="invite",
             state="generating",
         )
-        turn = Round.objects.create(duel=duel, number=1, item=self.item)
+        turn = Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.item))
         Job.objects.create(item=self.item, round=turn, revision=self.item.revision)
         Job.objects.create(item=passage, revision=passage.revision)
         Job.objects.create(item=self.item, revision=self.item.revision)
@@ -2927,7 +2934,7 @@ class FeedbackTests(TestCase):
             for _ in range(3):
                 self.assertTrue(jobs.work_one())
 
-        knowledge = Card.objects.get(item=self.item, active=True)
+        knowledge = Card.objects.get(target__item=self.item, active=True)
         self.assertEqual(
             set(knowledge.content), {"prompt", "answers", "explanation"}
         )
@@ -2944,7 +2951,7 @@ class FeedbackTests(TestCase):
                 "selection_offset": payloads[2]["selection_offset"],
             },
         )
-        legacy = Card.objects.filter(item=passage, active=True).first()
+        legacy = Card.objects.filter(target__item=passage, active=True).first()
         self.assertEqual(set(legacy.content), {"prompt", "answers", "explanation"})
         self.assertEqual(
             legacy.meta,
@@ -3008,7 +3015,7 @@ class FeedbackTests(TestCase):
         self.assertEqual(fb.reasons_csv, ",trivial_point,")
         self.assertEqual(fb.status, "open")
         self.assertIsNone(fb.resolved_at)
-        self.assertEqual(fb.snapshot["item"]["id"], Card.objects.get(pk=card_pk).item_id)
+        self.assertEqual(fb.snapshot["item"]["id"], Card.objects.get(pk=card_pk).target.item_id)
         self.assertEqual(fb.snapshot["content"], CONTENT)
         self.assertEqual(fb.snapshot["meta"], Card.objects.get(pk=card_pk).meta)
         self.assertIsNone(fb.snapshot["review"])
@@ -3344,7 +3351,7 @@ class FeedbackTests(TestCase):
             self.assertEqual(round_snapshot["winner_id"], self.a.pk)
             self.assertEqual(len(round_snapshot["submissions"]), 1)
             self.assertEqual(round_snapshot["submissions"][0]["status"], "correct")
-            self.assertEqual(fb.snapshot["item"]["id"], fb.round.item_id)
+            self.assertEqual(fb.snapshot["item"]["id"], fb.round.target.item_id)
             self.assertEqual(fb.snapshot["duel_state"], "finished")
             # Alice's verified recording is persisted for her grading feedback.
             r = self.ca.post(
@@ -3459,7 +3466,7 @@ class FeedbackTests(TestCase):
         # Backdate only that card's progress and restart with count=1: it is
         # then the sole due card, so session shuffling cannot serve a
         # different card first.
-        Progress.objects.filter(user=self.a, item=review.card.item).update(
+        Progress.objects.filter(user=self.a, target=review.card.target).update(
             due=timezone.now() - timedelta(days=1)
         )
         s2 = post(self.ca, "study/start", {**self.scope, "count": 1}).json()
@@ -3602,7 +3609,7 @@ class FeedbackTests(TestCase):
         s = post(self.ca, "study/start", self.scope).json()
         self.speak(s)
         review = Review.objects.get()
-        progress = Progress.objects.get(user=self.a, item=review.card.item)
+        progress = Progress.objects.get(user=self.a, target=review.card.target)
         memory, due, grade = progress.memory, progress.due, review.grade
         r = self.feedback(
             self.ca,
@@ -4072,14 +4079,14 @@ class AdminFeedbackTests(TestCase):
         item = Item.objects.create(
             collection=collection, kind="knowledge", text="Hydrogen and oxygen form water."
         )
-        self.card = Card.objects.create(item=item, content=CONTENT)
+        self.card = Card.objects.create(target=ensure_default_target(item), content=CONTENT)
 
     def row(self, **kw):
         reasons = kw.pop("reasons", ["trivial_point"])
         categories = kw.pop("categories", sorted({REASON_CATEGORY[r] for r in reasons}))
         return Feedback.objects.create(
             user=kw.pop("user", self.a),
-            item=kw.pop("item", self.card.item),
+            item=kw.pop("item", self.card.target.item),
             scene=kw.pop("scene", "study"),
             card=kw.pop("card", self.card),
             reasons=reasons,
@@ -4140,7 +4147,7 @@ class AdminFeedbackTests(TestCase):
         duel = Duel.objects.create(
             a=self.a, b=self.admin, scope=[1], size=1, mode="invite"
         )
-        turn = Round.objects.create(duel=duel, number=1, item=self.card.item)
+        turn = Round.objects.create(duel=duel, number=1, target=ensure_default_target(self.card.target.item))
         self.row(
             scene="duel",
             card=None,
@@ -4287,7 +4294,7 @@ class ExportFeedbackTests(TestCase):
             kind="knowledge",
             text="光合作用把光能转化为化学能。",
         )
-        self.card = Card.objects.create(item=item, content=CONTENT)
+        self.card = Card.objects.create(target=ensure_default_target(item), content=CONTENT)
         self.snapshot = {
             "scene": "study",
             "item": {"text": "光合作用把光能转化为化学能。"},
@@ -4299,7 +4306,7 @@ class ExportFeedbackTests(TestCase):
         categories = kw.pop("categories", sorted({REASON_CATEGORY[r] for r in reasons}))
         return Feedback.objects.create(
             user=kw.pop("user", self.a),
-            item=kw.pop("item", self.card.item),
+            item=kw.pop("item", self.card.target.item),
             scene=kw.pop("scene", "study"),
             card=kw.pop("card", self.card),
             reasons=reasons,
@@ -4632,7 +4639,7 @@ class ArenaConcurrencyTests(TransactionTestCase):
             item = Item.objects.create(
                 collection=self.collection, kind="knowledge", text=f"Item {n}"
             )
-            Card.objects.create(item=item, content=CONTENT)
+            Card.objects.create(target=ensure_default_target(item), content=CONTENT)
             self.items.append(item)
         self.clients = []
         for user in (self.a, self.b):
@@ -4682,7 +4689,7 @@ class ArenaConcurrencyTests(TransactionTestCase):
         )
         rounds = []
         for number, item in enumerate(self.items, 1):
-            turn = Round.objects.create(duel=duel, number=number, item=item)
+            turn = Round.objects.create(duel=duel, number=number, target=ensure_default_target(item))
             Job.objects.create(item=item, round=turn, revision=item.revision)
             rounds.append(turn)
         # Round 1 is already played and revealed; its reveal expired 20s ago
@@ -4940,3 +4947,458 @@ class ArenaConcurrencyTests(TransactionTestCase):
                 t_pub + timedelta(seconds=30),
             )
             self.assertEqual(data["prompt"], CONTENT["prompt"])
+
+
+class TargetSchemaTests(TestCase):
+    def setUp(self):
+        self.collection = Collection.objects.create(name="Classical")
+        self.other_collection = Collection.objects.create(name="Science")
+        self.a = User.objects.create_user("alice", password="test-password", first_name="Alice")
+        self.b = User.objects.create_user("bob", password="test-password", first_name="Bob")
+
+    def test_item_uniqueness_allows_same_text_across_kinds_and_guards_source_id(self):
+        poem = Item.objects.create(
+            collection=self.collection,
+            kind="passage",
+            title="示儿",
+            text="死去元知万事空，\n但悲不见九州同。",
+        )
+        classical = Item.objects.create(
+            collection=self.collection,
+            kind="classical",
+            source_id="IMG_8324_01",
+            title="示儿",
+            text=poem.text,
+            payload={"genre": "古诗词"},
+        )
+        self.assertEqual(poem.text, classical.text)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Item.objects.create(
+                    collection=self.collection,
+                    kind="passage",
+                    text=poem.text,
+                )
+
+        # Multiple empty source_id values are allowed in the same (collection, kind).
+        Item.objects.create(
+            collection=self.collection, kind="knowledge", source_id="", text="Fact A"
+        )
+        Item.objects.create(
+            collection=self.collection, kind="knowledge", source_id="", text="Fact B"
+        )
+        # Same non-empty source_id is allowed across collections or kinds.
+        Item.objects.create(
+            collection=self.other_collection,
+            kind="classical",
+            source_id="IMG_8324_01",
+            text="Other copy",
+        )
+        Item.objects.create(
+            collection=self.collection,
+            kind="passage",
+            source_id="IMG_8324_01",
+            text="Passage with same source_id",
+        )
+        # Duplicate non-empty (collection, kind, source_id) is rejected.
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Item.objects.create(
+                    collection=self.collection,
+                    kind="classical",
+                    source_id="IMG_8324_01",
+                    text="Different text same source_id",
+                )
+
+    def test_multiple_targets_per_item_and_constraints(self):
+        item = Item.objects.create(
+            collection=self.collection,
+            kind="classical",
+            source_id="IMG_8324_01",
+            title="示儿",
+            text="死去元知万事空，\n但悲不见九州同。",
+        )
+        t1 = Target.objects.create(
+            item=item, key="gloss:u1:但", dimension="gloss", question_format="cloze"
+        )
+        t2 = Target.objects.create(
+            item=item, key="theme", dimension="theme", question_format="open_qa", order=1
+        )
+        # Duplicate (item, key) is rejected.
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Target.objects.create(item=item, key="gloss:u1:但")
+
+        # Each target under the same item holds its own active Card, Progress, and duel Round.
+        c1 = Card.objects.create(target=t1, content=CONTENT, active=True)
+        c2 = Card.objects.create(target=t2, content=CONTENT, active=True)
+        Card.objects.create(target=t1, content=CONTENT, active=False)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Card.objects.create(target=t1, content=CONTENT, active=True)
+
+        now = timezone.now()
+        Progress.objects.create(user=self.a, target=t1, memory={"s": 1}, due=now)
+        Progress.objects.create(user=self.a, target=t2, memory={"s": 2}, due=now)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Progress.objects.create(user=self.a, target=t1, memory={}, due=now)
+
+        duel = Duel.objects.create(
+            a=self.a,
+            b=self.b,
+            scope=[self.collection.pk],
+            item_scope=[item.pk],
+            size=2,
+            mode="invite",
+            state="ready",
+        )
+        r1 = Round.objects.create(duel=duel, number=1, target=t1, card=c1, content=CONTENT)
+        r2 = Round.objects.create(duel=duel, number=2, target=t2, card=c2, content=CONTENT)
+        self.assertEqual((r1.card_id, r2.card_id), (c1.pk, c2.pk))
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Round.objects.create(duel=duel, number=3, target=t1, content=CONTENT)
+
+    def test_open_qa_quick_seconds_setting_and_pyyaml_available(self):
+        import yaml
+
+        self.assertEqual(settings.OPEN_QA_QUICK_SECONDS, 15.0)
+        self.assertEqual(yaml.safe_load("a: 1"), {"a": 1})
+        out = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                "import arena.settings as s; print(s.OPEN_QA_QUICK_SECONDS)",
+            ],
+            env={**os.environ, "OPEN_QA_QUICK_SECONDS": "22.5"},
+            text=True,
+        ).strip()
+        self.assertEqual(float(out), 22.5)
+
+    def test_import_allows_same_text_across_kinds_and_restore_unarchives_target(self):
+        staff = User.objects.create_user(
+            "staff_schema", password="test-password", is_staff=True
+        )
+        client = Client()
+        client.force_login(staff)
+        r = post(
+            client,
+            "admin/import",
+            {
+                "collection": self.collection.pk,
+                "items": [
+                    {"type": "knowledge", "text": "Shared line"},
+                    {"type": "passage", "text": "Shared line"},
+                    {"type": "knowledge", "text": "Shared line"},
+                ],
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"added": 2, "skipped": 1})
+        item = Item.objects.get(
+            collection=self.collection, kind="knowledge", text="Shared line"
+        )
+        target = item.targets.get()
+        self.assertEqual((target.key, target.dimension), ("legacy:default", "core"))
+        self.assertEqual(
+            post(client, "admin/item", {"id": item.pk, "action": "archive"}).status_code,
+            200,
+        )
+        target.refresh_from_db()
+        self.assertTrue(target.archived)
+        self.assertEqual(
+            post(client, "admin/item", {"id": item.pk, "action": "restore"}).status_code,
+            200,
+        )
+        target.refresh_from_db()
+        self.assertFalse(target.archived)
+
+    def test_export_sqlite_items_reads_target_schema(self):
+        from scripts import eval_card_prompts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "target_schema.sqlite3"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE arena_collection (id INTEGER PRIMARY KEY, name TEXT);
+                CREATE TABLE arena_item (
+                    id INTEGER PRIMARY KEY, collection_id INTEGER, kind TEXT,
+                    title TEXT, text TEXT, archived INTEGER
+                );
+                CREATE TABLE arena_target (
+                    id INTEGER PRIMARY KEY, item_id INTEGER, "order" INTEGER, archived INTEGER
+                );
+                CREATE TABLE arena_card (
+                    id INTEGER PRIMARY KEY, target_id INTEGER, active INTEGER, content TEXT
+                );
+                INSERT INTO arena_collection VALUES (1, 'Geo');
+                INSERT INTO arena_item VALUES (1, 1, 'knowledge', 'Capital', 'Canberra', 0);
+                INSERT INTO arena_target VALUES (10, 1, 0, 0);
+                INSERT INTO arena_target VALUES (11, 1, 1, 1);
+                INSERT INTO arena_card VALUES (100, 10, 1, '{"prompt":"___","answers":["Canberra"],"explanation":"ok"}');
+                INSERT INTO arena_card VALUES (101, 11, 1, '{"prompt":"archived","answers":["x"],"explanation":"x"}');
+                """
+            )
+            conn.close()
+            rows = eval_card_prompts.export_sqlite_items(db_path)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["id"], 1)
+            self.assertEqual(rows[0]["baseline_card"]["answers"], ["Canberra"])
+
+
+class TargetMigrationTests(unittest.TestCase):
+    def test_lossless_migration_from_0006_to_0009_preserves_all_records(self):
+        alias = "migration_test"
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy_0006.sqlite3"
+            connections.databases[alias] = {
+                **connections.databases["default"],
+                "NAME": str(db_path),
+            }
+            try:
+                conn = connections[alias]
+                executor = MigrationExecutor(conn)
+                executor.migrate(
+                    [("auth", "0012_alter_user_first_name_max_length"), ("arena", "0006_duel_waiting")]
+                )
+                old_apps = executor.loader.project_state(
+                    [("auth", "0012_alter_user_first_name_max_length"), ("arena", "0006_duel_waiting")]
+                ).apps
+
+                OldUser = old_apps.get_model("auth", "User")
+                OldCollection = old_apps.get_model("arena", "Collection")
+                OldItem = old_apps.get_model("arena", "Item")
+                OldCard = old_apps.get_model("arena", "Card")
+                OldProgress = old_apps.get_model("arena", "Progress")
+                OldReview = old_apps.get_model("arena", "Review")
+                OldDuel = old_apps.get_model("arena", "Duel")
+                OldRound = old_apps.get_model("arena", "Round")
+                OldSubmission = old_apps.get_model("arena", "Submission")
+                OldFeedback = old_apps.get_model("arena", "Feedback")
+                OldJob = old_apps.get_model("arena", "Job")
+
+                alice = OldUser.objects.using("migration_test").create(
+                    username="alice", first_name="Alice", password="!"
+                )
+                bob = OldUser.objects.using("migration_test").create(
+                    username="bob", first_name="Bob", password="!"
+                )
+                col = OldCollection.objects.using("migration_test").create(
+                    name="Mixed", tags=["v1"]
+                )
+                k_item = OldItem.objects.using("migration_test").create(
+                    collection=col,
+                    kind="knowledge",
+                    title="Water",
+                    text="Water is H2O.",
+                    archived=False,
+                    revision=2,
+                )
+                p_item = OldItem.objects.using("migration_test").create(
+                    collection=col,
+                    kind="passage",
+                    title="Poem",
+                    text="Line 1\nLine 2",
+                    archived=False,
+                    revision=1,
+                )
+                arch_item = OldItem.objects.using("migration_test").create(
+                    collection=col,
+                    kind="knowledge",
+                    title="Old",
+                    text="Retired fact",
+                    archived=True,
+                    revision=3,
+                )
+
+                old_card = OldCard.objects.using("migration_test").create(
+                    item=k_item, content=CONTENT, active=False
+                )
+                active_card = OldCard.objects.using("migration_test").create(
+                    item=k_item,
+                    content={**CONTENT, "prompt": "Updated ___ and ___."},
+                    active=True,
+                )
+                passage_card = OldCard.objects.using("migration_test").create(
+                    item=p_item, content=CONTENT, active=True
+                )
+
+                due_time = timezone.now() + timedelta(days=3)
+                fsrs_memory = {"card_id": k_item.id, "stability": 4.2, "difficulty": 5.1}
+                OldProgress.objects.using("migration_test").create(
+                    user=alice, item=k_item, memory=fsrs_memory, due=due_time
+                )
+                OldProgress.objects.using("migration_test").create(
+                    user=alice, item=p_item, memory={"card_id": p_item.id}, due=due_time
+                )
+                review = OldReview.objects.using("migration_test").create(
+                    user=alice,
+                    card=active_card,
+                    grade="D",
+                    units=["complete", "complete"],
+                    elapsed_ms=4200,
+                )
+                duel = OldDuel.objects.using("migration_test").create(
+                    a=alice,
+                    b=bob,
+                    scope=[col.id],
+                    size=1,
+                    mode="invite",
+                    state="finished",
+                    winner=alice,
+                )
+                turn = OldRound.objects.using("migration_test").create(
+                    duel=duel,
+                    number=1,
+                    item=k_item,
+                    content=CONTENT,
+                    winner=alice,
+                    outcome="point",
+                )
+                sub = OldSubmission.objects.using("migration_test").create(
+                    round=turn,
+                    user=alice,
+                    digest="a" * 64,
+                    expires=due_time,
+                    status="correct",
+                    units=["complete", "complete"],
+                )
+                study_fb = OldFeedback.objects.using("migration_test").create(
+                    user=alice,
+                    item=k_item,
+                    scene="study",
+                    card=active_card,
+                    review=review,
+                    categories=["question"],
+                    reasons=["trivial_point"],
+                    categories_csv=",question,",
+                    reasons_csv=",trivial_point,",
+                    snapshot={"scene": "study", "card_id": active_card.id},
+                )
+                duel_fb = OldFeedback.objects.using("migration_test").create(
+                    user=alice,
+                    item=k_item,
+                    scene="duel",
+                    duel=duel,
+                    round=turn,
+                    submission=sub,
+                    categories=["grading"],
+                    reasons=["correct_marked_wrong"],
+                    categories_csv=",grading,",
+                    reasons_csv=",correct_marked_wrong,",
+                    snapshot={"scene": "duel", "round_id": turn.id},
+                )
+                card_job = OldJob.objects.using("migration_test").create(
+                    item=p_item, round=None, revision=1, state="queued"
+                )
+                duel_job = OldJob.objects.using("migration_test").create(
+                    item=k_item, round=turn, revision=2, state="done"
+                )
+
+                # Migrate forward to latest target schema.
+                executor.loader.build_graph()
+                executor.migrate([("arena", "0009_enforce_target_constraints")])
+                new_apps = executor.loader.project_state(
+                    [("arena", "0009_enforce_target_constraints")]
+                ).apps
+
+                NewTarget = new_apps.get_model("arena", "Target")
+                NewCard = new_apps.get_model("arena", "Card")
+                NewProgress = new_apps.get_model("arena", "Progress")
+                NewReview = new_apps.get_model("arena", "Review")
+                NewRound = new_apps.get_model("arena", "Round")
+                NewFeedback = new_apps.get_model("arena", "Feedback")
+                NewJob = new_apps.get_model("arena", "Job")
+                NewDuel = new_apps.get_model("arena", "Duel")
+
+                self.assertEqual(NewTarget.objects.using("migration_test").count(), 3)
+                tk = NewTarget.objects.using("migration_test").get(item_id=k_item.id)
+                tp = NewTarget.objects.using("migration_test").get(item_id=p_item.id)
+                ta = NewTarget.objects.using("migration_test").get(item_id=arch_item.id)
+                self.assertEqual(
+                    (tk.key, tk.dimension, tk.question_format, tk.archived, tk.revision),
+                    ("legacy:default", "core", "cloze", False, 2),
+                )
+                self.assertEqual(
+                    (tp.key, tp.dimension, tp.question_format, tp.archived, tp.revision),
+                    ("legacy:default", "recitation", "cloze", False, 1),
+                )
+                self.assertEqual(
+                    (ta.key, ta.dimension, ta.archived, ta.revision),
+                    ("legacy:default", "core", True, 3),
+                )
+
+                # All cards (active and historical) preserved and attached to their item's Target.
+                self.assertEqual(NewCard.objects.using("migration_test").count(), 3)
+                self.assertEqual(
+                    NewCard.objects.using("migration_test").get(pk=old_card.id).target_id,
+                    tk.id,
+                )
+                self.assertEqual(
+                    NewCard.objects.using("migration_test").get(pk=active_card.id).target_id,
+                    tk.id,
+                )
+                self.assertEqual(
+                    NewCard.objects.using("migration_test").get(pk=passage_card.id).target_id,
+                    tp.id,
+                )
+
+                # FSRS Progress memory & due preserved verbatim on Progress.target.
+                self.assertEqual(NewProgress.objects.using("migration_test").count(), 2)
+                pk_row = NewProgress.objects.using("migration_test").get(
+                    user_id=alice.id, target_id=tk.id
+                )
+                self.assertEqual(pk_row.memory, fsrs_memory)
+                self.assertEqual(pk_row.due, due_time)
+
+                # Reviews, Rounds, Submissions, Feedback, Duel.item_scope, and Jobs preserved.
+                self.assertEqual(NewReview.objects.using("migration_test").count(), 1)
+                new_round = NewRound.objects.using("migration_test").get(pk=turn.id)
+                self.assertEqual(new_round.target_id, tk.id)
+                self.assertIsNone(new_round.card_id)
+                self.assertEqual(
+                    NewDuel.objects.using("migration_test").get(pk=duel.id).item_scope, []
+                )
+                self.assertEqual(
+                    NewFeedback.objects.using("migration_test").get(pk=study_fb.id).target_id,
+                    tk.id,
+                )
+                self.assertEqual(
+                    NewFeedback.objects.using("migration_test").get(pk=duel_fb.id).target_id,
+                    tk.id,
+                )
+                new_card_job = NewJob.objects.using("migration_test").get(pk=card_job.id)
+                self.assertEqual((new_card_job.kind, new_card_job.target_id), ("card", tp.id))
+                new_duel_job = NewJob.objects.using("migration_test").get(pk=duel_job.id)
+                self.assertEqual((new_duel_job.kind, new_duel_job.target_id), ("duel", tk.id))
+
+                # Post-migration constraints are actively enforced on the migrated SQLite DB.
+                NewItem = new_apps.get_model("arena", "Item")
+                NewItem.objects.using("migration_test").create(
+                    collection_id=col.id,
+                    kind="classical",
+                    source_id="IMG_0001",
+                    title="Poem",
+                    text="Line 1\nLine 2",
+                )
+                with self.assertRaises(IntegrityError):
+                    with transaction.atomic(using="migration_test"):
+                        NewCard.objects.using("migration_test").create(
+                            target_id=tk.id, content=CONTENT, active=True
+                        )
+                with self.assertRaises(IntegrityError):
+                    with transaction.atomic(using="migration_test"):
+                        NewProgress.objects.using("migration_test").create(
+                            user_id=alice.id, target_id=tk.id, memory={}, due=due_time
+                        )
+                with self.assertRaises(IntegrityError):
+                    with transaction.atomic(using="migration_test"):
+                        NewRound.objects.using("migration_test").create(
+                            duel_id=duel.id, number=2, target_id=tk.id
+                        )
+            finally:
+                connections[alias].close()
+                del connections[alias]
+                connections.databases.pop(alias, None)

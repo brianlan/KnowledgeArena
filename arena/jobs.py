@@ -5,7 +5,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from . import ai
-from .models import Card, Duel, Job, Round
+from .models import Card, Duel, Job, Round, ensure_default_target
 
 
 def material(item):
@@ -17,14 +17,18 @@ def live(job):
         # Pending questions stay live through the ready check, play and
         # reveals so later completions can still join the match.
         return job.round.duel.state in ("generating", "ready", "playing", "reveal")
-    return not job.item.archived and job.item.revision == job.revision
+    return (
+        not job.item.archived
+        and job.item.revision == job.revision
+        and (job.target_id is None or not job.target.archived)
+    )
 
 
 def work_one():
     now = timezone.now()
     with transaction.atomic():
         job = (
-            Job.objects.select_related("round__duel", "item")
+            Job.objects.select_related("round__duel", "item", "target")
             .filter(state__in=["queued", "running"], available__lte=now)
             .order_by("available", "id")
             .first()
@@ -54,10 +58,15 @@ def work_one():
         job.attempts += 1
         job.state = "running"
         source = job.source or material(job.item)
+        target = (
+            None
+            if job.round_id
+            else (job.target or ensure_default_target(job.item))
+        )
         last = (
             None
             if job.round_id
-            else Card.objects.filter(item_id=job.item_id, active=True).first()
+            else Card.objects.filter(target=target, active=True).first()
         )
     try:
         content, meta = ai.generate_with_meta(
@@ -67,7 +76,7 @@ def work_one():
     except ai.ModelError as exc:
         content, meta, error = None, None, str(exc)
     with transaction.atomic():
-        job = Job.objects.select_related("round__duel").filter(
+        job = Job.objects.select_related("round__duel", "item", "target").filter(
             pk=job.pk, lease=token, state="running"
         ).first()
         if not job:
@@ -86,8 +95,11 @@ def work_one():
             if job.round_id:
                 Round.objects.filter(pk=job.round_id).update(content=content, meta=meta)
             else:
-                Card.objects.filter(item=job.item, active=True).update(active=False)
-                Card.objects.create(item=job.item, content=content, meta=meta)
+                card_target = job.target or ensure_default_target(job.item)
+                Card.objects.filter(target=card_target, active=True).update(
+                    active=False
+                )
+                Card.objects.create(target=card_target, content=content, meta=meta)
         job.save()
         if job.round_id:
             # Publish the question and the room transition in one transaction,

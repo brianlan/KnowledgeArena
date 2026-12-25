@@ -9,7 +9,7 @@ from django.db.models import Count, Q
 from django.views.decorators.csrf import csrf_exempt
 
 from .common import Problem, endpoint, integer, string
-from .models import Card, Collection, Item, Job
+from .models import Card, Collection, Item, Job, Target, ensure_default_target
 
 
 def collection_rows():
@@ -17,7 +17,13 @@ def collection_rows():
         Collection.objects.annotate(
             total=Count("items", distinct=True, filter=Q(items__archived=False)),
             ready=Count(
-                "items", filter=Q(items__archived=False, items__cards__active=True)
+                "items",
+                distinct=True,
+                filter=Q(
+                    items__archived=False,
+                    items__targets__archived=False,
+                    items__targets__cards__active=True,
+                ),
             ),
         )
         .values("id", "name", "tags", "total", "ready")
@@ -52,7 +58,13 @@ def library(request):
         if admin
         else {}
     )
-    cards = {c.item_id: c for c in Card.objects.filter(item__in=rows, active=True)}
+    cards = {}
+    for c in (
+        Card.objects.select_related("target")
+        .filter(target__item__in=rows, target__archived=False, active=True)
+        .order_by("target__order", "target_id", "id")
+    ):
+        cards.setdefault(c.target.item_id, c)
     items = []
     for row in rows:
         card = cards.get(row.id)
@@ -128,11 +140,24 @@ def import_rows(d, rows):
                 title = string(row.get("title", ""), "title", 240, False)
                 item, created = Item.objects.get_or_create(
                     collection_id=collection,
+                    kind=kind,
                     text=body,
-                    defaults={"kind": kind, "title": title},
+                    defaults={"title": title},
                 )
                 if created:
-                    Job.objects.create(item=item, revision=item.revision)
+                    target = Target.objects.create(
+                        item=item,
+                        key="legacy:default",
+                        dimension="recitation" if kind == "passage" else "core",
+                        question_format="cloze",
+                        revision=item.revision,
+                    )
+                    Job.objects.create(
+                        kind="card",
+                        item=item,
+                        target=target,
+                        revision=item.revision,
+                    )
                     added += 1
                 else:
                     skipped += 1
@@ -198,8 +223,16 @@ def update_item(request):
         item.save()
     except IntegrityError:
         raise Problem("This collection already contains that text.", 409)
+    if action in ("archive", "restore"):
+        item.targets.update(archived=(action == "archive"))
     if action != "archive":
-        Job.objects.create(item=item, revision=item.revision)
+        target = ensure_default_target(item)
+        target.archived = False
+        target.revision = item.revision
+        target.save(update_fields=["archived", "revision"])
+        Job.objects.create(
+            kind="card", item=item, target=target, revision=item.revision
+        )
     return {"id": item.id}
 
 

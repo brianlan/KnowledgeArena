@@ -12,7 +12,7 @@ from . import ai
 from .common import Problem, audio_file, endpoint, integer, nickname, scope
 from .feedback import GRADED_STATUSES, REASON_ORDER
 from .jobs import material
-from .models import Duel, Feedback, Item, Job, Round, Submission, Ticket
+from .models import Duel, Feedback, Job, Round, Submission, Target, Ticket
 
 LIVE = ("generating", "ready", "playing", "reveal")
 ROUND_SECONDS = 30
@@ -87,8 +87,11 @@ def involving(user):
 
 
 def pool(ids):
-    return Item.objects.filter(
-        collection_id__in=ids, archived=False, cards__active=True
+    return Target.objects.filter(
+        archived=False,
+        item__collection_id__in=ids,
+        item__archived=False,
+        cards__active=True,
     )
 
 
@@ -103,12 +106,18 @@ def prepare(duel):
     if len(ids) < duel.size:
         raise Problem("There are too few ready items in the selected collections.")
     selected = random.sample(ids, duel.size)
-    items = Item.objects.in_bulk(selected)
+    targets = Target.objects.select_related("item").in_bulk(selected)
     for i, pk in enumerate(selected, 1):
-        item = items[pk]
-        turn = Round.objects.create(duel=duel, number=i, item=item)
+        target = targets[pk]
+        item = target.item
+        turn = Round.objects.create(duel=duel, number=i, target=target)
         Job.objects.create(
-            item=item, round=turn, revision=item.revision, source=material(item)
+            kind="duel",
+            item=item,
+            target=target,
+            round=turn,
+            revision=item.revision,
+            source=material(item),
         )
     Ticket.objects.filter(user_id__in=[duel.a_id, duel.b_id]).delete()
     Duel.objects.filter(
@@ -543,7 +552,9 @@ def room_data(duel, user):
     if duel.state in ("finished", "cancelled"):
         data.update(_settlement_counts(duel))
     if duel.state in ("playing", "reveal", "finished"):
-        turn = duel.rounds.select_related("item__collection").get(number=duel.number)
+        turn = duel.rounds.select_related("target__item__collection").get(
+            number=duel.number
+        )
         data["deadline"] = (
             duel.clock + timedelta(seconds=ROUND_SECONDS)
             if duel.state == "playing"
@@ -551,7 +562,7 @@ def room_data(duel, user):
         )
         if duel.state != "playing" or now >= duel.clock:
             data["prompt"] = turn.content["prompt"]
-            data["collection"] = turn.item.collection.name
+            data["collection"] = turn.target.item.collection.name
             sub = turn.submissions.filter(user=user).first()
             data["submission"] = sub.status if sub else None
         if duel.state in ("reveal", "finished"):
@@ -731,7 +742,7 @@ def submit_audio(request, pk):
     with transaction.atomic():
         duel = own_room(request.user, pk)
         sub = (
-            Submission.objects.select_related("round__item")
+            Submission.objects.select_related("round__target__item")
             .filter(pk=sid, user=request.user, round__duel=duel)
             .first()
         )
@@ -747,15 +758,16 @@ def submit_audio(request, pk):
         sub.status, sub.expires = "grading", timezone.now() + timedelta(minutes=4)
         sub.save(update_fields=["status", "expires"])
     units, meta = [], {}
+    kind = sub.round.target.item.kind
     for attempt in range(2):
         try:
-            units, meta = ai.judge_with_meta(sub.round.item.kind, sub.round.content, audio)
+            units, meta = ai.judge_with_meta(kind, sub.round.content, audio)
             break
         except ai.ModelError:
             if attempt == 1:
                 break
     with transaction.atomic():
-        status = grade_submission(sub.round.item.kind, units)
+        status = grade_submission(kind, units)
         Submission.objects.filter(pk=sub.pk, status="grading").update(
             status=status, units=units, meta=meta
         )
