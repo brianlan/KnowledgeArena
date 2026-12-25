@@ -130,7 +130,7 @@ def library(request):
     target_jobs: dict[int, dict] = {}
     if admin and row_ids:
         for j in (
-            Job.objects.filter(item_id__in=row_ids, round=None)
+            Job.objects.filter(item_id__in=row_ids)
             .order_by("id")
             .values("item_id", "target_id", "kind", "state", "error", "revision")
         ):
@@ -652,7 +652,6 @@ def update_item(request):
             Job.objects.filter(
                 item=item,
                 kind="card",
-                round=None,
                 target_id__in=[t.pk for t in restore_targets],
                 state__in=["queued", "running"],
             ).values_list("target_id", "revision")
@@ -831,7 +830,6 @@ def update_target(request):
             item=target.item,
             target=target,
             kind="card",
-            round=None,
             revision=target.revision,
             state__in=["queued", "running"],
         ).exists()

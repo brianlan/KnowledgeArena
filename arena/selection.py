@@ -111,7 +111,6 @@ def preview_target_diff(
         Job.objects.filter(
             item=item,
             kind="card",
-            round=None,
             target__isnull=False,
             state__in=["queued", "running"],
         ).values_list("target_id", "revision")
@@ -182,7 +181,6 @@ def sync_targets(
             Job.objects.filter(
                 item=item,
                 kind="card",
-                round=None,
                 target__isnull=False,
                 state__in=["queued", "running"],
             ).values_list("target_id", "revision")

@@ -6,18 +6,10 @@ from django.utils import timezone
 
 from . import ai, content, selection
 from .common import Problem
-from .models import Card, Duel, Job, Round, ensure_default_target
-
-
-def material(item):
-    return {"type": item.kind, "title": item.title, "text": item.text}
+from .models import Card, Job, ensure_default_target
 
 
 def live(job):
-    if job.round_id:
-        # Pending questions stay live through the ready check, play and
-        # reveals so later completions can still join the match.
-        return job.round.duel.state in ("generating", "ready", "playing", "reveal")
     if job.item.archived:
         return False
     if job.kind == "decompose":
@@ -31,7 +23,7 @@ def work_one():
     now = timezone.now()
     with transaction.atomic():
         job = (
-            Job.objects.select_related("round__duel", "item", "target")
+            Job.objects.select_related("item", "target")
             .filter(state__in=["queued", "running"], available__lte=now)
             .order_by("available", "id")
             .first()
@@ -63,10 +55,9 @@ def work_one():
 
         job_kind = job.kind
         item = job.item
-        source = job.source or material(item)
         target = None
         previous = None
-        if not job.round_id and job_kind != "decompose":
+        if job_kind != "decompose":
             target = job.target or ensure_default_target(item)
             last = Card.objects.filter(target=target, active=True).first()
             previous = last.content["prompt"] if last else None
@@ -76,9 +67,7 @@ def work_one():
     meta = None
     error = ""
     try:
-        if job.round_id:
-            card_content, meta = ai.generate_with_meta(source, None, duel=True)
-        elif job_kind == "decompose":
+        if job_kind == "decompose":
             plan_result = content.plan_targets(item, llm=ai)
         else:
             card_content, meta = content.render_card(
@@ -89,7 +78,7 @@ def work_one():
 
     with transaction.atomic():
         job = (
-            Job.objects.select_related("round__duel", "item", "target")
+            Job.objects.select_related("item", "target")
             .filter(pk=job.pk, lease=token, state="running")
             .first()
         )
@@ -106,11 +95,7 @@ def work_one():
             job.available = now + timedelta(seconds=2**job.attempts)
         else:
             job.state, job.error = "done", ""
-            if job.round_id:
-                Round.objects.filter(pk=job.round_id).update(
-                    content=card_content, meta=meta
-                )
-            elif job.kind == "decompose":
+            if job.kind == "decompose":
                 selection.sync_targets(job.item, plan_result.targets)
             else:
                 card_target = job.target or ensure_default_target(job.item)
@@ -121,16 +106,4 @@ def work_one():
                     target=card_target, content=card_content, meta=meta or {}
                 )
         job.save()
-        if job.round_id:
-            # Publish the question and the room transition in one transaction,
-            # using the same transition logic as room requests and worker
-            # maintenance.
-            from . import duels
-
-            duel = Duel.objects.get(pk=job.round.duel_id)
-            duels.advance(
-                duel,
-                now,
-                published_round=job.round_id if job.state == "done" else None,
-            )
     return True

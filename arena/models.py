@@ -237,7 +237,6 @@ class Job(models.Model):
     kind = models.CharField(max_length=16, default="card")
     item = models.ForeignKey(Item, on_delete=models.CASCADE)
     target = models.ForeignKey(Target, null=True, on_delete=models.CASCADE)
-    round = models.OneToOneField(Round, null=True, on_delete=models.CASCADE)
     revision = models.PositiveIntegerField()
     state = models.CharField(max_length=12, default="queued", db_index=True)
     attempts = models.PositiveIntegerField(default=0)

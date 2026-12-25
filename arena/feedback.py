@@ -12,6 +12,7 @@ from django.http import FileResponse, JsonResponse, QueryDict
 from django.db.models import Q
 from django.utils import timezone
 
+from . import content
 from .common import Problem, audio_file, endpoint, integer, nickname
 from .models import Card, Duel, Feedback, Review, Round, Submission, Study
 
@@ -19,6 +20,8 @@ REASON_CATEGORY = {
     "trivial_point": "question",
     "too_many_blanks": "question",
     "blank_too_long": "question",
+    "unclear_question": "question",
+    "answer_too_long": "question",
     "correct_marked_wrong": "grading",
     "partial_should_be_correct": "grading",
 }
@@ -26,6 +29,8 @@ REASON_LABELS = {
     "trivial_point": "Key point not important",
     "too_many_blanks": "Too many blanks",
     "blank_too_long": "Blank is too long",
+    "unclear_question": "Question wording is unclear",
+    "answer_too_long": "Reference answer is too long to speak",
     "correct_marked_wrong": "Correct answer marked wrong",
     "partial_should_be_correct": "Partial answer should be correct",
 }
@@ -127,10 +132,20 @@ def _item_snapshot(item):
     }
 
 
+def _target_snapshot(target):
+    return {
+        "id": target.pk,
+        "key": target.key,
+        "dimension": target.dimension,
+        "question_format": target.question_format,
+    }
+
+
 def _study_snapshot(card, review):
     return {
         "scene": "study",
         "item": _item_snapshot(card.target.item),
+        "target": _target_snapshot(card.target),
         "card_id": card.pk,
         "content": card.content,
         "meta": card.meta,
@@ -154,6 +169,7 @@ def _duel_snapshot(duel, turn):
     return {
         "scene": "duel",
         "item": _item_snapshot(turn.target.item),
+        "target": _target_snapshot(turn.target),
         "duel_id": duel.pk,
         "round_id": turn.pk,
         "duel_state": duel.state,
@@ -215,6 +231,8 @@ def submit(request):
 
     if scene == "study":
         card, review = _study_target(request.user, d, has_grading)
+        card_content = card.content
+        target_obj = card.target
         if has_grading and (review is None or review.grade == "A"):
             raise Problem("Grading feedback needs a voice-graded review.", 409)
         digest = review.audio_digest if (review and has_grading) else ""
@@ -222,12 +240,23 @@ def submit(request):
         target = {"card": card}
     else:
         duel, turn = _duel_target(request.user, d)
+        card_content = turn.content
+        target_obj = turn.target
         sub = Submission.objects.filter(round=turn, user=request.user).first()
         if has_grading and (not sub or sub.status not in GRADED_STATUSES):
             raise Problem("Grading feedback needs your graded voice submission.", 409)
         digest = sub.digest if sub else ""
         snapshot = _duel_snapshot(duel, turn)
         target = {"round": turn}
+
+    card_format = (card_content or {}).get("format", "cloze")
+    policy = content.policy_for(target_obj.item.kind, card_format)
+    allowed_question = set(policy.feedback_question_reasons)
+    if any(
+        REASON_CATEGORY[r] == "question" and r not in allowed_question
+        for r in reasons
+    ):
+        raise Problem("Choose feedback reasons that match this question format.")
 
     if audio:
         if not digest:
