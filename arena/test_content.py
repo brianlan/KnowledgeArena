@@ -671,7 +671,7 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertTrue(plan.targets[0].card["prompt"].startswith("___，\n但悲不见九州同。"))
         attr_card = plan.targets[-1].card
         self.assertEqual(attr_card["answers"], ["宋", "陆游"])
-        self.assertEqual(attr_card["prompt"], "《示儿》的作者是___代的___。")
+        self.assertEqual(attr_card["prompt"], "《示儿》：朝代是___代，作者是___。")
 
         # Quoted sentences keep closing punctuation attached and produce 1 card per sentence.
         quoted = content.parse_item(
@@ -713,7 +713,7 @@ class ContentStrategyTests(SimpleTestCase):
             }
         )
         tang_attr = content.plan_targets(tang).targets[-1].card
-        self.assertEqual(tang_attr["prompt"], "《乞巧》的作者是___的___。")
+        self.assertEqual(tang_attr["prompt"], "《乞巧》：朝代是___，作者是___。")
         self.assertEqual(tang_attr["answers"], ["唐朝", "林杰"])
 
         # Source-only attribution -> 1 blank
@@ -1050,7 +1050,8 @@ class ContentStrategyTests(SimpleTestCase):
                 with self.assertRaises(ai.ModelError):
                     content.plan_targets(item, llm=ai)
 
-        # Packed list rejection also covers unrelated list strings like "商鞅、韩非子".
+        # Packed list rejection covers "商鞅、韩非子" and benchmark packed pairs ("葡萄牙和西班牙"),
+        # while preserving source-grounded fixed Chinese expressions ("意料之外，情理之中").
         legalism = content.parse_item(
             {"type": "knowledge", "title": "法家", "text": "战国法家代表人物包括商鞅、韩非子。"}
         )
@@ -1072,6 +1073,131 @@ class ContentStrategyTests(SimpleTestCase):
         ):
             with self.assertRaises(ai.ModelError):
                 content.plan_targets(legalism, llm=ai)
+
+        # Benchmark id=15: packed pair "葡萄牙和西班牙" in a single blank must be rejected.
+        age_of_discovery = content.parse_item(
+            {
+                "type": "knowledge",
+                "title": "大航海时代",
+                "text": "大航海时代又称“地理大发现时代”。葡萄牙和西班牙率先开辟新航路。",
+            }
+        )
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "targets": [
+                    {
+                        "key": "pioneers",
+                        "core_focus": "率先开辟新航路的两个国家",
+                        "source_quote": "葡萄牙和西班牙率先开辟新航路",
+                        "concept_type": "single",
+                        "prompt": "率先开辟新航路的两个国家是___。",
+                        "answers": ["葡萄牙和西班牙"],
+                        "explanation": "葡萄牙和西班牙率先开辟新航路。",
+                    }
+                ]
+            },
+        ):
+            with self.assertRaises(ai.ModelError):
+                content.plan_targets(age_of_discovery, llm=ai)
+
+        # Benchmark id=11: source-grounded fixed expression "意料之外，情理之中" is accepted.
+        ohenry = content.parse_item(
+            {
+                "type": "knowledge",
+                "title": "欧·亨利式结尾",
+                "text": "欧·亨利式结尾是意料之外，情理之中。情节在结尾突然反转，回看前文能找到相应的伏笔。",
+            }
+        )
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "targets": [
+                    {
+                        "key": "ending_effect",
+                        "core_focus": "欧·亨利式结尾的效果",
+                        "source_quote": "欧·亨利式结尾是意料之外，情理之中",
+                        "concept_type": "single",
+                        "prompt": "欧·亨利式结尾的效果是___。",
+                        "answers": ["意料之外，情理之中"],
+                        "explanation": "欧·亨利式结尾的特点是意料之外，情理之中。",
+                    }
+                ]
+            },
+        ):
+            ohenry_plan = content.plan_targets(ohenry, llm=ai)
+        self.assertEqual(ohenry_plan.targets[0].card["answers"], ["意料之外，情理之中"])
+
+        # Group decomposition: reject duplicate complementary pairs, missing visible members,
+        # and ungrounded members (e.g. 地动仪).
+        inventions_item = content.parse_item(
+            {
+                "type": "knowledge",
+                "title": "四大发明",
+                "text": "中国古代四大发明是造纸术、印刷术、火药和指南针。",
+            }
+        )
+        bad_group_plans = (
+            # Complementary blank pairs of the same 4-item group must not duplicate the group.
+            {
+                "targets": [
+                    {
+                        "key": "inv_a",
+                        "core_focus": "四大发明前两项",
+                        "source_quote": "中国古代四大发明是造纸术、印刷术、火药和指南针",
+                        "concept_type": "group",
+                        "group_items": ["造纸术", "印刷术", "火药", "指南针"],
+                        "prompt": "中国古代四大发明除火药和指南针外，还包括___和___。",
+                        "answers": ["造纸术", "印刷术"],
+                        "explanation": "解析。",
+                    },
+                    {
+                        "key": "inv_b",
+                        "core_focus": "四大发明后两项",
+                        "source_quote": "中国古代四大发明是造纸术、印刷术、火药和指南针",
+                        "concept_type": "group",
+                        "group_items": ["造纸术", "印刷术", "火药", "指南针"],
+                        "prompt": "中国古代四大发明除造纸术和印刷术外，还包括___和___。",
+                        "answers": ["火药", "指南针"],
+                        "explanation": "解析。",
+                    },
+                ]
+            },
+            # Missing visible unblanked members makes it ambiguous which pair is expected.
+            {
+                "targets": [
+                    {
+                        "key": "inv_missing_cue",
+                        "core_focus": "中国古代四大发明",
+                        "source_quote": "中国古代四大发明是造纸术、印刷术、火药和指南针",
+                        "concept_type": "group",
+                        "group_items": ["造纸术", "印刷术", "火药", "指南针"],
+                        "prompt": "中国古代四大发明包括___和___。",
+                        "answers": ["火药", "指南针"],
+                        "explanation": "解析。",
+                    }
+                ]
+            },
+            # Ungrounded member "地动仪" in group_items must be rejected at planning time.
+            {
+                "targets": [
+                    {
+                        "key": "inv_ungrounded",
+                        "core_focus": "中国古代四大发明",
+                        "source_quote": "中国古代四大发明是造纸术、印刷术、火药和指南针",
+                        "concept_type": "group",
+                        "group_items": ["造纸术", "印刷术", "火药", "指南针", "地动仪"],
+                        "prompt": "中国古代四大发明除造纸术、印刷术和地动仪外，还包括___和___。",
+                        "answers": ["火药", "指南针"],
+                        "explanation": "解析。",
+                    }
+                ]
+            },
+        )
+        for bad_gp in bad_group_plans:
+            with patch("arena.ai.request_json", return_value=bad_gp):
+                with self.assertRaises(ai.ModelError):
+                    content.plan_targets(inventions_item, llm=ai)
 
     def test_validate_card_content_invariants(self):
         # Valid cloze normalizes 4+ underscores to ___
@@ -1130,7 +1256,8 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertEqual(note_card["key_points"], ["判断句", "“也”表判断"])
         self.assertEqual(note_meta["dimension"], "note")
 
-        # Note prompt leaking note_type, short reference/checkpoint, or missing key_points raises ModelError.
+        # Note prompt leaking note_type, short reference/checkpoint, missing key_points,
+        # or grading a textual-basis checkpoint the prompt never asked for raises ModelError.
         for bad_note in (
             {
                 "prompt": "这是判断句，请指出它的句式。",
@@ -1143,6 +1270,12 @@ class ContentStrategyTests(SimpleTestCase):
                 "reference": "表判断",
                 "key_points": ["表判断"],
                 "explanation": "句尾“也”表判断。",
+            },
+            {
+                "prompt": "《古人谈读书（一）》中“是知也”运用了什么文言句式？",
+                "reference": "判断句，句尾“也”表判断。",
+                "key_points": ["判断句", "“也”表判断"],
+                "explanation": "用“也”表判断。",
             },
             {
                 "prompt": "《古人谈读书（一）》中“是知也”是什么句式？",
@@ -1159,6 +1292,56 @@ class ContentStrategyTests(SimpleTestCase):
             with patch("arena.ai.request_json", return_value=bad_note):
                 with self.assertRaises(ai.ModelError):
                     content.render_card(parsed, by_key["note:u1:0"], llm=ai)
+
+        # An answer appearing in the quoted original is still a leak if printed again outside it,
+        # while quoting the original without printing the answer separately succeeds.
+        loushiming = content.parse_item(
+            {
+                "type": "classical",
+                "source_id": "PROSE_LSM",
+                "genre": "文言文",
+                "title": "陋室铭",
+                "translation": {
+                    "units": [
+                        {
+                            "id": 1,
+                            "original": "何陋之有？",
+                            "notes": [
+                                {
+                                    "type": "宾语前置",
+                                    "explanation": "“何陋之有”即“有何陋”，宾语“何陋”前置。",
+                                }
+                            ],
+                        }
+                    ]
+                },
+                "comprehension": {},
+            }
+        )
+        lsm_note = content.plan_targets(loushiming).targets[0]
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "《陋室铭》“何陋之有？”的宾语是“何陋”。请指出宾语是哪两个字。",
+                "reference": "何陋",
+                "key_points": ["何陋"],
+                "explanation": "宾语为“何陋”。",
+            },
+        ):
+            with self.assertRaises(ai.ModelError):
+                content.render_card(loushiming, lsm_note, llm=ai)
+
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "《陋室铭》中“何陋之有？”运用了倒装句式，请指出句中前置的宾语是哪两个字？",
+                "reference": "何陋",
+                "key_points": ["何陋"],
+                "explanation": "“何陋之有”即“有何陋”，前置宾语是“何陋”。",
+            },
+        ):
+            lsm_card, _ = content.render_card(loushiming, lsm_note, llm=ai)
+        self.assertEqual(lsm_card["reference"], "何陋")
 
         # Successful classical misconception rendering passes full spec and validates output.
         llm_mis = {
@@ -1208,9 +1391,14 @@ class ContentStrategyTests(SimpleTestCase):
                 with self.assertRaises(ai.ModelError):
                     content.render_card(parsed, by_key["misconception:0"], llm=ai)
 
-        # Explicit rephrase of a gloss must keep its unit's original text & term;
-        # wrong-unit or unqualified context with the same answer must be rejected.
+        # Explicit rephrase of a gloss must retain its deterministic gloss stem bound to the blank;
+        # two-unit comparisons, wrong-unit-only, or unqualified prompts must be rejected.
         for bad_gloss_rephrase in (
+            {
+                "prompt": "“敏而好学，不耻下问。”和“敏以求之”中的“敏”含义不同。后一句的“敏”是指___。",
+                "answers": ["聪敏"],
+                "explanation": "two-unit swap",
+            },
             {
                 "prompt": "“敏以求之”中的“敏”是什么意思：___。",
                 "answers": ["聪敏"],
@@ -1231,8 +1419,9 @@ class ContentStrategyTests(SimpleTestCase):
                         llm=ai,
                     )
 
+        gloss_stem = by_key["gloss:u2:敏"].card["prompt"]
         rephrased_cloze = {
-            "prompt": "在《古人谈读书（一）》“敏而好学，不耻下问。”这句话中，“敏”的意思是___。",
+            "prompt": f"请结合语境作答：\n{gloss_stem}",
             "answers": ["聪敏"],
             "explanation": "short",
         }
@@ -1240,13 +1429,13 @@ class ContentStrategyTests(SimpleTestCase):
             card2, meta2 = content.render_card(
                 parsed,
                 by_key["gloss:u2:敏"],
-                previous=by_key["gloss:u2:敏"].card["prompt"],
+                previous=gloss_stem,
                 llm=ai,
             )
         mock_req.assert_called_once()
         self.assertEqual(card2["prompt"], rephrased_cloze["prompt"])
         self.assertEqual(card2["explanation"], by_key["gloss:u2:敏"].card["explanation"])
-        self.assertEqual(meta2["previous_prompt"], by_key["gloss:u2:敏"].card["prompt"])
+        self.assertEqual(meta2["previous_prompt"], gloss_stem)
 
         # Classical unit_translation rephrase keeps original unit, grading reference, and back context.
         poem_parsed = content.parse_item(POEM_FINAL_FIXTURE)
@@ -1285,82 +1474,111 @@ class ContentStrategyTests(SimpleTestCase):
         self.assertIn("南宋诗人陆游临终绝笔。", u1_rephrased["explanation"])
         self.assertIn("我本来就知道死后万事皆空……", u1_rephrased["explanation"])
 
-        # Targeted knowledge refresh stays on the assigned target (single & group rotation).
-        k_item = content.parse_item(
+        # Targeted knowledge refresh starting from plan_targets:
+        # cannot switch fact (even with same answer 李白) or drop sign ("-8" -> "8").
+        libai_item = content.parse_item(
             {
                 "type": "knowledge",
-                "title": "都江堰",
-                "text": "战国时期秦国蜀郡太守李冰主持修建了都江堰水利工程，使成都平原成为天府之国。",
+                "title": "李白诗作",
+                "text": "李白写了《静夜思》，也写了《望庐山瀑布》。",
             }
         )
-        chengdu_target = content.TargetSpec(
-            key="core:region",
-            dimension="core",
-            question_format="cloze",
-            spec={
-                "core_focus": "都江堰受益地区",
-                "concept_type": "single",
-                "answers": ["成都平原"],
-                "source_quote": "使成都平原成为天府之国",
-            },
-        )
-        # Wrong-target mock switching to 李冰 raises ModelError.
         with patch(
             "arena.ai.request_json",
             return_value={
-                "prompt": "主持修建都江堰水利工程的是___。",
-                "answers": ["李冰"],
-                "explanation": "李冰主持修建都江堰。",
+                "targets": [
+                    {
+                        "key": "jingye",
+                        "core_focus": "静夜思作者",
+                        "source_quote": "李白写了《静夜思》",
+                        "concept_type": "single",
+                        "prompt": "《静夜思》的作者是___。",
+                        "answers": ["李白"],
+                        "explanation": "李白写了《静夜思》。",
+                    }
+                ]
+            },
+        ):
+            libai_target = content.plan_targets(libai_item, llm=ai).targets[0]
+        # Switching to 《望庐山瀑布》 with same answer 李白 must be rejected.
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "《望庐山瀑布》的作者是___。",
+                "answers": ["李白"],
+                "explanation": "李白写了《望庐山瀑布》。",
             },
         ) as mock_k_bad:
             with self.assertRaises(ai.ModelError):
                 content.render_card(
-                    k_item,
-                    chengdu_target,
-                    previous="都江堰水利工程使___成为天府之国。",
+                    libai_item,
+                    libai_target,
+                    previous=libai_target.card["prompt"],
                     llm=ai,
                 )
         self.assertNotIn("single most valuable", mock_k_bad.call_args[0][1][0]["content"])
-        # Packed-list or visible-answer refresh also raises ModelError.
-        for bad_k_refresh in (
-            {
-                "prompt": "成都平原得益于都江堰，___被称为天府之国。",
-                "answers": ["成都平原"],
-                "explanation": "解析。",
-            },
-            {
-                "prompt": "都江堰修建者与地区是___。",
-                "answers": ["李冰、成都平原"],
-                "explanation": "解析。",
-            },
-        ):
-            with patch("arena.ai.request_json", return_value=bad_k_refresh):
-                with self.assertRaises(ai.ModelError):
-                    content.render_card(
-                        k_item,
-                        chengdu_target,
-                        previous="都江堰水利工程使___成为天府之国。",
-                        llm=ai,
-                    )
-        # Valid rephrase preserves 成都平原 and changes prompt wording.
+        # Valid anchored framing around the planned stem succeeds.
         with patch(
             "arena.ai.request_json",
             return_value={
-                "prompt": "得益于都江堰水利工程的灌溉，___赢得了“天府之国”的美誉。",
-                "answers": ["成都平原"],
-                "explanation": "都江堰灌溉了成都平原。",
+                "prompt": "请回忆唐代名诗：《静夜思》的作者是___。",
+                "answers": ["李白"],
+                "explanation": "李白写了《静夜思》。",
             },
         ):
-            k_rephrased, _ = content.render_card(
-                k_item,
-                chengdu_target,
-                previous="都江堰水利工程使___成为天府之国。",
+            libai_refreshed, _ = content.render_card(
+                libai_item,
+                libai_target,
+                previous=libai_target.card["prompt"],
                 llm=ai,
             )
-        self.assertEqual(k_rephrased["answers"], ["成都平原"])
-        self.assertIn("美誉", k_rephrased["prompt"])
+        self.assertEqual(libai_refreshed["answers"], ["李白"])
+        self.assertIn("《静夜思》的作者是___。", libai_refreshed["prompt"])
 
-        # Group target refresh allows rotation inside group_items and rejects outside answers.
+        # Signed numeric answer ("-8") must never silently become "8" on refresh.
+        temp_item = content.parse_item(
+            {
+                "type": "knowledge",
+                "title": "负数表示",
+                "text": "零下八摄氏度记作-8℃。",
+            }
+        )
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "targets": [
+                    {
+                        "key": "neg_temp",
+                        "core_focus": "零下八摄氏度的记法",
+                        "source_quote": "零下八摄氏度记作-8℃",
+                        "concept_type": "single",
+                        "prompt": "零下八摄氏度记作___℃。",
+                        "answers": ["-8"],
+                        "explanation": "零下温度用负号表示，记作-8℃。",
+                    }
+                ]
+            },
+        ):
+            temp_target = content.plan_targets(temp_item, llm=ai).targets[0]
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "prompt": "请填写数字：零下八摄氏度记作___℃。",
+                "answers": ["8"],
+                "explanation": "错误去掉了负号。",
+            },
+        ):
+            with self.assertRaises(ai.ModelError):
+                content.render_card(
+                    temp_item,
+                    temp_target,
+                    previous=temp_target.card["prompt"],
+                    llm=ai,
+                )
+
+        # Group target rotation starting from plan_targets:
+        # allows rotating blanks inside group_items when unblanked members stay visible,
+        # and rejects missing visible members or outside answers.
         group_item = content.parse_item(
             {
                 "type": "knowledge",
@@ -1368,17 +1586,25 @@ class ContentStrategyTests(SimpleTestCase):
                 "text": "中国古代四大发明是造纸术、印刷术、火药和指南针。",
             }
         )
-        group_target = content.TargetSpec(
-            key="core:four_inventions",
-            dimension="core",
-            question_format="cloze",
-            spec={
-                "core_focus": "中国古代四大发明",
-                "concept_type": "group",
-                "answers": ["造纸术", "印刷术"],
-                "group_items": ["造纸术", "印刷术", "火药", "指南针"],
+        with patch(
+            "arena.ai.request_json",
+            return_value={
+                "targets": [
+                    {
+                        "key": "four_inventions",
+                        "core_focus": "中国古代四大发明",
+                        "source_quote": "中国古代四大发明是造纸术、印刷术、火药和指南针",
+                        "concept_type": "group",
+                        "group_items": ["造纸术", "印刷术", "火药", "指南针"],
+                        "prompt": "中国古代四大发明除火药和指南针外，还包括___和___。",
+                        "answers": ["造纸术", "印刷术"],
+                        "explanation": "四大发明包括造纸术、印刷术、火药和指南针。",
+                    }
+                ]
             },
-        )
+        ):
+            group_target = content.plan_targets(group_item, llm=ai).targets[0]
+
         with patch(
             "arena.ai.request_json",
             return_value={
@@ -1390,26 +1616,31 @@ class ContentStrategyTests(SimpleTestCase):
             g_rot, _ = content.render_card(
                 group_item,
                 group_target,
-                previous="中国古代四大发明除火药和指南针外，还包括___和___。",
+                previous=group_target.card["prompt"],
                 llm=ai,
             )
         self.assertEqual(g_rot["answers"], ["火药", "指南针"])
 
-        with patch(
-            "arena.ai.request_json",
-            return_value={
-                "prompt": "古代科技成就有___和___。",
+        for bad_group_rot in (
+            {
+                "prompt": "中国古代四大发明包括___和___。",
+                "answers": ["火药", "指南针"],
+                "explanation": "缺少可见成员提示。",
+            },
+            {
+                "prompt": "古代科技成就有造纸术、印刷术、___和___。",
                 "answers": ["地动仪", "火药"],
-                "explanation": "越界。",
+                "explanation": "越界成员。",
             },
         ):
-            with self.assertRaises(ai.ModelError):
-                content.render_card(
-                    group_item,
-                    group_target,
-                    previous="中国古代四大发明除火药和指南针外，还包括___和___。",
-                    llm=ai,
-                )
+            with patch("arena.ai.request_json", return_value=bad_group_rot):
+                with self.assertRaises(ai.ModelError):
+                    content.render_card(
+                        group_item,
+                        group_target,
+                        previous=group_target.card["prompt"],
+                        llm=ai,
+                    )
 
         # Passage recitation refresh preserves anchored offsets, rejects moved blanks & unchanged prompt.
         poem = content.parse_item(
@@ -1531,7 +1762,7 @@ class ContentStrategyTests(SimpleTestCase):
         with patch(
             "arena.ai.request_json",
             return_value={
-                "prompt": "请说出《静夜思》的作者信息：朝代是___，作者是___。",
+                "prompt": "请说出《静夜思》的作者信息：朝代是___代，作者是___。",
                 "answers": ["唐", "李白"],
                 "explanation": "唐代李白。",
             },
@@ -1541,9 +1772,9 @@ class ContentStrategyTests(SimpleTestCase):
             )
         sent_jy = json.loads(mock_jy.call_args[0][1][1]["content"])
         self.assertEqual(sent_jy["anchored_cue"], "《静夜思》")
-        self.assertEqual(sent_jy["anchored_slots"], "朝代是___，作者是___")
+        self.assertEqual(sent_jy["anchored_slots"], "朝代是___代，作者是___")
         self.assertEqual(
-            jy_rephrased["prompt"], "请说出《静夜思》的作者信息：朝代是___，作者是___。"
+            jy_rephrased["prompt"], "请说出《静夜思》的作者信息：朝代是___代，作者是___。"
         )
         self.assertEqual(jy_rephrased["answers"], ["唐", "李白"])
 

@@ -14,6 +14,7 @@ from django.conf import settings
 
 from .ai import (
     ModelError,
+    _attribution_anchored_slots,
     _check_open_qa_leaks,
     _non_leaking_passage_cue,
     _norm_compare,
@@ -21,6 +22,7 @@ from .ai import (
     _validate_attribution_rephrase,
     _validate_decomposed_targets,
     _validate_knowledge_target_refresh,
+    _validate_note_prompt_rubric_alignment,
     _validate_recitation_card,
 )
 from .common import Problem
@@ -251,6 +253,10 @@ def _render_via_llm(
         _check_open_qa_leaks(
             dimension, spec, card["prompt"], card["reference"], card["key_points"]
         )
+        if dimension == "note":
+            _validate_note_prompt_rubric_alignment(
+                card["prompt"], spec, card["key_points"]
+            )
     return card, meta
 
 
@@ -368,6 +374,8 @@ class _KnowledgeAdapter:
                 "concept_type": entry["concept_type"],
                 "answers": list(card["answers"]),
             }
+            if entry["concept_type"] == "single":
+                spec["stem"] = card["prompt"]
             if entry.get("source_quote"):
                 spec["source_quote"] = entry["source_quote"]
             if entry.get("group_items"):
@@ -392,11 +400,14 @@ class _KnowledgeAdapter:
         return PlanResult(targets=specs, async_plan=False, meta=meta or {})
 
     def render(self, item, target, *, previous=None, llm=None) -> tuple[dict, dict]:
+        _, _, text, _, _ = _item_fields(item)
         _, _, _, spec = _target_fields(target)
         card, meta = _render_via_llm(
             item, target, previous=previous, llm=llm, max_blanks=3
         )
-        _validate_knowledge_target_refresh(spec, card, previous=previous)
+        _validate_knowledge_target_refresh(
+            spec, card, previous=previous, source_text=text
+        )
         return card, meta
 
 
@@ -519,27 +530,28 @@ def _render_passage_attribution(title: str, text: str, attr: dict) -> dict:
     period = (attr.get("period") or "").strip()
     source = (attr.get("source") or "").strip()
     period_suffix = "" if period.endswith(("代", "朝")) else "代"
+    slots = _attribution_anchored_slots(tested_fields, period)
 
     if tested_fields == ["period", "author"]:
-        prompt = f"{cue}的作者是___{period_suffix}的___。"
+        prompt = f"{cue}：{slots}。"
         explanation = f"{cue}的作者是{period}{period_suffix}的{author}"
         if source:
             explanation += f"（出自{source}）"
         explanation += "。"
     elif tested_fields == ["author"]:
-        prompt = f"{cue}的作者是___。"
+        prompt = f"{cue}的{slots}。"
         explanation = f"{cue}的作者是{author}"
         if source:
             explanation += f"（出自{source}）"
         explanation += "。"
     elif tested_fields == ["source"]:
-        prompt = f"{cue}出自___。"
+        prompt = f"{cue}{slots}。"
         explanation = f"{cue}出自{source}"
         if period:
             explanation += f"（{period}{period_suffix}）"
         explanation += "。"
     else:
-        prompt = f"{cue}创作于___{period_suffix}。"
+        prompt = f"{cue}{slots}。"
         explanation = f"{cue}创作于{period}{period_suffix}。"
 
     return validate_card_content(
@@ -1393,9 +1405,18 @@ class _ClassicalAdapter:
             return template_card, {"generator": "template", "dimension": dimension}
 
         requires_points = dimension in ("note", "misconception")
+        llm_target = target
+        if dimension == "gloss" and template_card is not None:
+            key, dim, q_fmt, raw_spec = _target_fields(target)
+            llm_target = {
+                "key": key,
+                "dimension": dim,
+                "question_format": q_fmt,
+                "spec": {**raw_spec, "anchored_stem": template_card["prompt"]},
+            }
         card, meta = _render_via_llm(
             item,
-            target,
+            llm_target,
             previous=previous,
             llm=llm,
             max_blanks=1 if dimension == "gloss" else 3,
@@ -1416,22 +1437,18 @@ def _anchor_classical_rephrase(
     prompt = card["prompt"]
     norm_prompt = _norm_compare(prompt)
     if dimension == "gloss":
-        orig = spec["original"].strip()
-        term = spec["term"].strip()
-        if _norm_compare(orig) not in norm_prompt:
+        anchored_stem = template_card["prompt"]
+        if anchored_stem not in prompt:
             raise ModelError(
-                "The refreshed gloss prompt did not keep the assigned unit's original text."
+                "The refreshed gloss prompt did not keep the deterministic gloss stem bound to the blank."
             )
-        if term not in prompt:
-            raise ModelError("The refreshed gloss prompt dropped the tested term.")
+        prefix, suffix = prompt.split(anchored_stem, 1)
+        if "___" in prefix or "___" in suffix:
+            raise ModelError("The refreshed gloss prompt added an extra blank.")
         if card["answers"] != template_card["answers"]:
             raise ModelError("The refreshed gloss card changed the target meaning.")
-        if spec.get("context_quote") and spec["context_quote"] not in prompt:
-            raise ModelError("The refreshed gloss prompt dropped the locating quote.")
-        if spec.get("position") and spec["position"] not in prompt:
-            raise ModelError("The refreshed gloss prompt dropped the occurrence cue.")
         expected_norm = _norm_compare(template_card["answers"][0])
-        if len(expected_norm) >= 2 and expected_norm in norm_prompt:
+        if len(expected_norm) >= 2 and expected_norm in _norm_compare(prefix + " " + suffix):
             raise ModelError("The refreshed gloss prompt revealed the answer.")
         return {
             **template_card,
