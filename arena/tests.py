@@ -6621,7 +6621,7 @@ class ClassicalCoverageEndToEndTests(TestCase):
             },
         }
 
-    @override_settings(OPEN_QA_QUICK_SECONDS=15)
+    @override_settings(QUICK_SECONDS=10, OPEN_QA_QUICK_SECONDS=15)
     def test_full_classical_lifecycle_yaml_worker_study_upsert_and_multi_duel_coverage(self):
         # 1. Import poem via YAML API and prose via import_classical CLI.
         token = "e2e-import-secret"
@@ -6767,7 +6767,7 @@ class ClassicalCoverageEndToEndTests(TestCase):
                     400,
                 )
                 graded_roles.add("gloss")
-            elif fmt == "open_qa" and dim == "unit_translation" and "unit_trans" not in graded_roles:
+            elif fmt == "open_qa" and dim in ("unit_translation", "theme") and dim not in graded_roles:
                 with patch(
                     "arena.ai.judge_audio",
                     return_value=judge_ok(["complete"], kind="classical", mode="open_qa"),
@@ -6783,40 +6783,24 @@ class ClassicalCoverageEndToEndTests(TestCase):
                         },
                     ).json()
                 self.assertEqual((acted["format"], acted["back"]["grade"]), ("open_qa", "E"))
-                graded_roles.add("unit_trans")
-            elif fmt == "open_qa" and dim == "theme" and "theme" not in graded_roles:
-                with patch(
-                    "arena.ai.judge_audio",
-                    return_value=judge_ok(["complete"], kind="classical", mode="open_qa"),
-                ):
-                    acted = self.ca.post(
-                        "/api/study/act",
-                        {
-                            "id": snap["id"],
-                            "position": snap["position"],
-                            "action": "speak",
-                            "elapsed": 12000,
-                            "audio": wav_file(),
-                        },
-                    ).json()
-                self.assertEqual((acted["format"], acted["back"]["grade"]), ("open_qa", "E"))
-                self.assertEqual(
-                    post(
-                        self.ca,
-                        "feedback",
-                        {"scene": "study", "card_id": cid, "reasons": ["unclear_question"]},
-                    ).status_code,
-                    200,
-                )
-                self.assertEqual(
-                    post(
-                        self.ca,
-                        "feedback",
-                        {"scene": "study", "card_id": cid, "reasons": ["too_many_blanks"]},
-                    ).status_code,
-                    400,
-                )
-                graded_roles.add("theme")
+                if dim == "theme":
+                    self.assertEqual(
+                        post(
+                            self.ca,
+                            "feedback",
+                            {"scene": "study", "card_id": cid, "reasons": ["unclear_question"]},
+                        ).status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        post(
+                            self.ca,
+                            "feedback",
+                            {"scene": "study", "card_id": cid, "reasons": ["too_many_blanks"]},
+                        ).status_code,
+                        400,
+                    )
+                graded_roles.add(dim)
             else:
                 acted = post(
                     self.ca,
@@ -6834,7 +6818,7 @@ class ClassicalCoverageEndToEndTests(TestCase):
 
         self.assertEqual(seen_study_targets, all_poem_target_ids)
         self.assertEqual(seen_study_formats, {"cloze", "open_qa"})
-        self.assertEqual(graded_roles, {"gloss", "unit_trans", "theme", "forgot"})
+        self.assertEqual(graded_roles, {"gloss", "unit_translation", "theme", "forgot"})
 
         t_gloss1 = Target.objects.get(item=poem, key="gloss:u1:孤舟")
         t_unit1 = Target.objects.get(item=poem, key="unit_trans:u1")
