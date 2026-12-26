@@ -6411,90 +6411,6 @@ class TargetStudyDuelFeedbackTests(TestCase):
         can = self.ca.get(f"/api/arena/{legacy_cancelled.pk}").json()
         self.assertEqual((can["state"], can["message"]), ("cancelled", "Legacy cancelled."))
 
-    def test_passage_attribution_and_recitation_use_exact_term_and_verbatim_modes(self):
-        p_col = Collection.objects.create(name="PassageModes")
-        p_item = Item.objects.create(
-            collection=p_col,
-            kind="passage",
-            title="静夜思",
-            text="床前明月光，\n疑是地上霜。",
-            payload={"attribution": {"author": "李白", "period": "唐"}},
-        )
-        plan = content.plan_targets(p_item)
-        selection.sync_targets(p_item, plan.targets)
-        t_rec = (
-            Target.objects.filter(item=p_item, dimension="recitation")
-            .order_by("order")
-            .first()
-        )
-        t_attr = (
-            Target.objects.filter(item=p_item, dimension="attribution")
-            .order_by("order")
-            .first()
-        )
-        self.assertIsNotNone(t_rec)
-        self.assertIsNotNone(t_attr)
-        c_rec = Card.objects.get(target=t_rec, active=True)
-        c_attr = Card.objects.get(target=t_attr, active=True)
-
-        digest = hashlib.sha256(wav_file().read()).hexdigest()
-        for target, card, expected_mode in (
-            (t_attr, c_attr, "exact_term"),
-            (t_rec, c_rec, "verbatim"),
-        ):
-            mock_units = ["partial"] * len(card.content["answers"])
-            Study.objects.filter(user=self.a).delete()
-            study_row = Study.objects.create(user=self.a, cards=[card.pk])
-            with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
-                "arena.ai.request_json", return_value={"units": mock_units}
-            ):
-                resp = self.ca.post(
-                    "/api/study/act",
-                    {
-                        "id": study_row.pk,
-                        "position": 0,
-                        "action": "speak",
-                        "elapsed": 3000,
-                        "audio": wav_file(),
-                    },
-                )
-            self.assertEqual(resp.status_code, 200)
-            review = Review.objects.filter(user=self.a, card=card).order_by("-id").first()
-            self.assertEqual(review.meta["judge_mode"], expected_mode)
-            self.assertEqual(review.grade, "C")
-
-            duel = Duel.objects.create(
-                a=self.a,
-                b=self.b,
-                scope=[p_col.pk],
-                size=1,
-                mode="invite",
-                state="playing",
-                ready_a=True,
-                ready_b=True,
-                clock=timezone.now() - timedelta(seconds=1),
-            )
-            Round.objects.create(
-                duel=duel, number=1, target=target, card=card, content=card.content
-            )
-            sub_id = post(
-                self.ca,
-                f"arena/{duel.pk}/act",
-                {"number": 1, "action": "stop", "digest": digest},
-            ).json()["submission"]
-            with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
-                "arena.ai.request_json", return_value={"units": mock_units}
-            ):
-                audio_resp = self.ca.post(
-                    f"/api/arena/{duel.pk}/audio",
-                    {"submission": sub_id, "audio": wav_file()},
-                )
-            self.assertEqual(audio_resp.status_code, 200)
-            sub = Submission.objects.get(pk=sub_id)
-            self.assertEqual(sub.meta["judge_mode"], expected_mode)
-            self.assertEqual(sub.status, "incorrect")
-            Duel.objects.filter(pk=duel.pk).update(state="finished")
-
     def test_legacy_ready_room_skips_blank_first_round_and_cancels_when_empty(self):
         now = timezone.now()
         duel = Duel.objects.create(
@@ -6562,3 +6478,642 @@ class TargetStudyDuelFeedbackTests(TestCase):
             empty_duel.message,
             "Question generation failed. Start a new match to try again.",
         )
+
+
+class ClassicalCoverageEndToEndTests(TestCase):
+    """End-to-end verification of classical YAML lifecycle, coverage duels, and passage attribution."""
+
+    def setUp(self):
+        self.a, self.b = [
+            User.objects.create_user(n, first_name=n) for n in ("Alice", "Bea")
+        ]
+        self.ca, self.cb = Client(), Client()
+        self.ca.force_login(self.a)
+        self.cb.force_login(self.b)
+        self.col = Collection.objects.create(name="ClassicalE2E")
+
+    def _poem_doc(self, *, gloss_meaning="孤单的小船", extra_detail=False):
+        details = [
+            {
+                "focus": "首句是如何营造江上氛围的？",
+                "insight": "通过明月、孤舟、清风描绘出清幽孤寂的江夜画面。",
+                "evidence_quote": "江月照孤舟，风清夜色幽。",
+                "evidence_unit_ids": [1],
+            }
+        ]
+        if extra_detail:
+            details.append(
+                {
+                    "focus": "末句的“灯火”在情感表达上有什么作用？",
+                    "insight": "以静夜孤灯反衬旅人离乡千里后的孤寂与愁思。",
+                    "evidence_quote": "乡心千里远，灯火伴人愁。",
+                    "evidence_unit_ids": [2],
+                }
+            )
+        return {
+            "schema_version": 1,
+            "type": "classical",
+            "source_id": "e2e_poem_night",
+            "category": "古诗词",
+            "title": "夜泊江畔",
+            "attribution": {"author": "周行", "period": "唐"},
+            "translation": {
+                "units": [
+                    {
+                        "id": 1,
+                        "original": "江月照孤舟，风清夜色幽。",
+                        "translation": "江上的明月照着孤单的小船，清风吹拂，夜色清幽。",
+                        "glosses": [{"term": "孤舟", "meaning": gloss_meaning}],
+                        "notes": [
+                            {"type": "写法", "explanation": "以明月衬托孤寂的江上夜景。"}
+                        ],
+                    },
+                    {
+                        "id": 2,
+                        "original": "乡心千里远，灯火伴人愁。",
+                        "translation": "思乡之情伸向千里之外，唯有灯火陪伴发愁的旅人。",
+                        "glosses": [{"term": "乡心", "meaning": "思乡之情"}],
+                    },
+                ]
+            },
+            "comprehension": {
+                "structure": [{"part": "全诗", "summary": "写景抒情。"}],
+                "takeaways": ["体会古诗借景抒情的方法。"],
+                "key_details": details,
+                "theme": {
+                    "core_message": "抒发旅人江夜独行的孤寂与思乡之情。",
+                    "background": "作者夜泊江边时作。",
+                    "evidence_unit_ids": [2],
+                },
+                "characters": [
+                    {
+                        "name": "旅人",
+                        "traits": ["思乡", "孤寂"],
+                        "analysis": "远离故乡，夜不能寐。",
+                        "evidence_unit_ids": [2],
+                    }
+                ],
+                "misconceptions": [
+                    {
+                        "myth": "全诗纯粹是在赞美热闹繁华的江边夜景。",
+                        "correction": "诗歌以清幽静谧的夜景衬托思乡与孤寂之情。",
+                        "evidence_unit_ids": [1, 2],
+                    }
+                ],
+            },
+        }
+
+    def _prose_doc(self):
+        return {
+            "schema_version": 1,
+            "type": "classical",
+            "source_id": "e2e_prose_stream",
+            "category": "文言文",
+            "title": "闻泉记",
+            "translation": {
+                "units": [
+                    {
+                        "id": 1,
+                        "original": "童子观之，复取之，曰：“泉清甚。”",
+                        "translation": "少年观察它，又舀起它，说：“泉水非常清澈。”",
+                        "glosses": [
+                            {
+                                "term": "之",
+                                "occurrence": 1,
+                                "meaning": "代词，指泉水",
+                                "pinyin": "zhī",
+                                "note": "作“观”的宾语",
+                            },
+                            {
+                                "term": "之",
+                                "occurrence": 2,
+                                "meaning": "代词，指清泉",
+                                "pinyin": "zhī",
+                                "note": "作“取”的宾语",
+                            },
+                        ],
+                    },
+                    {
+                        "id": 2,
+                        "original": "友闻之而笑，乃共饮。",
+                        "translation": "朋友听说了这件事就笑了，于是一起饮用泉水。",
+                        "glosses": [
+                            {
+                                "term": "之",
+                                "meaning": "代词，指童子赞美泉水的话",
+                            }
+                        ],
+                    },
+                ]
+            },
+            "comprehension": {
+                "structure": [{"part": "全文", "summary": "记童子与友观泉。"}],
+                "takeaways": ["理解多义虚词“之”的指代。"],
+                "key_details": [
+                    {
+                        "focus": "朋友听闻童子的话后有什么反应？",
+                        "insight": "朋友会心而笑并一同饮泉，说明同样喜爱清泉。",
+                        "evidence_quote": "友闻之而笑，乃共饮。",
+                        "evidence_unit_ids": [2],
+                    }
+                ],
+                "theme": {"core_message": "表现少年与朋友亲近自然的乐趣。"},
+            },
+        }
+
+    @override_settings(QUICK_SECONDS=10, OPEN_QA_QUICK_SECONDS=15)
+    def test_full_classical_lifecycle_yaml_worker_study_upsert_and_multi_duel_coverage(self):
+        # 1. Import poem via YAML API and prose via import_classical CLI.
+        token = "e2e-import-secret"
+        with patch.dict(os.environ, {"ARENA_IMPORT_TOKEN": token}):
+            api_resp = Client().post(
+                "/api/v1/items/import",
+                data=yaml.safe_dump(
+                    {"collection": self.col.pk, "items": [self._poem_doc()]},
+                    allow_unicode=True,
+                ).encode("utf-8"),
+                content_type="application/yaml",
+                HTTP_AUTHORIZATION=f"Bearer {token}",
+            )
+        self.assertEqual(api_resp.status_code, 200, api_resp.content)
+        self.assertEqual(api_resp.json()["added"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prose_path = Path(tmp) / "prose.yaml"
+            prose_path.write_text(
+                yaml.safe_dump(self._prose_doc(), allow_unicode=True),
+                encoding="utf-8",
+            )
+            call_command(
+                "import_classical",
+                str(prose_path),
+                "--collection",
+                self.col.name,
+                stdout=io.StringIO(),
+            )
+
+        poem = Item.objects.get(collection=self.col, source_id="e2e_poem_night")
+        prose = Item.objects.get(collection=self.col, source_id="e2e_prose_stream")
+        # structure and takeaways are intentionally excluded as standalone targets in v1.
+        for it in (poem, prose):
+            keys = list(it.targets.values_list("key", flat=True))
+            self.assertFalse(any("structure" in k or "takeaways" in k for k in keys))
+        self.assertEqual(poem.targets.count(), 9)
+        self.assertEqual(prose.targets.count(), 7)
+        # Prose has zero pending LLM jobs; poem queues note + misconception.
+        self.assertFalse(Job.objects.filter(item=prose).exists())
+        self.assertEqual(Job.objects.filter(item=poem, kind="card", state="queued").count(), 2)
+        self.assertEqual(
+            Card.objects.filter(target__item=poem, active=True).count(), 7
+        )
+        self.assertEqual(
+            Card.objects.filter(target__item=prose, active=True).count(), 7
+        )
+
+        # Publish poem's LLM-rendered note & misconception targets via worker.
+        def fake_render(kind, ctx, target_dict, previous=None):
+            dim = target_dict["dimension"]
+            if dim == "note":
+                return (
+                    {
+                        "format": "open_qa",
+                        "prompt": "《夜泊江畔》中“江月照孤舟，风清夜色幽。”运用了怎样的表达方式？请结合诗句说明作用。",
+                        "reference": "以明月衬托孤寂的江上夜景。",
+                        "key_points": ["衬托", "孤寂"],
+                        "explanation": "以明月衬托孤寂的江上夜景。",
+                    },
+                    {"card_model": "mock-card"},
+                )
+            return (
+                {
+                    "format": "open_qa",
+                    "prompt": "针对《夜泊江畔》，有人认为“全诗纯粹是在赞美热闹繁华的江边夜景。”这种说法对吗？请结合全诗说明理由。",
+                    "reference": "诗歌以清幽静谧的夜景衬托思乡与孤寂之情。",
+                    "key_points": ["思乡", "孤寂"],
+                    "explanation": "诗歌以清幽静谧的夜景衬托思乡与孤寂之情。",
+                },
+                {"card_model": "mock-card"},
+            )
+
+        with patch("arena.ai.render_target_card", side_effect=fake_render):
+            self.assertTrue(jobs.work_one())
+            self.assertTrue(jobs.work_one())
+        self.assertEqual(
+            list(Job.objects.filter(state="queued").values("state", "error")), []
+        )
+        self.assertEqual(
+            Card.objects.filter(target__item=poem, active=True).count(), 9
+        )
+
+        # 2. Walk the entire API-created single-text study session (cloze + open_qa + feedback).
+        snap = post(
+            self.ca,
+            "study/start",
+            {"collections": [self.col.pk], "items": [poem.pk], "count": 20},
+        ).json()
+        self.assertEqual(snap["total"], 9)
+        all_poem_target_ids = set(poem.targets.values_list("id", flat=True))
+        seen_study_targets: set[int] = set()
+        seen_study_formats: set[str] = set()
+        graded_roles: set[str] = set()
+        while not snap.get("done"):
+            self.assertEqual(snap["title"], "夜泊江畔")
+            tid = snap["target_id"]
+            cid = snap["card_id"]
+            fmt = snap["format"]
+            dim = snap["dimension"]
+            seen_study_targets.add(tid)
+            seen_study_formats.add(fmt)
+
+            if fmt == "cloze" and "gloss" not in graded_roles:
+                with patch(
+                    "arena.ai.judge_audio",
+                    return_value=judge_ok(["complete"], kind="classical", mode="semantic_cloze"),
+                ):
+                    acted = self.ca.post(
+                        "/api/study/act",
+                        {
+                            "id": snap["id"],
+                            "position": snap["position"],
+                            "action": "speak",
+                            "elapsed": 5000,
+                            "audio": wav_file(),
+                        },
+                    ).json()
+                self.assertEqual((acted["format"], acted["back"]["grade"]), ("cloze", "E"))
+                self.assertEqual(
+                    post(
+                        self.ca,
+                        "feedback",
+                        {"scene": "study", "card_id": cid, "reasons": ["too_many_blanks"]},
+                    ).status_code,
+                    200,
+                )
+                # Repeating an already-reported reason on the same card returns 409.
+                self.assertEqual(
+                    post(
+                        self.ca,
+                        "feedback",
+                        {"scene": "study", "card_id": cid, "reasons": ["too_many_blanks"]},
+                    ).status_code,
+                    409,
+                )
+                self.assertEqual(
+                    post(
+                        self.ca,
+                        "feedback",
+                        {"scene": "study", "card_id": cid, "reasons": ["unclear_question"]},
+                    ).status_code,
+                    400,
+                )
+                graded_roles.add("gloss")
+            elif fmt == "open_qa" and dim in ("unit_translation", "theme") and dim not in graded_roles:
+                with patch(
+                    "arena.ai.judge_audio",
+                    return_value=judge_ok(["complete"], kind="classical", mode="open_qa"),
+                ):
+                    acted = self.ca.post(
+                        "/api/study/act",
+                        {
+                            "id": snap["id"],
+                            "position": snap["position"],
+                            "action": "speak",
+                            "elapsed": 12000,
+                            "audio": wav_file(),
+                        },
+                    ).json()
+                self.assertEqual((acted["format"], acted["back"]["grade"]), ("open_qa", "E"))
+                if dim == "theme":
+                    self.assertEqual(
+                        post(
+                            self.ca,
+                            "feedback",
+                            {"scene": "study", "card_id": cid, "reasons": ["unclear_question"]},
+                        ).status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        post(
+                            self.ca,
+                            "feedback",
+                            {"scene": "study", "card_id": cid, "reasons": ["too_many_blanks"]},
+                        ).status_code,
+                        400,
+                    )
+                graded_roles.add(dim)
+            else:
+                acted = post(
+                    self.ca,
+                    "study/act",
+                    {"id": snap["id"], "position": snap["position"], "action": "forgot"},
+                ).json()
+                self.assertEqual(acted["back"]["grade"], "A")
+                graded_roles.add("forgot")
+
+            snap = post(
+                self.ca,
+                "study/act",
+                {"id": snap["id"], "position": snap["position"], "action": "next"},
+            ).json()
+
+        self.assertEqual(seen_study_targets, all_poem_target_ids)
+        self.assertEqual(seen_study_formats, {"cloze", "open_qa"})
+        self.assertEqual(graded_roles, {"gloss", "unit_translation", "theme", "forgot"})
+
+        t_gloss1 = Target.objects.get(item=poem, key="gloss:u1:孤舟")
+        t_unit1 = Target.objects.get(item=poem, key="unit_trans:u1")
+        t_theme = Target.objects.get(item=poem, key="theme")
+        c_theme_before = Card.objects.get(target=t_theme, active=True).pk
+
+        # Snapshot all 9 Progress rows before re-import.
+        progress_before = {
+            p.target_id: (p.pk, p.due, p.memory)
+            for p in Progress.objects.filter(user=self.a, target__item=poem)
+        }
+        self.assertEqual(len(progress_before), 9)
+
+        # 3. Re-import updated poem YAML revising one gloss and adding one key_detail.
+        revised_poem = self._poem_doc(gloss_meaning="独自漂泊的小船", extra_detail=True)
+        with patch.dict(os.environ, {"ARENA_IMPORT_TOKEN": token}):
+            upd_resp = Client().post(
+                "/api/v1/items/import",
+                data=yaml.safe_dump(
+                    {"collection": self.col.pk, "items": [revised_poem]},
+                    allow_unicode=True,
+                ).encode("utf-8"),
+                content_type="application/yaml",
+                HTTP_AUTHORIZATION=f"Bearer {token}",
+            )
+        self.assertEqual(upd_resp.status_code, 200, upd_resp.content)
+        upd_data = upd_resp.json()
+        self.assertEqual((upd_data["added"], upd_data["updated"]), (0, 1))
+        self.assertEqual((upd_data["targets_added"], upd_data["targets_updated"]), (1, 2))
+        self.assertEqual(Card.objects.get(target=t_theme, active=True).pk, c_theme_before)
+        self.assertIn(
+            "孤舟：独自漂泊的小船",
+            Card.objects.get(target=t_unit1, active=True).content["key_points"],
+        )
+        self.assertEqual(
+            Card.objects.get(target=t_gloss1, active=True).content["answers"],
+            ["独自漂泊的小船"],
+        )
+        progress_after = {
+            p.target_id: (p.pk, p.due, p.memory)
+            for p in Progress.objects.filter(user=self.a, target__item=poem)
+        }
+        self.assertEqual(progress_after, progress_before)
+
+        # Re-importing the exact same revised YAML produces zero churn.
+        with patch.dict(os.environ, {"ARENA_IMPORT_TOKEN": token}):
+            noop_resp = Client().post(
+                "/api/v1/items/import",
+                data=yaml.safe_dump(
+                    {"collection": self.col.pk, "items": [revised_poem]},
+                    allow_unicode=True,
+                ).encode("utf-8"),
+                content_type="application/yaml",
+                HTTP_AUTHORIZATION=f"Bearer {token}",
+            )
+        self.assertEqual(noop_resp.status_code, 200, noop_resp.content)
+        self.assertEqual(
+            noop_resp.json(),
+            {
+                "added": 0,
+                "updated": 0,
+                "skipped": 1,
+                "targets_added": 0,
+                "targets_updated": 0,
+                "targets_archived": 0,
+            },
+        )
+
+        # 4. Play 4 real 5-question duels via enter -> accept -> ready -> test clock -> finished recap.
+        # Under seed(10), matches 1-2 pick 2-3 splits, leaving 6 unseen poem vs 1 unseen prose
+        # targets so match 3 exercises the 4-1 depletion split.
+        all_ready_ids = set(
+            Target.objects.filter(
+                item__collection=self.col, archived=False, cards__active=True
+            ).values_list("id", flat=True)
+        )
+        self.assertEqual(len(all_ready_ids), 17)
+        target_to_item = dict(
+            Target.objects.filter(pk__in=all_ready_ids).values_list("id", "item_id")
+        )
+        seen_ids: set[int] = set()
+        saw_depletion = False
+        now_ref = [timezone.now().replace(microsecond=0)]
+        rng_state = random.getstate()
+        random.seed(10)
+        try:
+            with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
+                for match_idx in range(4):
+                    unseen_before = all_ready_ids - seen_ids
+                    unseen_poem = sum(1 for tid in unseen_before if target_to_item[tid] == poem.pk)
+                    unseen_prose = sum(1 for tid in unseen_before if target_to_item[tid] == prose.pk)
+
+                    pk = post(
+                        self.ca,
+                        "arena/enter",
+                        {
+                            "collections": [self.col.pk],
+                            "mode": "invite",
+                            "player": self.b.pk,
+                            "size": 5,
+                        },
+                    ).json()["room"]
+                    self.assertEqual(
+                        post(self.cb, f"arena/{pk}/act", {"action": "accept"}).status_code, 200
+                    )
+                    room = self.ca.get(f"/api/arena/{pk}").json()
+                    self.assertEqual(room["state"], "ready")
+                    post(self.ca, f"arena/{pk}/act", {"action": "ready"})
+                    post(self.cb, f"arena/{pk}/act", {"action": "ready"})
+
+                    # Walk all 5 rounds through the real clock -> reveal -> finished path.
+                    start_clock = now_ref[0] + timedelta(seconds=3)
+                    for r_idx in range(5):
+                        round_start = start_clock + timedelta(seconds=r_idx * 37)
+                        now_ref[0] = round_start
+                        playing = self.ca.get(f"/api/arena/{pk}").json()
+                        self.assertEqual((playing["state"], playing["number"]), ("playing", r_idx + 1))
+                        now_ref[0] = round_start + timedelta(seconds=30)
+                        reveal = self.ca.get(f"/api/arena/{pk}").json()
+                        self.assertEqual((reveal["state"], reveal["outcome"]), ("reveal", "no_point"))
+                        now_ref[0] = round_start + timedelta(seconds=37)
+                        after = self.ca.get(f"/api/arena/{pk}").json()
+                        if r_idx < 4:
+                            self.assertEqual((after["state"], after["number"]), ("playing", r_idx + 2))
+                        else:
+                            fin = after
+
+                    self.assertEqual((fin["state"], fin["played"]), ("finished", 5))
+                    picked_ids = [r["target_id"] for r in fin["rounds"]]
+                    self.assertEqual(len(picked_ids), 5)
+                    self.assertEqual(len(set(picked_ids)), 5)
+
+                    if match_idx < 3:
+                        self.assertTrue(set(picked_ids).isdisjoint(seen_ids))
+                        item_counts = {}
+                        for tid in picked_ids:
+                            iid = target_to_item[tid]
+                            item_counts[iid] = item_counts.get(iid, 0) + 1
+                        min_avail = min(unseen_poem, unseen_prose)
+                        expected_small = min(2, min_avail)
+                        expected_counts = (
+                            [5] if expected_small == 0 else [expected_small, 5 - expected_small]
+                        )
+                        if min_avail < 2:
+                            saw_depletion = True
+                        self.assertEqual(sorted(item_counts.values()), expected_counts)
+                    else:
+                        # 4th duel must draw both remaining unseen targets before repeating.
+                        self.assertEqual(len(unseen_before), 2)
+                        self.assertTrue(unseen_before <= set(picked_ids))
+                    seen_ids.update(picked_ids)
+                    now_ref[0] += timedelta(seconds=5)
+        finally:
+            random.setstate(rng_state)
+
+        self.assertTrue(saw_depletion)
+        self.assertEqual(seen_ids, all_ready_ids)
+
+    def test_passage_with_attribution_full_lifecycle_api_study_and_strict_duel(self):
+        token = "e2e-passage-secret"
+        payload = {
+            "collection": self.col.pk,
+            "items": [
+                {
+                    "type": "passage",
+                    "title": "山中闻笛",
+                    "text": "清风吹翠竹，\n远笛入云端。",
+                    "attribution": {"author": "林风", "period": "宋", "source": "山居集"},
+                }
+            ],
+        }
+        with patch.dict(os.environ, {"ARENA_IMPORT_TOKEN": token}):
+            resp = Client().post(
+                "/api/v1/items/import",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                content_type="application/json",
+                HTTP_AUTHORIZATION=f"Bearer {token}",
+            )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["added"], 1)
+        item = Item.objects.get(collection=self.col, kind="passage", title="山中闻笛")
+        self.assertFalse(Job.objects.filter(item=item).exists())
+        self.assertEqual(item.targets.count(), 3)
+
+        # Study through the real study/start -> study/act seam:
+        # hide title on front, reveal on back, exact_term for attribution and verbatim for recitation.
+        snap = post(
+            self.ca,
+            "study/start",
+            {"collections": [self.col.pk], "items": [item.pk], "count": 10},
+        ).json()
+        self.assertEqual(snap["total"], 3)
+        seen_dims: set[str] = set()
+        while not snap.get("done"):
+            self.assertNotIn("title", snap)
+            dim = snap["dimension"]
+            seen_dims.add(dim)
+            expected_mode = "exact_term" if dim == "attribution" else "verbatim"
+            card = Card.objects.get(pk=snap["card_id"])
+            mock_units = ["partial"] * len(card.content["answers"])
+            with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
+                "arena.ai.request_json", return_value={"units": mock_units}
+            ):
+                r_study = self.ca.post(
+                    "/api/study/act",
+                    {
+                        "id": snap["id"],
+                        "position": snap["position"],
+                        "action": "speak",
+                        "elapsed": 4000,
+                        "audio": wav_file(),
+                    },
+                ).json()
+            self.assertEqual(r_study["title"], "山中闻笛")
+            self.assertEqual(r_study["back"]["grade"], "C")
+            rev = Review.objects.filter(user=self.a, card=card).order_by("-id").first()
+            self.assertEqual(rev.meta["judge_mode"], expected_mode)
+            snap = post(
+                self.ca,
+                "study/act",
+                {"id": snap["id"], "position": snap["position"], "action": "next"},
+            ).json()
+        self.assertEqual(seen_dims, {"attribution", "recitation"})
+
+        # Play two real 3-round duels via invite -> accept -> ready -> stop/audio:
+        # partial scores incorrect (0 points), complete scores correct (1 point) for both modes.
+        digest = hashlib.sha256(wav_file().read()).hexdigest()
+        now_ref = [timezone.now().replace(microsecond=0)]
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
+            for grade_word, expected_status, expect_point in (
+                ("partial", "incorrect", False),
+                ("complete", "correct", True),
+            ):
+                pk = post(
+                    self.ca,
+                    "arena/enter",
+                    {
+                        "collections": [self.col.pk],
+                        "items": [item.pk],
+                        "mode": "invite",
+                        "player": self.b.pk,
+                        "size": 3,
+                    },
+                ).json()["room"]
+                self.assertEqual(
+                    post(self.cb, f"arena/{pk}/act", {"action": "accept"}).status_code, 200
+                )
+                post(self.ca, f"arena/{pk}/act", {"action": "ready"})
+                post(self.cb, f"arena/{pk}/act", {"action": "ready"})
+
+                round_start = now_ref[0] + timedelta(seconds=3)
+                dims_seen: set[str] = set()
+                for r_idx in range(3):
+                    now_ref[0] = round_start + timedelta(seconds=2)
+                    playing = self.ca.get(f"/api/arena/{pk}").json()
+                    self.assertEqual((playing["state"], playing["number"]), ("playing", r_idx + 1))
+                    dim = playing["dimension"]
+                    dims_seen.add(dim)
+                    expected_mode = "exact_term" if dim == "attribution" else "verbatim"
+                    mock_units = [grade_word] * len(
+                        Target.objects.get(pk=playing["target_id"])
+                        .cards.get(active=True)
+                        .content["answers"]
+                    )
+                    sub_id = post(
+                        self.ca,
+                        f"arena/{pk}/act",
+                        {"number": r_idx + 1, "action": "stop", "digest": digest},
+                    ).json()["submission"]
+                    with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
+                        "arena.ai.request_json", return_value={"units": mock_units}
+                    ):
+                        audio_resp = self.ca.post(
+                            f"/api/arena/{pk}/audio",
+                            {"submission": sub_id, "audio": wav_file()},
+                        )
+                    self.assertEqual(audio_resp.status_code, 200)
+                    audio_data = audio_resp.json()
+                    sub = Submission.objects.get(pk=sub_id)
+                    self.assertEqual(sub.meta["judge_mode"], expected_mode)
+                    self.assertEqual(sub.status, expected_status)
+                    if expect_point:
+                        self.assertEqual(audio_data["state"], "reveal")
+                        self.assertEqual(audio_data["point"], self.a.pk)
+                        reveal_start = now_ref[0]
+                    else:
+                        self.assertEqual(audio_data["state"], "playing")
+                        now_ref[0] = round_start + timedelta(seconds=30)
+                        reveal = self.ca.get(f"/api/arena/{pk}").json()
+                        self.assertEqual((reveal["state"], reveal["point"]), ("reveal", None))
+                        reveal_start = now_ref[0]
+                    now_ref[0] = reveal_start + timedelta(seconds=7)
+                    after = self.ca.get(f"/api/arena/{pk}").json()
+                    if r_idx == 2:
+                        self.assertEqual(after["state"], "finished")
+                    round_start = now_ref[0]
+                self.assertEqual(dims_seen, {"attribution", "recitation"})
+                now_ref[0] += timedelta(seconds=5)
