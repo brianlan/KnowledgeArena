@@ -16,7 +16,7 @@
   - 从新文件移除的子考点标记归档，历史统计保留。
   - 若同知识集内已存在**相同古文正文但 `source_id` 不同**，导入会报冲突（HTTP 409）并回滚，不会跳过。
   - `knowledge`（去除首尾空白）与 `passage`（保留首尾空白与换行）在同知识集、同类型下重复正文跳过；允许跨类型存在相同正文。
-- 管理员可预览单个条目的全部子考点、归档或恢复单个子考点，或通过 `manage.py refresh_cards` 批量重生成学习卡；传入 `--redecompose` 时，`passage`／`classical` 同步重算子考点（需要模型润色的 `note`／`misconception` 仍会入队 `card` 任务），`knowledge` 入队异步 `decompose` 任务。
+- 管理员可预览单个条目的全部子考点、归档或恢复单个子考点，或通过 `manage.py refresh_cards` 批量重生成学习卡；传入 `--redecompose` 时，`passage`／`classical` 同步重算子考点（仅在需要重新渲染时为 `note`／`misconception` 入队 `card` 任务，未变更且已有有效卡的子考点不会重新入队），`knowledge` 入队异步 `decompose` 任务。
 - 出题默认使用 MiniMax 的 `MiniMax-M3.1-Flash`（`https://api.minimax.cn/v1/chat/completions`，`MINIMAX_API_KEY`）。未显式设置 `CARD_REASONING_EFFORT` 时，若 `CARD_MODEL_URL` 或 `CARD_MODEL` 包含 `minimax`（不区分大小写）则默认发送 `reasoning_effort=max`，否则省略；设为空字符串可显式省略。语音判题默认使用阶跃星辰的 `stepaudio-3-chat-preview`（`https://api.stepfun.com/v1/chat/completions`，`STEPFUN_API_KEY`）。
 
 ## 出题与口答判题

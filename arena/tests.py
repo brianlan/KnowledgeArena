@@ -73,9 +73,8 @@ def wav_file():
 
 class ArenaTests(TestCase):
     def setUp(self):
-        self.admin, self.a, self.b = [
-            User.objects.create_user(n, first_name=n, is_staff=n == "Admin")
-            for n in ("Admin", "Alice", "Bea")
+        self.a, self.b = [
+            User.objects.create_user(n, first_name=n) for n in ("Alice", "Bea")
         ]
         self.ca, self.cb, self.staff = Client(), Client(), Client()
         for c, u in [(self.ca, self.a), (self.cb, self.b), (self.staff, self.admin)]:
@@ -2259,9 +2258,8 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
 
 class FeedbackTests(TestCase):
     def setUp(self):
-        self.admin, self.a, self.b = [
-            User.objects.create_user(n, first_name=n, is_staff=n == "Admin")
-            for n in ("Admin", "Alice", "Bea")
+        self.a, self.b = [
+            User.objects.create_user(n, first_name=n) for n in ("Alice", "Bea")
         ]
         self.ca, self.cb, self.staff = Client(), Client(), Client()
         for c, u in [(self.ca, self.a), (self.cb, self.b), (self.staff, self.admin)]:
@@ -6484,9 +6482,8 @@ class ClassicalCoverageEndToEndTests(TestCase):
     """End-to-end verification of classical YAML lifecycle, coverage duels, and passage attribution."""
 
     def setUp(self):
-        self.admin, self.a, self.b = [
-            User.objects.create_user(n, first_name=n, is_staff=n == "Admin")
-            for n in ("Admin", "Alice", "Bea")
+        self.a, self.b = [
+            User.objects.create_user(n, first_name=n) for n in ("Alice", "Bea")
         ]
         self.ca, self.cb = Client(), Client()
         self.ca.force_login(self.a)
@@ -6622,6 +6619,7 @@ class ClassicalCoverageEndToEndTests(TestCase):
             },
         }
 
+    @override_settings(OPEN_QA_QUICK_SECONDS=15)
     def test_full_classical_lifecycle_yaml_worker_study_upsert_and_multi_duel_coverage(self):
         # 1. Import poem via YAML API and prose via import_classical CLI.
         token = "e2e-import-secret"
@@ -6715,8 +6713,7 @@ class ClassicalCoverageEndToEndTests(TestCase):
         all_poem_target_ids = set(poem.targets.values_list("id", flat=True))
         seen_study_targets: set[int] = set()
         seen_study_formats: set[str] = set()
-        graded_targets: dict[str, Target] = {}
-        graded_cards: dict[str, Card] = {}
+        graded_roles: set[str] = set()
         while not snap.get("done"):
             self.assertEqual(snap["title"], "夜泊江畔")
             tid = snap["target_id"]
@@ -6726,7 +6723,7 @@ class ClassicalCoverageEndToEndTests(TestCase):
             seen_study_targets.add(tid)
             seen_study_formats.add(fmt)
 
-            if fmt == "cloze" and "gloss" not in graded_targets:
+            if fmt == "cloze" and "gloss" not in graded_roles:
                 with patch(
                     "arena.ai.judge_audio",
                     return_value=judge_ok(["complete"], kind="classical", mode="semantic_cloze"),
@@ -6767,9 +6764,8 @@ class ClassicalCoverageEndToEndTests(TestCase):
                     ).status_code,
                     400,
                 )
-                graded_targets["gloss"] = Target.objects.get(pk=tid)
-                graded_cards["gloss"] = Card.objects.get(pk=cid)
-            elif fmt == "open_qa" and dim == "unit_translation" and "unit_trans" not in graded_targets:
+                graded_roles.add("gloss")
+            elif fmt == "open_qa" and dim == "unit_translation" and "unit_trans" not in graded_roles:
                 with patch(
                     "arena.ai.judge_audio",
                     return_value=judge_ok(["complete"], kind="classical", mode="open_qa"),
@@ -6785,9 +6781,8 @@ class ClassicalCoverageEndToEndTests(TestCase):
                         },
                     ).json()
                 self.assertEqual((acted["format"], acted["back"]["grade"]), ("open_qa", "E"))
-                graded_targets["unit_trans"] = Target.objects.get(pk=tid)
-                graded_cards["unit_trans"] = Card.objects.get(pk=cid)
-            elif fmt == "open_qa" and dim == "theme" and "theme" not in graded_targets:
+                graded_roles.add("unit_trans")
+            elif fmt == "open_qa" and dim == "theme" and "theme" not in graded_roles:
                 with patch(
                     "arena.ai.judge_audio",
                     return_value=judge_ok(["complete"], kind="classical", mode="open_qa"),
@@ -6819,8 +6814,7 @@ class ClassicalCoverageEndToEndTests(TestCase):
                     ).status_code,
                     400,
                 )
-                graded_targets["theme"] = Target.objects.get(pk=tid)
-                graded_cards["theme"] = Card.objects.get(pk=cid)
+                graded_roles.add("theme")
             else:
                 acted = post(
                     self.ca,
@@ -6828,9 +6822,7 @@ class ClassicalCoverageEndToEndTests(TestCase):
                     {"id": snap["id"], "position": snap["position"], "action": "forgot"},
                 ).json()
                 self.assertEqual(acted["back"]["grade"], "A")
-                if "forgot" not in graded_targets:
-                    graded_targets["forgot"] = Target.objects.get(pk=tid)
-                    graded_cards["forgot"] = Card.objects.get(pk=cid)
+                graded_roles.add("forgot")
 
             snap = post(
                 self.ca,
@@ -6840,7 +6832,7 @@ class ClassicalCoverageEndToEndTests(TestCase):
 
         self.assertEqual(seen_study_targets, all_poem_target_ids)
         self.assertEqual(seen_study_formats, {"cloze", "open_qa"})
-        self.assertEqual(set(graded_targets), {"gloss", "unit_trans", "theme", "forgot"})
+        self.assertEqual(graded_roles, {"gloss", "unit_trans", "theme", "forgot"})
 
         t_gloss1 = Target.objects.get(item=poem, key="gloss:u1:孤舟")
         t_unit1 = Target.objects.get(item=poem, key="unit_trans:u1")

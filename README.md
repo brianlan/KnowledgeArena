@@ -125,7 +125,7 @@ docker compose exec web python manage.py import_classical /data/classical --coll
 
 ### 批量刷新与重新拆解（`refresh_cards`）
 
-`refresh_cards` **必须指定筛选条件**（`--all`、`--collection` 或 `--item`）；`--kind` 仅用于过滤类型（可选 `knowledge`／`passage`／`classical`／`all`，默认 `knowledge`）。传入 `--redecompose` 时，`passage`／`classical` 同步重算子考点（其中的 `note`／`misconception` 等仍会入队 `card` 任务），`knowledge` 入队异步 `decompose` 任务：
+`refresh_cards` **必须指定筛选条件**（`--all`、`--collection` 或 `--item`）；`--kind` 仅用于过滤类型（可选 `knowledge`／`passage`／`classical`／`all`，默认 `knowledge`）。传入 `--redecompose` 时，`passage`／`classical` 同步重算子考点（仅在需要重新渲染时为 `note`／`misconception` 入队 `card` 任务，未变更且已有有效卡的子考点不会重新入队），`knowledge` 入队异步 `decompose` 任务：
 
 ```sh
 # 预览全部在用 knowledge 条目，不写入数据库
