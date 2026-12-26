@@ -6411,90 +6411,6 @@ class TargetStudyDuelFeedbackTests(TestCase):
         can = self.ca.get(f"/api/arena/{legacy_cancelled.pk}").json()
         self.assertEqual((can["state"], can["message"]), ("cancelled", "Legacy cancelled."))
 
-    def test_passage_attribution_and_recitation_use_exact_term_and_verbatim_modes(self):
-        p_col = Collection.objects.create(name="PassageModes")
-        p_item = Item.objects.create(
-            collection=p_col,
-            kind="passage",
-            title="静夜思",
-            text="床前明月光，\n疑是地上霜。",
-            payload={"attribution": {"author": "李白", "period": "唐"}},
-        )
-        plan = content.plan_targets(p_item)
-        selection.sync_targets(p_item, plan.targets)
-        t_rec = (
-            Target.objects.filter(item=p_item, dimension="recitation")
-            .order_by("order")
-            .first()
-        )
-        t_attr = (
-            Target.objects.filter(item=p_item, dimension="attribution")
-            .order_by("order")
-            .first()
-        )
-        self.assertIsNotNone(t_rec)
-        self.assertIsNotNone(t_attr)
-        c_rec = Card.objects.get(target=t_rec, active=True)
-        c_attr = Card.objects.get(target=t_attr, active=True)
-
-        digest = hashlib.sha256(wav_file().read()).hexdigest()
-        for target, card, expected_mode in (
-            (t_attr, c_attr, "exact_term"),
-            (t_rec, c_rec, "verbatim"),
-        ):
-            mock_units = ["partial"] * len(card.content["answers"])
-            Study.objects.filter(user=self.a).delete()
-            study_row = Study.objects.create(user=self.a, cards=[card.pk])
-            with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
-                "arena.ai.request_json", return_value={"units": mock_units}
-            ):
-                resp = self.ca.post(
-                    "/api/study/act",
-                    {
-                        "id": study_row.pk,
-                        "position": 0,
-                        "action": "speak",
-                        "elapsed": 3000,
-                        "audio": wav_file(),
-                    },
-                )
-            self.assertEqual(resp.status_code, 200)
-            review = Review.objects.filter(user=self.a, card=card).order_by("-id").first()
-            self.assertEqual(review.meta["judge_mode"], expected_mode)
-            self.assertEqual(review.grade, "C")
-
-            duel = Duel.objects.create(
-                a=self.a,
-                b=self.b,
-                scope=[p_col.pk],
-                size=1,
-                mode="invite",
-                state="playing",
-                ready_a=True,
-                ready_b=True,
-                clock=timezone.now() - timedelta(seconds=1),
-            )
-            Round.objects.create(
-                duel=duel, number=1, target=target, card=card, content=card.content
-            )
-            sub_id = post(
-                self.ca,
-                f"arena/{duel.pk}/act",
-                {"number": 1, "action": "stop", "digest": digest},
-            ).json()["submission"]
-            with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
-                "arena.ai.request_json", return_value={"units": mock_units}
-            ):
-                audio_resp = self.ca.post(
-                    f"/api/arena/{duel.pk}/audio",
-                    {"submission": sub_id, "audio": wav_file()},
-                )
-            self.assertEqual(audio_resp.status_code, 200)
-            sub = Submission.objects.get(pk=sub_id)
-            self.assertEqual(sub.meta["judge_mode"], expected_mode)
-            self.assertEqual(sub.status, "incorrect")
-            Duel.objects.filter(pk=duel.pk).update(state="finished")
-
     def test_legacy_ready_room_skips_blank_first_round_and_cancels_when_empty(self):
         now = timezone.now()
         duel = Duel.objects.create(
@@ -6596,6 +6512,7 @@ class ClassicalCoverageEndToEndTests(TestCase):
                 }
             )
         return {
+            "schema_version": 1,
             "type": "classical",
             "source_id": "e2e_poem_night",
             "category": "古诗词",
@@ -6649,6 +6566,7 @@ class ClassicalCoverageEndToEndTests(TestCase):
 
     def _prose_doc(self):
         return {
+            "schema_version": 1,
             "type": "classical",
             "source_id": "e2e_prose_stream",
             "category": "文言文",
@@ -6787,108 +6705,154 @@ class ClassicalCoverageEndToEndTests(TestCase):
             Card.objects.filter(target__item=poem, active=True).count(), 9
         )
 
-        # 2. Single-text solo study traverses both cloze and open_qa targets with independent FSRS.
-        start = post(
+        # 2. Walk the entire API-created single-text study session (cloze + open_qa + feedback).
+        snap = post(
             self.ca,
             "study/start",
             {"collections": [self.col.pk], "items": [poem.pk], "count": 20},
         ).json()
-        self.assertEqual(start["total"], 9)
-        study_row = Study.objects.get(user=self.a)
-        study_formats = set(
-            Card.objects.filter(pk__in=study_row.cards).values_list(
-                "target__question_format", flat=True
-            )
-        )
-        self.assertEqual(study_formats, {"cloze", "open_qa"})
+        self.assertEqual(snap["total"], 9)
+        all_poem_target_ids = set(poem.targets.values_list("id", flat=True))
+        seen_study_targets: set[int] = set()
+        seen_study_formats: set[str] = set()
+        graded_targets: dict[str, Target] = {}
+        graded_cards: dict[str, Card] = {}
+        while not snap.get("done"):
+            self.assertEqual(snap["title"], "夜泊江畔")
+            tid = snap["target_id"]
+            cid = snap["card_id"]
+            fmt = snap["format"]
+            dim = snap["dimension"]
+            seen_study_targets.add(tid)
+            seen_study_formats.add(fmt)
+
+            if fmt == "cloze" and "gloss" not in graded_targets:
+                with patch(
+                    "arena.ai.judge_audio",
+                    return_value=judge_ok(["complete"], kind="classical", mode="semantic_cloze"),
+                ):
+                    acted = self.ca.post(
+                        "/api/study/act",
+                        {
+                            "id": snap["id"],
+                            "position": snap["position"],
+                            "action": "speak",
+                            "elapsed": 5000,
+                            "audio": wav_file(),
+                        },
+                    ).json()
+                self.assertEqual((acted["format"], acted["back"]["grade"]), ("cloze", "E"))
+                self.assertEqual(
+                    post(
+                        self.ca,
+                        "feedback",
+                        {"scene": "study", "card_id": cid, "reasons": ["too_many_blanks"]},
+                    ).status_code,
+                    200,
+                )
+                # Repeating an already-reported reason on the same card returns 409.
+                self.assertEqual(
+                    post(
+                        self.ca,
+                        "feedback",
+                        {"scene": "study", "card_id": cid, "reasons": ["too_many_blanks"]},
+                    ).status_code,
+                    409,
+                )
+                self.assertEqual(
+                    post(
+                        self.ca,
+                        "feedback",
+                        {"scene": "study", "card_id": cid, "reasons": ["unclear_question"]},
+                    ).status_code,
+                    400,
+                )
+                graded_targets["gloss"] = Target.objects.get(pk=tid)
+                graded_cards["gloss"] = Card.objects.get(pk=cid)
+            elif fmt == "open_qa" and dim == "unit_translation" and "unit_trans" not in graded_targets:
+                with patch(
+                    "arena.ai.judge_audio",
+                    return_value=judge_ok(["complete"], kind="classical", mode="open_qa"),
+                ):
+                    acted = self.ca.post(
+                        "/api/study/act",
+                        {
+                            "id": snap["id"],
+                            "position": snap["position"],
+                            "action": "speak",
+                            "elapsed": 12000,
+                            "audio": wav_file(),
+                        },
+                    ).json()
+                self.assertEqual((acted["format"], acted["back"]["grade"]), ("open_qa", "E"))
+                graded_targets["unit_trans"] = Target.objects.get(pk=tid)
+                graded_cards["unit_trans"] = Card.objects.get(pk=cid)
+            elif fmt == "open_qa" and dim == "theme" and "theme" not in graded_targets:
+                with patch(
+                    "arena.ai.judge_audio",
+                    return_value=judge_ok(["complete"], kind="classical", mode="open_qa"),
+                ):
+                    acted = self.ca.post(
+                        "/api/study/act",
+                        {
+                            "id": snap["id"],
+                            "position": snap["position"],
+                            "action": "speak",
+                            "elapsed": 12000,
+                            "audio": wav_file(),
+                        },
+                    ).json()
+                self.assertEqual((acted["format"], acted["back"]["grade"]), ("open_qa", "E"))
+                self.assertEqual(
+                    post(
+                        self.ca,
+                        "feedback",
+                        {"scene": "study", "card_id": cid, "reasons": ["unclear_question"]},
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    post(
+                        self.ca,
+                        "feedback",
+                        {"scene": "study", "card_id": cid, "reasons": ["too_many_blanks"]},
+                    ).status_code,
+                    400,
+                )
+                graded_targets["theme"] = Target.objects.get(pk=tid)
+                graded_cards["theme"] = Card.objects.get(pk=cid)
+            else:
+                acted = post(
+                    self.ca,
+                    "study/act",
+                    {"id": snap["id"], "position": snap["position"], "action": "forgot"},
+                ).json()
+                self.assertEqual(acted["back"]["grade"], "A")
+                if "forgot" not in graded_targets:
+                    graded_targets["forgot"] = Target.objects.get(pk=tid)
+                    graded_cards["forgot"] = Card.objects.get(pk=cid)
+
+            snap = post(
+                self.ca,
+                "study/act",
+                {"id": snap["id"], "position": snap["position"], "action": "next"},
+            ).json()
+
+        self.assertEqual(seen_study_targets, all_poem_target_ids)
+        self.assertEqual(seen_study_formats, {"cloze", "open_qa"})
+        self.assertEqual(set(graded_targets), {"gloss", "unit_trans", "theme", "forgot"})
 
         t_gloss1 = Target.objects.get(item=poem, key="gloss:u1:孤舟")
-        t_theme = Target.objects.get(item=poem, key="theme")
         t_unit1 = Target.objects.get(item=poem, key="unit_trans:u1")
-        c_gloss1 = Card.objects.get(target=t_gloss1, active=True)
-        c_theme = Card.objects.get(target=t_theme, active=True)
-        c_unit1 = Card.objects.get(target=t_unit1, active=True)
+        t_theme = Target.objects.get(item=poem, key="theme")
+        c_theme_before = Card.objects.get(target=t_theme, active=True).pk
 
-        Study.objects.filter(user=self.a).delete()
-        s_row = Study.objects.create(
-            user=self.a, cards=[c_gloss1.pk, c_theme.pk, c_unit1.pk]
-        )
-        with patch(
-            "arena.ai.judge_audio",
-            return_value=judge_ok(["complete"], kind="classical", mode="semantic_cloze"),
-        ):
-            r_gloss = self.ca.post(
-                "/api/study/act",
-                {
-                    "id": s_row.pk,
-                    "position": 0,
-                    "action": "speak",
-                    "elapsed": 5000,
-                    "audio": wav_file(),
-                },
-            ).json()
-        self.assertEqual((r_gloss["format"], r_gloss["back"]["grade"]), ("cloze", "E"))
-        post(self.ca, "study/act", {"id": s_row.pk, "position": 0, "action": "next"})
-
-        with patch(
-            "arena.ai.judge_audio",
-            return_value=judge_ok(["complete"], kind="classical", mode="open_qa"),
-        ):
-            r_theme = self.ca.post(
-                "/api/study/act",
-                {
-                    "id": s_row.pk,
-                    "position": 1,
-                    "action": "speak",
-                    "elapsed": 12000,
-                    "audio": wav_file(),
-                },
-            ).json()
-        self.assertEqual((r_theme["format"], r_theme["back"]["grade"]), ("open_qa", "E"))
-        post(self.ca, "study/act", {"id": s_row.pk, "position": 1, "action": "next"})
-        r_forgot = post(
-            self.ca, "study/act", {"id": s_row.pk, "position": 2, "action": "forgot"}
-        ).json()
-        self.assertEqual(r_forgot["back"]["grade"], "A")
-
-        # Format-appropriate feedback accepted; cross-format rejected.
-        self.assertEqual(
-            post(
-                self.ca,
-                "feedback",
-                {"scene": "study", "card_id": c_gloss1.pk, "reasons": ["too_many_blanks"]},
-            ).status_code,
-            200,
-        )
-        self.assertEqual(
-            post(
-                self.ca,
-                "feedback",
-                {"scene": "study", "card_id": c_gloss1.pk, "reasons": ["unclear_question"]},
-            ).status_code,
-            400,
-        )
-        self.assertEqual(
-            post(
-                self.ca,
-                "feedback",
-                {"scene": "study", "card_id": c_theme.pk, "reasons": ["unclear_question"]},
-            ).status_code,
-            200,
-        )
-        self.assertEqual(
-            post(
-                self.ca,
-                "feedback",
-                {"scene": "study", "card_id": c_theme.pk, "reasons": ["too_many_blanks"]},
-            ).status_code,
-            400,
-        )
-
-        # Snapshot progress before re-import.
-        p_gloss_before = Progress.objects.get(user=self.a, target=t_gloss1)
-        p_theme_before = Progress.objects.get(user=self.a, target=t_theme)
-        p_unit_before = Progress.objects.get(user=self.a, target=t_unit1)
+        # Snapshot all 9 Progress rows before re-import.
+        progress_before = {
+            p.target_id: (p.pk, p.due, p.memory)
+            for p in Progress.objects.filter(user=self.a, target__item=poem)
+        }
+        self.assertEqual(len(progress_before), 9)
 
         # 3. Re-import updated poem YAML revising one gloss and adding one key_detail.
         revised_poem = self._poem_doc(gloss_meaning="独自漂泊的小船", extra_detail=True)
@@ -6905,46 +6869,49 @@ class ClassicalCoverageEndToEndTests(TestCase):
         self.assertEqual(upd_resp.status_code, 200, upd_resp.content)
         upd_data = upd_resp.json()
         self.assertEqual((upd_data["added"], upd_data["updated"]), (0, 1))
-        c_theme_before = c_theme.pk
         self.assertEqual((upd_data["targets_added"], upd_data["targets_updated"]), (1, 2))
         self.assertEqual(Card.objects.get(target=t_theme, active=True).pk, c_theme_before)
         self.assertIn(
             "孤舟：独自漂泊的小船",
             Card.objects.get(target=t_unit1, active=True).content["key_points"],
         )
-
-        # Revised gloss refreshes its active card while all three Progress rows persist unchanged.
         self.assertEqual(
             Card.objects.get(target=t_gloss1, active=True).content["answers"],
             ["独自漂泊的小船"],
         )
+        progress_after = {
+            p.target_id: (p.pk, p.due, p.memory)
+            for p in Progress.objects.filter(user=self.a, target__item=poem)
+        }
+        self.assertEqual(progress_after, progress_before)
+
+        # Re-importing the exact same revised YAML produces zero churn.
+        with patch.dict(os.environ, {"ARENA_IMPORT_TOKEN": token}):
+            noop_resp = Client().post(
+                "/api/v1/items/import",
+                data=yaml.safe_dump(
+                    {"collection": self.col.pk, "items": [revised_poem]},
+                    allow_unicode=True,
+                ).encode("utf-8"),
+                content_type="application/yaml",
+                HTTP_AUTHORIZATION=f"Bearer {token}",
+            )
+        self.assertEqual(noop_resp.status_code, 200, noop_resp.content)
         self.assertEqual(
-            (p_gloss_before.pk, p_gloss_before.due, p_gloss_before.memory),
-            tuple(
-                Progress.objects.filter(user=self.a, target=t_gloss1).values_list(
-                    "pk", "due", "memory"
-                )[0]
-            ),
-        )
-        self.assertEqual(
-            (p_theme_before.pk, p_theme_before.due, p_theme_before.memory),
-            tuple(
-                Progress.objects.filter(user=self.a, target=t_theme).values_list(
-                    "pk", "due", "memory"
-                )[0]
-            ),
-        )
-        self.assertEqual(
-            (p_unit_before.pk, p_unit_before.due, p_unit_before.memory),
-            tuple(
-                Progress.objects.filter(user=self.a, target=t_unit1).values_list(
-                    "pk", "due", "memory"
-                )[0]
-            ),
+            noop_resp.json(),
+            {
+                "added": 0,
+                "updated": 0,
+                "skipped": 1,
+                "targets_added": 0,
+                "targets_updated": 0,
+                "targets_archived": 0,
+            },
         )
 
-        # 4. Sequential 5-question duels over both classical texts (17 ready targets total)
-        # cover 100% of targets before any repeats and spread items evenly in each duel.
+        # 4. Play 4 real 5-question duels via enter -> accept -> ready -> test clock -> finished recap.
+        # Under seed(10), matches 1-2 pick 2-3 splits, leaving 6 unseen poem vs 1 unseen prose
+        # targets so match 3 exercises the 4-1 depletion split.
         all_ready_ids = set(
             Target.objects.filter(
                 item__collection=self.col, archived=False, cards__active=True
@@ -6955,41 +6922,81 @@ class ClassicalCoverageEndToEndTests(TestCase):
             Target.objects.filter(pk__in=all_ready_ids).values_list("id", "item_id")
         )
         seen_ids: set[int] = set()
-        for match_idx in range(4):
-            pk = post(
-                self.ca,
-                "arena/enter",
-                {
-                    "collections": [self.col.pk],
-                    "mode": "invite",
-                    "player": self.b.pk,
-                    "size": 5,
-                },
-            ).json()["room"]
-            post(self.cb, f"arena/{pk}/act", {"action": "accept"})
-            duel = Duel.objects.get(pk=pk)
-            self.assertEqual(duel.state, "ready")
-            picked_ids = list(duel.rounds.values_list("target_id", flat=True))
-            self.assertEqual(len(picked_ids), 5)
-            self.assertEqual(len(set(picked_ids)), 5)
-            if match_idx < 3:
-                # Pool of 17 unseen targets still holds >= 5 unseen across both items.
-                self.assertTrue(set(picked_ids).isdisjoint(seen_ids))
-                item_counts = {}
-                for tid in picked_ids:
-                    iid = target_to_item[tid]
-                    item_counts[iid] = item_counts.get(iid, 0) + 1
-                self.assertEqual(len(item_counts), 2)
-                self.assertLessEqual(max(item_counts.values()) - min(item_counts.values()), 1)
-            else:
-                # 4th duel must draw the remaining 2 unseen targets before repeating.
-                unseen = all_ready_ids - seen_ids
-                self.assertEqual(len(unseen), 2)
-                self.assertTrue(unseen <= set(picked_ids))
-            seen_ids.update(picked_ids)
-            duel.rounds.update(outcome="no_point")
-            Duel.objects.filter(pk=pk).update(state="finished")
+        saw_depletion = False
+        now_ref = [timezone.now().replace(microsecond=0)]
+        rng_state = random.getstate()
+        random.seed(10)
+        try:
+            with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
+                for match_idx in range(4):
+                    unseen_before = all_ready_ids - seen_ids
+                    unseen_poem = sum(1 for tid in unseen_before if target_to_item[tid] == poem.pk)
+                    unseen_prose = sum(1 for tid in unseen_before if target_to_item[tid] == prose.pk)
 
+                    pk = post(
+                        self.ca,
+                        "arena/enter",
+                        {
+                            "collections": [self.col.pk],
+                            "mode": "invite",
+                            "player": self.b.pk,
+                            "size": 5,
+                        },
+                    ).json()["room"]
+                    self.assertEqual(
+                        post(self.cb, f"arena/{pk}/act", {"action": "accept"}).status_code, 200
+                    )
+                    room = self.ca.get(f"/api/arena/{pk}").json()
+                    self.assertEqual(room["state"], "ready")
+                    post(self.ca, f"arena/{pk}/act", {"action": "ready"})
+                    post(self.cb, f"arena/{pk}/act", {"action": "ready"})
+
+                    # Walk all 5 rounds through the real clock -> reveal -> finished path.
+                    start_clock = now_ref[0] + timedelta(seconds=3)
+                    for r_idx in range(5):
+                        round_start = start_clock + timedelta(seconds=r_idx * 37)
+                        now_ref[0] = round_start
+                        playing = self.ca.get(f"/api/arena/{pk}").json()
+                        self.assertEqual((playing["state"], playing["number"]), ("playing", r_idx + 1))
+                        now_ref[0] = round_start + timedelta(seconds=30)
+                        reveal = self.ca.get(f"/api/arena/{pk}").json()
+                        self.assertEqual((reveal["state"], reveal["outcome"]), ("reveal", "no_point"))
+                        now_ref[0] = round_start + timedelta(seconds=37)
+                        after = self.ca.get(f"/api/arena/{pk}").json()
+                        if r_idx < 4:
+                            self.assertEqual((after["state"], after["number"]), ("playing", r_idx + 2))
+                        else:
+                            fin = after
+
+                    self.assertEqual((fin["state"], fin["played"]), ("finished", 5))
+                    picked_ids = [r["target_id"] for r in fin["rounds"]]
+                    self.assertEqual(len(picked_ids), 5)
+                    self.assertEqual(len(set(picked_ids)), 5)
+
+                    if match_idx < 3:
+                        self.assertTrue(set(picked_ids).isdisjoint(seen_ids))
+                        item_counts = {}
+                        for tid in picked_ids:
+                            iid = target_to_item[tid]
+                            item_counts[iid] = item_counts.get(iid, 0) + 1
+                        min_avail = min(unseen_poem, unseen_prose)
+                        expected_small = min(2, min_avail)
+                        expected_counts = (
+                            [5] if expected_small == 0 else [expected_small, 5 - expected_small]
+                        )
+                        if min_avail < 2:
+                            saw_depletion = True
+                        self.assertEqual(sorted(item_counts.values()), expected_counts)
+                    else:
+                        # 4th duel must draw both remaining unseen targets before repeating.
+                        self.assertEqual(len(unseen_before), 2)
+                        self.assertTrue(unseen_before <= set(picked_ids))
+                    seen_ids.update(picked_ids)
+                    now_ref[0] += timedelta(seconds=5)
+        finally:
+            random.setstate(rng_state)
+
+        self.assertTrue(saw_depletion)
         self.assertEqual(seen_ids, all_ready_ids)
 
     def test_passage_with_attribution_full_lifecycle_api_study_and_strict_duel(self):
@@ -7016,20 +7023,23 @@ class ClassicalCoverageEndToEndTests(TestCase):
         self.assertEqual(resp.json()["added"], 1)
         item = Item.objects.get(collection=self.col, kind="passage", title="山中闻笛")
         self.assertFalse(Job.objects.filter(item=item).exists())
+        self.assertEqual(item.targets.count(), 3)
 
-        t_attr = Target.objects.get(item=item, dimension="attribution")
-        t_rec = Target.objects.filter(item=item, dimension="recitation").order_by("order").first()
-        c_attr = Card.objects.get(target=t_attr, active=True)
-        c_rec = Card.objects.get(target=t_rec, active=True)
-
-        # Study hides title on front, reveals on back, and records exact_term vs verbatim judge_mode.
-        s_row = Study.objects.create(user=self.a, cards=[c_attr.pk, c_rec.pk])
-        front = self.ca.get("/api/study/current").json()
-        self.assertNotIn("title", front)
-        digest = hashlib.sha256(wav_file().read()).hexdigest()
-        for pos, (target, card, expected_mode) in enumerate(
-            ((t_attr, c_attr, "exact_term"), (t_rec, c_rec, "verbatim"))
-        ):
+        # Study through the real study/start -> study/act seam:
+        # hide title on front, reveal on back, exact_term for attribution and verbatim for recitation.
+        snap = post(
+            self.ca,
+            "study/start",
+            {"collections": [self.col.pk], "items": [item.pk], "count": 10},
+        ).json()
+        self.assertEqual(snap["total"], 3)
+        seen_dims: set[str] = set()
+        while not snap.get("done"):
+            self.assertNotIn("title", snap)
+            dim = snap["dimension"]
+            seen_dims.add(dim)
+            expected_mode = "exact_term" if dim == "attribution" else "verbatim"
+            card = Card.objects.get(pk=snap["card_id"])
             mock_units = ["partial"] * len(card.content["answers"])
             with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
                 "arena.ai.request_json", return_value={"units": mock_units}
@@ -7037,8 +7047,8 @@ class ClassicalCoverageEndToEndTests(TestCase):
                 r_study = self.ca.post(
                     "/api/study/act",
                     {
-                        "id": s_row.pk,
-                        "position": pos,
+                        "id": snap["id"],
+                        "position": snap["position"],
                         "action": "speak",
                         "elapsed": 4000,
                         "audio": wav_file(),
@@ -7048,35 +7058,84 @@ class ClassicalCoverageEndToEndTests(TestCase):
             self.assertEqual(r_study["back"]["grade"], "C")
             rev = Review.objects.filter(user=self.a, card=card).order_by("-id").first()
             self.assertEqual(rev.meta["judge_mode"], expected_mode)
-            if pos == 0:
-                post(self.ca, "study/act", {"id": s_row.pk, "position": 0, "action": "next"})
-
-            # Duels enforce strict complete-only scoring (partial -> incorrect) for both dimensions.
-            duel = Duel.objects.create(
-                a=self.a,
-                b=self.b,
-                scope=[self.col.pk],
-                size=1,
-                mode="invite",
-                state="playing",
-                ready_a=True,
-                ready_b=True,
-                clock=timezone.now() - timedelta(seconds=1),
-            )
-            Round.objects.create(duel=duel, number=1, target=target, card=card, content=card.content)
-            sub_id = post(
+            snap = post(
                 self.ca,
-                f"arena/{duel.pk}/act",
-                {"number": 1, "action": "stop", "digest": digest},
-            ).json()["submission"]
-            with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
-                "arena.ai.request_json", return_value={"units": mock_units}
+                "study/act",
+                {"id": snap["id"], "position": snap["position"], "action": "next"},
+            ).json()
+        self.assertEqual(seen_dims, {"attribution", "recitation"})
+
+        # Play two real 3-round duels via invite -> accept -> ready -> stop/audio:
+        # partial scores incorrect (0 points), complete scores correct (1 point) for both modes.
+        digest = hashlib.sha256(wav_file().read()).hexdigest()
+        now_ref = [timezone.now().replace(microsecond=0)]
+        with patch("django.utils.timezone.now", side_effect=lambda: now_ref[0]):
+            for grade_word, expected_status, expect_point in (
+                ("partial", "incorrect", False),
+                ("complete", "correct", True),
             ):
-                self.ca.post(
-                    f"/api/arena/{duel.pk}/audio",
-                    {"submission": sub_id, "audio": wav_file()},
+                pk = post(
+                    self.ca,
+                    "arena/enter",
+                    {
+                        "collections": [self.col.pk],
+                        "items": [item.pk],
+                        "mode": "invite",
+                        "player": self.b.pk,
+                        "size": 3,
+                    },
+                ).json()["room"]
+                self.assertEqual(
+                    post(self.cb, f"arena/{pk}/act", {"action": "accept"}).status_code, 200
                 )
-            sub = Submission.objects.get(pk=sub_id)
-            self.assertEqual(sub.meta["judge_mode"], expected_mode)
-            self.assertEqual(sub.status, "incorrect")
-            Duel.objects.filter(pk=duel.pk).update(state="finished")
+                post(self.ca, f"arena/{pk}/act", {"action": "ready"})
+                post(self.cb, f"arena/{pk}/act", {"action": "ready"})
+
+                round_start = now_ref[0] + timedelta(seconds=3)
+                dims_seen: set[str] = set()
+                for r_idx in range(3):
+                    now_ref[0] = round_start + timedelta(seconds=2)
+                    playing = self.ca.get(f"/api/arena/{pk}").json()
+                    self.assertEqual((playing["state"], playing["number"]), ("playing", r_idx + 1))
+                    dim = playing["dimension"]
+                    dims_seen.add(dim)
+                    expected_mode = "exact_term" if dim == "attribution" else "verbatim"
+                    mock_units = [grade_word] * len(
+                        Target.objects.get(pk=playing["target_id"])
+                        .cards.get(active=True)
+                        .content["answers"]
+                    )
+                    sub_id = post(
+                        self.ca,
+                        f"arena/{pk}/act",
+                        {"number": r_idx + 1, "action": "stop", "digest": digest},
+                    ).json()["submission"]
+                    with patch.dict(os.environ, {"VOICE_MODEL": "test-voice-model"}), patch(
+                        "arena.ai.request_json", return_value={"units": mock_units}
+                    ):
+                        audio_resp = self.ca.post(
+                            f"/api/arena/{pk}/audio",
+                            {"submission": sub_id, "audio": wav_file()},
+                        )
+                    self.assertEqual(audio_resp.status_code, 200)
+                    audio_data = audio_resp.json()
+                    sub = Submission.objects.get(pk=sub_id)
+                    self.assertEqual(sub.meta["judge_mode"], expected_mode)
+                    self.assertEqual(sub.status, expected_status)
+                    if expect_point:
+                        self.assertEqual(audio_data["state"], "reveal")
+                        self.assertEqual(audio_data["point"], self.a.pk)
+                        reveal_start = now_ref[0]
+                    else:
+                        self.assertEqual(audio_data["state"], "playing")
+                        now_ref[0] = round_start + timedelta(seconds=30)
+                        reveal = self.ca.get(f"/api/arena/{pk}").json()
+                        self.assertEqual((reveal["state"], reveal["point"]), ("reveal", None))
+                        reveal_start = now_ref[0]
+                    now_ref[0] = reveal_start + timedelta(seconds=7)
+                    after = self.ca.get(f"/api/arena/{pk}").json()
+                    if r_idx == 2:
+                        self.assertEqual(after["state"], "finished")
+                    round_start = now_ref[0]
+                self.assertEqual(dims_seen, {"attribution", "recitation"})
+                now_ref[0] += timedelta(seconds=5)
