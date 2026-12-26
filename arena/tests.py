@@ -73,8 +73,9 @@ def wav_file():
 
 class ArenaTests(TestCase):
     def setUp(self):
-        self.a, self.b = [
-            User.objects.create_user(n, first_name=n) for n in ("Alice", "Bea")
+        self.admin, self.a, self.b = [
+            User.objects.create_user(n, first_name=n, is_staff=n == "Admin")
+            for n in ("Admin", "Alice", "Bea")
         ]
         self.ca, self.cb, self.staff = Client(), Client(), Client()
         for c, u in [(self.ca, self.a), (self.cb, self.b), (self.staff, self.admin)]:
@@ -2258,8 +2259,9 @@ class BenchmarkEvaluatorTests(SimpleTestCase):
 
 class FeedbackTests(TestCase):
     def setUp(self):
-        self.a, self.b = [
-            User.objects.create_user(n, first_name=n) for n in ("Alice", "Bea")
+        self.admin, self.a, self.b = [
+            User.objects.create_user(n, first_name=n, is_staff=n == "Admin")
+            for n in ("Admin", "Alice", "Bea")
         ]
         self.ca, self.cb, self.staff = Client(), Client(), Client()
         for c, u in [(self.ca, self.a), (self.cb, self.b), (self.staff, self.admin)]:
