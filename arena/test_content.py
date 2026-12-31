@@ -2655,6 +2655,30 @@ class ContentStrategyTests(SimpleTestCase):
         with self.assertRaises(ValueError):
             content.policy_for("classical", "mcq")
 
+    @patch.dict(os.environ, {"VOICE_MODEL_KEY": "test", "CARD_MODEL_KEY": "test"})
+    @patch("arena.ai.httpx.Client")
+    def test_only_voice_accepts_bare_arrays_and_validates_grades(self, client):
+        response = client.return_value.__enter__.return_value.post.return_value
+        response.is_success = True
+        policy = content.policy_for("classical", "open_qa")
+        wav = _sample_wav()
+
+        def reply(data):
+            response.json.return_value = {
+                "choices": [{"message": {"content": json.dumps(data)}}]
+            }
+
+        reply(["partial"])
+        units, _ = ai.judge_audio(policy, {}, wav)
+        self.assertEqual(units, ["partial"])
+        with self.assertRaises(ai.ModelError):
+            ai.request_json("card", [])
+
+        for bad in ([], ["complete", "partial"], ["good"], [{"grade": "complete"}], "partial"):
+            with self.subTest(bad=bad), self.assertRaises(ai.ModelError):
+                reply(bad)
+                ai.judge_audio(policy, {}, wav)
+
     def test_ai_judge_audio_open_qa_and_all_cloze_rubrics(self):
         wav = _sample_wav()
         open_policy = content.policy_for("classical", "open_qa")
@@ -2684,6 +2708,7 @@ class ContentStrategyTests(SimpleTestCase):
         )
         self.assertEqual(captured["role"], "voice")
         open_inst = captured["messages"][0]["content"]
+        self.assertIn('{"units":["incorrect"]}', open_inst)
         self.assertIn("all listed key_points", open_inst)
         self.assertIn("partial ONLY if the student retains the core meaning", open_inst)
         self.assertIn("misses the core meaning", open_inst)

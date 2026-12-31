@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import random
 import re
 from datetime import timedelta
@@ -12,6 +13,8 @@ from . import ai, content, selection
 from .common import Problem, audio_file, endpoint, integer, nickname
 from .feedback import GRADED_STATUSES, REASON_ORDER
 from .models import Card, Duel, Feedback, Item, Round, Submission, Ticket
+
+logger = logging.getLogger(__name__)
 
 LIVE = ("generating", "ready", "playing", "reveal")
 ROUND_SECONDS = 30
@@ -749,7 +752,12 @@ def submit_audio(request, pk):
         try:
             units, meta = ai.judge_audio(policy, sub.round.content, audio)
             break
-        except ai.ModelError:
+        except ai.ModelError as exc:
+            logger.warning(
+                "Grading failed duel=%s submission=%s mode=%s attempt=%s error=%s cause=%s",
+                pk, sub.pk, policy.judge_mode, attempt + 1, exc,
+                type(exc.__cause__).__name__ if exc.__cause__ else "-",
+            )
             if attempt == 1:
                 break
     with transaction.atomic():
